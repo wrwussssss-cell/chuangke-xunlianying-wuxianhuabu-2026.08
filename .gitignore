@@ -44,3 +44,8 @@ mac/data/update_backups/
 mac/data/auth_users.json
 mac/data/auth_secret.txt
 mac/__pycache__/
+API/training-camp-t8-key.txt
+data/training-camp-kie-key.txt
+static/training-camp-kie-key.txt
+data/drama-projects/
+data/drama-jobs/

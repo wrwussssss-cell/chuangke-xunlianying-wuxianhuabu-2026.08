@@ -16,10 +16,10 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/lucide.js?v=2026.10.02.1790235138"></script>
-    <script src="/static/js/theme.js?v=2026.10.02.1790235119"></script>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.10.02.1790235091">
-    <link rel="stylesheet" href="/static/css/asset-manager.css?v=2026.10.02.1790235085">
+    <script src="/static/vendor/js/lucide.js?v=2026.11.22.3.1795279631"></script>
+    <script src="/static/js/theme.js?v=2026.11.22.3.1795279612"></script>
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.11.22.3.1795279585">
+    <link rel="stylesheet" href="/static/css/asset-manager.css?v=2026.11.22.3.1796101310">
 </head>
 <body>
     <div class="asset-page">
@@ -29,7 +29,7 @@
                 <div class="asset-sub">按库、分组、内容和预览管理素材与提示词。</div>
             </div>
             <div class="asset-head-actions">
-                <div id="assetStatus" class="asset-status">准备就绪</div>
+                <div id="assetStatus" class="asset-status" role="status">准备就绪</div>
                 <button id="storageSettingsBtn" class="asset-btn" type="button"><i data-lucide="settings"></i><span>偏好设置</span></button>
                 <button id="refreshBtn" class="asset-btn" type="button"><i data-lucide="refresh-cw"></i><span>刷新</span></button>
             </div>
@@ -41,12 +41,64 @@
             <button id="assetTabPrompts" type="button" data-tab="prompts"><i data-lucide="text-cursor-input"></i><span>提示词库</span></button>
             <button id="assetTabCanvasAssets" type="button" data-tab="canvas-assets"><i data-lucide="layout-dashboard"></i><span>画布资产</span></button>
             <button id="assetTabLocal" type="button" data-tab="local"><i data-lucide="folder-open"></i><span>本地素材</span></button>
+            <button id="assetTabSkills" type="button" data-tab="skills"><i data-lucide="book-open"></i><span>Skill</span></button>
         </div>
 
         <main id="assetManagerRoot" class="asset-manager-root"></main>
+
+        <section id="skillManager" class="skill-manager" hidden aria-label="技能库">
+            <aside class="asset-panel skill-list-panel">
+                <div class="panel-head">
+                    <div class="panel-title"><strong>技能库</strong><span id="skillCount" aria-live="polite"></span></div>
+                    <div class="skill-actions">
+                        <button id="importSkillBtn" class="asset-btn" type="button"><i data-lucide="upload"></i>导入文件</button>
+                        <button id="newSkillBtn" class="asset-btn primary" type="button"><i data-lucide="plus"></i>新建</button>
+                    </div>
+                </div>
+                <input id="skillFile" type="file" accept=".md,.markdown,.zip,.7z,.rar" hidden>
+                <div class="skill-list-body">
+                    <input id="skillSearch" type="search" aria-label="搜索技能" placeholder="搜索名称、介绍或正文">
+                    <div id="skillList"></div>
+                </div>
+            </aside>
+            <section class="asset-panel skill-editor-panel" aria-label="技能详情">
+                <p id="skillEditorEmpty" class="skill-empty">新建技能，或导入 Markdown、ZIP、7z、RAR 文件。</p>
+                <form id="skillForm" hidden>
+                    <div class="panel-head">
+                        <div class="panel-title"><strong id="skillEditorTitle">技能详情</strong></div>
+                        <div class="skill-actions">
+                            <button id="copySkillBtn" class="asset-btn" type="button"><i data-lucide="copy"></i>复制正文</button>
+                            <button id="downloadSkillBtn" class="asset-btn" type="button"><i data-lucide="download"></i>下载 SKILL.md</button>
+                            <button id="deleteSkillBtn" class="asset-btn danger" type="button"><i data-lucide="trash-2"></i>删除</button>
+                            <button id="saveSkillBtn" class="asset-btn primary" type="submit">保存</button>
+                        </div>
+                    </div>
+                    <div class="skill-fields">
+                        <label for="skillName">技能名称</label>
+                        <input id="skillName" maxlength="120" required>
+                        <label for="skillDescription">技能介绍</label>
+                        <textarea id="skillDescription" maxlength="1000" rows="3" placeholder="这个技能有什么用，适合什么场景？"></textarea>
+                        <label for="skillContent">Markdown 正文</label>
+                        <textarea id="skillContent" maxlength="1048576" spellcheck="false"></textarea>
+                        <div class="skill-archive">
+                            <div class="skill-archive-info">
+                                <strong>压缩包</strong>
+                                <span id="skillArchiveName">未添加压缩包</span>
+                            </div>
+                            <div class="skill-actions">
+                                <input id="skillArchiveFile" type="file" accept=".zip,.7z,.rar" hidden>
+                                <button id="attachSkillArchiveBtn" class="asset-btn" type="button"><i data-lucide="paperclip"></i>选择压缩包</button>
+                                <button id="downloadSkillArchiveBtn" class="asset-btn" type="button" hidden>下载压缩包</button>
+                                <button id="removeSkillArchiveBtn" class="asset-btn danger" type="button" hidden>移除</button>
+                            </div>
+                        </div>
+                    </div>
+                </form>
+            </section>
+        </section>
     </div>
 
     <input id="assetUploadInput" type="file" accept="image/*,video/*,audio/*,.json,.zip,application/json,application/zip" multiple hidden>
-    <script src="/static/js/asset-manager.js?v=2026.11.22.2.1795279799"></script>
+    <script src="/static/js/asset-manager.js?v=2026.11.22.3.1796101310"></script>
 </body>
 </html>

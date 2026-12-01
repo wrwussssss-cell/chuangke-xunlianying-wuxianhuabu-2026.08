@@ -2,6 +2,13 @@
 
 所有版本更新都记录在这里。`mac/` 是 Apple Silicon（M 系列）Mac 独立发布包，Windows 版本仍在仓库根目录。
 
+## 2026-12-01 ? v2026.11.22.4
+
+- Windows external edition and ModelScope Studio incremental source update.
+- Chenyu H3: zero to five optional reference images and execution-order diagnostics.
+- Training camp: fixed T8 1K generation. Chinese prompt library import, script production and video archive updates.
+- First-run password setup, reconnection messages and Windows update normalization.
+
 ## 2026-11-22 · v2026.11.22.3
 
 - 一键更新等新进程就绪后再刷新页面，并重新加载平台配置。训练营内部端口在 Kie.ai 后面显示，分辨率固定为 1K。

@@ -47,6 +47,9 @@ const rhWorkflowsList = document.getElementById('rhWorkflowsList');
 const rhAppsCount = document.getElementById('rhAppsCount');
 const rhWorkflowsCount = document.getElementById('rhWorkflowsCount');
 const settingsContent = document.getElementById('settingsContent');
+const trainingCampContent = document.getElementById('trainingCampContent');
+const trainingCampStatus = document.getElementById('trainingCampStatus');
+const TRAINING_CAMP_ID = 'kie-training-camp';
 const recommendContent = document.getElementById('recommendContent');
 const recommendPanel = document.getElementById('recommendPanel');
 const providerOnboardingCard = document.getElementById('providerOnboardingCard');
@@ -93,7 +96,7 @@ const CODEX_DEFAULT_CHAT_MODELS = ['gpt-5.5'];
 const GEMINI_CLI_DEFAULT_IMAGE_MODELS = ['auto'];
 const GEMINI_CLI_DEFAULT_CHAT_MODELS = ['auto'];
 const CLI_PROTOCOLS = new Set(['jimeng', 'codex', 'gemini-cli']);
-const API_PROTOCOLS = ['openai', 'apimart', 'gemini', 'kie', 'volcengine', 'runninghub', 'jimeng', 'codex', 'gemini-cli'];
+const API_PROTOCOLS = ['chenyu', 'openai', 'apimart', 'gemini', 'kie', 'volcengine', 'runninghub', 'jimeng', 'codex', 'gemini-cli'];
 const CLI_PROVIDER_PRESETS = {
     jimeng:{id:'jimeng', name:'即梦 CLI', protocol:'jimeng'},
     codex:{id:'codex', name:'GPT CLI', protocol:'codex'},
@@ -151,7 +154,7 @@ let rhWorkflowEditorState = { open:false, index:-1, entry:null, config:null, exp
 let rhEditorMode = 'workflow';
 let recommendInlineOpen = false;
 let providerDragId = '';
-// category: 'allround'（全能）| 'value'（性价比）| 'free'（免费），推荐面板按分组分节展示
+// 推荐面板按全能、视频端口和免费分组展示。
 const KIE_RECOMMENDATION = {
     id:'kie',
     name:'Kie.ai',
@@ -172,26 +175,38 @@ const KIE_RECOMMENDATION = {
 const RECOMMENDED_APIS = [
     KIE_RECOMMENDATION,
     {
-        ...KIE_RECOMMENDATION,
-        id:'kie-training-camp',
+        id:'deepseek',
+        name:'DeepSeek',
+        category:'allround',
+        base_url:'https://api.deepseek.com',
+        protocol:'openai',
+        image_request_mode:'openai',
+        register_url:'https://platform.deepseek.com/api_keys',
+        tagKeys:['api.tagLlmModels'],
+        summaryKey:'api.recommendDeepSeekSummary',
+        image_models:[],
+        chat_models:['deepseek-flash','deepseek-v4-pro'],
+        video_models:[]
+    },
+    {
+        id:TRAINING_CAMP_ID,
         name:'训练营内部端口',
+        category:'allround',
+        tagKeys:['api.tagImageModels','api.tagImageToImage'],
         summaryKey:'api.recommendTrainingCampSummary'
     },
     {
         id:'t8',
-        name:'T8 API',
+        name:'T8 图片',
+        provider_name:'T8 API',
         category:'allround',
         base_url:'https://api.seedance.nz',
         protocol:'openai',
         image_request_mode:'openai',
         register_url:'https://api.seedance.nz/sign-up?aff=zrQy',
-        tagKeys:['Seedance','图像模型','视频模型'],
-        icons:['IMG','VID'],
+        tagKeys:['api.tagImageModels'],
         summaryKey:'api.recommendT8Summary',
-        advantages:['支持 Seedance 等模型', 'OpenAI 兼容接口', '邀请注册链接可直接获取 API Key'],
-        image_models:['zhenzhen-image-g2-t2i'],
-        chat_models:[],
-        video_models:[]
+        image_models:['zhenzhen-image-g2-t2i']
     },
     {
         id:'autodl',
@@ -209,21 +224,17 @@ const RECOMMENDED_APIS = [
         video_models:[]
     },
     {
-        id:'fhl',
-        name:'FHL',
+        id:'chenyu',
+        name:'晨羽智云',
         category:'value',
-        base_url:'https://www.fhl.mom',
-        protocol:'openai',
-        // FHL 生图当前走 OpenAI Images 协议：文生图 /v1/images/generations，图生图 /v1/images/edits
-        image_request_mode:'openai',
-        register_url:'https://www.fhl.mom/register?aff=86L574B4T2N9',
-        tagKeys:['Codex','Claude','api.tagGptImage2'],
-        icons:['CODEX','GPT','IMG'],
-        summaryKey:'api.recommendFhlSummary',
-        advantages:['稳定便宜接入 codex/Claude/GPT Image 2出图', 'OpenAI Images 生图直连', '预填 gpt-image-2 全系模型'],
-        image_models:['gpt-image-2', 'gpt-image-2-2k', 'gpt-image-2-4k', 'nano-banana'],
-        chat_models:['gpt-5.5'],
-        video_models:[]
+        base_url:'https://www.chenyu.cn',
+        protocol:'chenyu',
+        register_url:'https://www.chenyu.cn/console/login?invitationCode=XJ1LPK',
+        tagKeys:['api.tagVideoModels'],
+        summaryKey:'api.recommendChenyuSummary',
+        image_models:[],
+        chat_models:[],
+        video_models:['wf_0a3b216ca3f3d0874eac']
     },
     {
         id:'runninghub',
@@ -251,21 +262,15 @@ const RECOMMENDED_APIS = [
         advantages:['模型类型覆盖广', '适合多节点混合工作流', '异步协议适合长任务']
     },
     {
-        id:'lingjing',
-        name:'灵境API',
+        id:'t8',
+        name:'T8 视频',
+        provider_name:'T8 API',
         category:'value',
-        base_url:LINGJING_DEFAULT_BASE_URL,
+        base_url:'https://api.seedance.nz',
         protocol:'openai',
-        register_url:LINGJING_REGISTER_URL,
-        tagKeys:['api.tagImageModels','api.tagVideoModels','api.tagLlmModels'],
-        icons:['IMG','VID','LLM'],
-        summaryKey:'api.recommendLingjingSummary',
-        advantages:['签到送积分', '六折专属优惠', '图像/视频/LLM 全覆盖'],
-        // 添加平台时预填的默认模型列表（含逐模型协议覆盖）
-        image_models:['gpt-image-2', 'gemini-3.1-flash-image-preview', 'gemini-3-pro-image-preview'],
-        chat_models:['gpt-5.5'],
-        video_models:['veo3.1-fast'],
-        model_protocols:{'gemini-3.1-flash-image-preview':'gemini', 'gemini-3-pro-image-preview':'gemini'}
+        register_url:'https://api.seedance.nz/keys',
+        tagKeys:['api.tagSeedance','MiniMax H3','api.tagVideoModels'],
+        summaryKey:'api.recommendT8VideoSummary'
     },
     {
         id:'modelscope',
@@ -303,12 +308,13 @@ const RECOMMENDED_APIS = [
 ];
 const RECOMMEND_GROUPS = [
     {key:'allround', titleKey:'api.recommendGroupAllround', icon:'blocks'},
-    {key:'value', titleKey:'api.recommendGroupValue', icon:'badge-percent'},
+    {key:'value', titleKey:'api.recommendGroupValue', icon:'video'},
     {key:'free', titleKey:'api.recommendGroupFree', icon:'gift'}
 ];
-// Exellome keeps APIMart as its recommended default, but users may switch the
-// provider to another compatible protocol when the upstream configuration changes.
-const LOCKED_RECOMMENDED_PROTOCOL_IDS = new Set(['fhl']);
+// FHL configurations saved from the previous recommendation use OpenAI Images.
+const LOCKED_RECOMMENDED_PROTOCOLS = [
+    {id:'fhl', name:'FHL', base_url:'https://www.fhl.mom', protocol:'openai', image_request_mode:'openai'},
+];
 function lockedRecommendedApi(itemOrId){
     const id = typeof itemOrId === 'string' ? itemOrId : itemOrId?.id;
     const name = typeof itemOrId === 'string' ? '' : itemOrId?.name;
@@ -319,8 +325,7 @@ function lockedRecommendedApi(itemOrId){
     const normalizedHost = (() => {
         try { return new URL(normalizedBase).host.toLowerCase(); } catch(e) { return ''; }
     })();
-    return RECOMMENDED_APIS.find(api => {
-        if(!LOCKED_RECOMMENDED_PROTOCOL_IDS.has(api.id)) return false;
+    return LOCKED_RECOMMENDED_PROTOCOLS.find(api => {
         const apiBase = String(api.base_url || '').trim().replace(/\/+$/, '').toLowerCase();
         const apiHost = (() => {
             try { return new URL(apiBase).host.toLowerCase(); } catch(e) { return ''; }
@@ -445,7 +450,7 @@ function visibleProviders(){
 function isFixedProvider(itemOrId){
     const id = typeof itemOrId === 'string' ? itemOrId : itemOrId?.id;
     // 即梦 CLI 不再是固定平台：可删除、可排序，未添加则不存在。
-    return id === 'kie' || id === 't8' || id === 'runninghub' || isAutodlProvider(itemOrId);
+    return id === 'kie' || id === 't8' || id === 'runninghub' || id === TRAINING_CAMP_ID || isAutodlProvider(itemOrId);
 }
 function isAutodlProvider(itemOrId){
     const item = typeof itemOrId === 'string' ? {id:itemOrId} : (itemOrId || {});
@@ -801,7 +806,7 @@ function refreshProviderOnboarding(){
 }
 function syncEditor(){
     const item = provider();
-    if(!item) return;
+    if(!item || item.id === TRAINING_CAMP_ID) return;
     const oldId = item.id;
     const isBuiltin = item.id === 'comfly' || item.id === 'modelscope' || item.id === 'runninghub' || item.id === 'volcengine' || item.id === 'jimeng';
     // 内置和自定义平台的 ID 都保持稳定；新建时若没有 ID 才生成一次。
@@ -2212,7 +2217,9 @@ function closeRecommendApi(){
     renderEditor();
 }
 function syncRecommendView(){
-    if(settingsContent) settingsContent.hidden = recommendInlineOpen;
+    const trainingCamp = !recommendInlineOpen && provider()?.id === TRAINING_CAMP_ID;
+    if(settingsContent) settingsContent.hidden = recommendInlineOpen || trainingCamp;
+    if(trainingCampContent) trainingCampContent.hidden = !trainingCamp;
     if(recommendContent) recommendContent.hidden = !recommendInlineOpen;
     const recommendTitle = recommendContent?.querySelector('.editor-title');
     const recommendSub = recommendContent?.querySelector('.editor-sub');
@@ -2234,12 +2241,15 @@ function renderRecommendApi(){
         recommendPanel.innerHTML = '';
         return;
     }
-    const recommendProtocolBadge = api => api.id === 'kie' || api.protocol === 'kie'
+    const recommendProtocolBadge = api => api.id === TRAINING_CAMP_ID ? tr('api.trainingCampFixed')
+        : api.id === 'kie' || api.protocol === 'kie'
         ? 'Kie.ai'
         : api.id === 'runninghub' || api.protocol === 'runninghub'
         ? 'RH'
         : api.id === 'modelscope'
         ? 'ModelScope'
+        : api.protocol === 'chenyu'
+        ? '晨羽工作流'
         : api.protocol === 'apimart'
         ? 'APIMart'
         : 'OpenAI';
@@ -2261,6 +2271,13 @@ function renderRecommendApi(){
                     ).join('')}
                 </div>
             </div>
+            ${api.id === TRAINING_CAMP_ID ? `
+                <div class="recommend-platform-setup">
+                    <p class="recommend-platform-summary">${escapeHtml(tr('api.trainingCampManaged'))}</p>
+                    <button class="onboarding-key-btn" type="button" onclick="selectProvider(TRAINING_CAMP_ID)">
+                        <i data-lucide="lock-keyhole" class="w-3.5 h-3.5"></i><span>${escapeHtml(tr('api.trainingCampView'))}</span>
+                    </button>
+                </div>` : `
             <div class="recommend-platform-setup">
                 <div class="recommend-setup-title">${escapeHtml(tr('api.recommendQuickSetup'))}</div>
                 <div class="recommend-quick-stack recommend-setup-flow">
@@ -2279,15 +2296,15 @@ function renderRecommendApi(){
                     <div class="recommend-guide-save">
                         <label class="onboarding-key-field onboarding-rh-row-field">
                             <span class="recommend-api-key-label">API Key${api.keyHint ? `<em class="recommend-key-inline-hint">${escapeHtml(api.keyHint)}</em>` : ''}</span>
-                            <input type="password" data-recommend-key="${index}" placeholder="${escapeAttr(trf('api.recommendKeyPlaceholder', {name:api.name}))}">
+                            <input type="password" data-recommend-key="${index}" placeholder="${escapeAttr(api.id === 't8' && providers.some(item => item.id === 't8' && item.has_key) ? tr('api.keepCurrentKey') : trf('api.recommendKeyPlaceholder', {name:api.name}))}">
                         </label>
                         <button class="onboarding-save-btn recommend-guide-save-btn" type="button" onclick="saveRecommendedApi(${index})"><span>${escapeHtml(tr('api.save'))}</span></button>
                     </div>
                 </div>
-            </div>
+            </div>`}
         </section>
     `;
-    // 按分组分节渲染（稳定 / 便宜）；index 始终取原数组下标，保证 saveRecommendedApi(index) 正确
+    // 保留推荐列表的原数组下标，供快速保存使用。
     const html = RECOMMEND_GROUPS.map(group => {
         const items = RECOMMENDED_APIS
             .map((api, index) => ({api, index}))
@@ -2324,6 +2341,9 @@ function recommendedProviderForApi(api){
         item.protocol = api.protocol || item.protocol || 'openai';
         item.image_request_mode = normalizeImageRequestMode(api.image_request_mode || item.image_request_mode);
         item.image_edit_route = normalizeImageEditRoute(api.image_edit_route || item.image_edit_route);
+        if(api.id === 't8' && !(item.image_models || []).length && api.image_models){
+            item.image_models = [...api.image_models];
+        }
         if(Array.isArray(api.video_models)) item.video_models = [...api.video_models];
         if(api.empty_models_on_save){
             item.image_models = [];
@@ -2339,7 +2359,7 @@ function recommendedProviderForApi(api){
     while(providers.some(provider => provider.id === id)) id = `${baseId}-${suffix++}`;
     item = {
         id,
-        name:api.name,
+        name:api.provider_name || api.name,
         base_url:api.base_url,
         protocol:api.protocol,
         image_request_mode:normalizeImageRequestMode(api.image_request_mode),
@@ -2363,7 +2383,8 @@ async function saveRecommendedApi(index){
     if(!api) return;
     const input = recommendPanel?.querySelector(`[data-recommend-key="${index}"]`);
     const key = input?.value.trim() || '';
-    if(!key){ alert(tr('api.enterApiKey')); return; }
+    const reuseT8Key = api.id === 't8' && providers.some(provider => provider.id === 't8' && provider.has_key);
+    if(!key && !reuseT8Key){ alert(tr('api.enterApiKey')); return; }
     const item = recommendedProviderForApi(api);
     selectedId = item.id;
     recommendInlineOpen = false;
@@ -2403,7 +2424,8 @@ function renderProviderList(){
         const active = item.id === selectedId ? 'active' : '';
         const itemProtocol = String(item.protocol || 'openai').toLowerCase();
         const stateClass = item.enabled === false ? 'is-disabled' : (item.has_key || item.has_wallet_key || CLI_PROTOCOLS.has(itemProtocol) ? 'has-key' : 'missing-key');
-        const protocolLabel = item.id === 'runninghub' ? 'RH' : String(item.protocol || 'openai').toUpperCase();
+        const protocolLabel = item.id === TRAINING_CAMP_ID ? tr('api.trainingCampFixed')
+            : item.id === 'runninghub' ? 'RH' : String(item.protocol || 'openai').toUpperCase();
         if(item.id === 'kie'){
             return `
                 <button class="provider-card provider-card-banner ${active} ${stateClass}" type="button" onclick="selectProvider('${escapeHtml(item.id)}')">
@@ -2511,6 +2533,12 @@ function handleProviderDragEnd(){
 function renderEditor(){
     const item = provider();
     if(!item) return;
+    syncRecommendView();
+    if(item.id === TRAINING_CAMP_ID){
+        trainingCampStatus.textContent = tr(item.has_key ? 'api.trainingCampAvailable' : 'api.trainingCampUnavailable');
+        renderProviderList();
+        return;
+    }
     editorTitle.textContent = item.name || item.id;
     nameInput.value = item.name || '';
     idInput.value = item.id || '';
@@ -3105,6 +3133,10 @@ async function probeAsync(){
 async function testConnection(){
     const item = provider();
     if(!item) return;
+    if(item.id === 'chenyu'){
+        showVerifyResult('晨羽工作流的 API Key 会在提交生成任务时验证。');
+        return;
+    }
     const btn = document.getElementById('testUrlBtn');
     const baseUrl = baseInput.value.trim();
     const isJimeng = (protocolInput?.value || '') === 'jimeng';
@@ -3267,6 +3299,10 @@ function providerModelBadge(model, label){
 async function fetchModels(){
     const item = provider();
     if(!item) return;
+    if(item.id === 'chenyu'){
+        setStatus('已预置晨羽 H3 视频工作流。');
+        return;
+    }
     syncEditor();
     const btn = document.getElementById('fetchModelsBtn');
     const baseUrl = baseInput.value.trim();
@@ -3467,7 +3503,7 @@ async function saveKeyOnly(){
     const ok = await saveProviders();
     if(ok) keyInput.value = '';
 }
-const FIXED_PROTOCOL_PROVIDER_IDS = new Set(['modelscope', 'volcengine', 'runninghub']);
+const FIXED_PROTOCOL_PROVIDER_IDS = new Set(['modelscope', 'volcengine', 'runninghub', 'chenyu']);
 function providerSupportsModelProtocol(item){
     return Boolean(item) && item.protocol !== 'kie' && !FIXED_PROTOCOL_PROVIDER_IDS.has(item.id);
 }
@@ -3851,7 +3887,7 @@ async function saveProviders(){
         const res = await fetch('/api/providers', {
             method:'PUT',
             headers:{'Content-Type':'application/json'},
-            body:JSON.stringify(providers.map(item => ({
+            body:JSON.stringify(providers.filter(item => item.id !== TRAINING_CAMP_ID).map(item => ({
                 id:item.id,
                 name:item.name,
                 base_url:item.base_url,

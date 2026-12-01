@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>视频提示词</title>
+    <script src="/static/js/theme.js?v=2026.11.22.3.1795279612"></script>
+    <script src="/static/js/i18n.js?v=2026.11.22.3.1796101310"></script>
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.11.22.3.1795279585">
+    <style>
+        :root { --page:#f3f4f6; --paper:#fff; --edge:#dce2ea; --ink:#162132; --muted:#526377; --button:#111827; --button-text:#fff; }
+        :root.studio-theme-dark { --page:#08090c; --paper:#111216; --edge:#343942; --ink:#e8e8ea; --muted:#a7afbb; --button:#e8e8ea; --button-text:#111216; }
+        * { box-sizing:border-box; }
+        body { margin:0; background:var(--page); color:var(--ink); font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif; }
+        main { display:flex; flex-direction:column; gap:16px; min-height:100vh; width:min(1120px,100%); margin:auto; padding:clamp(16px,3vw,34px); }
+        h1 { margin:0; font-size:clamp(23px,3vw,30px); letter-spacing:-.02em; }
+        .editor { display:flex; flex:1; flex-direction:column; gap:12px; padding:16px; background:var(--paper); border:1px solid var(--edge); border-radius:16px; }
+        .editor-header { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+        label { font-weight:700; }
+        #draftStatus { margin-inline-start:auto; color:var(--muted); font-size:12px; }
+        button { padding:7px 12px; border:0; border-radius:8px; background:var(--button); color:var(--button-text); font:inherit; font-weight:650; cursor:pointer; }
+        button:disabled { opacity:.5; cursor:default; }
+        textarea { flex:1; width:100%; min-height:280px; resize:vertical; padding:14px; border:1px solid var(--edge); border-radius:10px; background:var(--page); color:var(--ink); font:inherit; line-height:1.8; }
+        textarea::placeholder { color:var(--muted); }
+        :is(button,textarea):focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1 id="writingTitle" data-i18n="nav.videoPrompts">视频提示词</h1>
+        <section class="editor" aria-labelledby="writingTitle">
+            <div class="editor-header">
+                <label for="writingBody" data-i18n="writing.body">正文</label>
+                <span id="draftStatus" role="status"></span>
+                <button id="copyWriting" type="button" data-i18n="writing.copy" disabled>复制正文</button>
+            </div>
+            <textarea id="writingBody"></textarea>
+        </section>
+    </main>
+    <script>
+        (() => {
+            const i18n = window.StudioI18n;
+            i18n.register({
+                'writing.body': { zh: '正文', en: 'Draft' },
+                'writing.copy': { zh: '复制正文', en: 'Copy text' },
+                'writing.videoPlaceholder': { zh: '写下主体、动作、场景、镜头运动和画面风格…', en: 'Describe the subject, action, setting, camera movement, and visual style…' },
+                'writing.scriptPlaceholder': { zh: '写下场次、人物动作和对白…', en: 'Write scenes, character actions, and dialogue…' },
+                'writing.saved': { zh: '已保存到当前浏览器', en: 'Saved in this browser' },
+                'writing.saveFailed': { zh: '浏览器无法保存草稿，请复制正文备份', en: 'The browser could not save the draft. Copy the text to keep it.' },
+                'writing.copied': { zh: '已复制正文', en: 'Text copied' },
+                'writing.manualCopy': { zh: '正文已选中，请按 Ctrl+C 或 ⌘C 复制', en: 'Text selected. Press Ctrl+C or ⌘C to copy.' },
+            });
+
+            const scriptMode = location.hash === '#script';
+            const storageKey = scriptMode ? 'studio_script_draft' : 'studio_video_prompt_draft';
+            const titleKey = scriptMode ? 'nav.script' : 'nav.videoPrompts';
+            const title = document.getElementById('writingTitle');
+            const editor = document.getElementById('writingBody');
+            const status = document.getElementById('draftStatus');
+            const copy = document.getElementById('copyWriting');
+            title.dataset.i18n = titleKey;
+            editor.dataset.i18nPlaceholder = scriptMode ? 'writing.scriptPlaceholder' : 'writing.videoPlaceholder';
+
+            function showStatus(key){
+                status.dataset.i18n = key;
+                status.textContent = i18n.t(key);
+            }
+
+            try {
+                editor.value = localStorage.getItem(storageKey) || '';
+                if(editor.value) showStatus('writing.saved');
+            } catch {
+                showStatus('writing.saveFailed');
+            }
+            copy.disabled = !editor.value.trim();
+
+            editor.addEventListener('input', () => {
+                copy.disabled = !editor.value.trim();
+                try {
+                    localStorage.setItem(storageKey, editor.value);
+                    showStatus('writing.saved');
+                } catch {
+                    showStatus('writing.saveFailed');
+                }
+            });
+
+            copy.addEventListener('click', async () => {
+                try {
+                    await navigator.clipboard.writeText(editor.value);
+                    showStatus('writing.copied');
+                } catch {
+                    editor.focus();
+                    editor.select();
+                    showStatus('writing.manualCopy');
+                }
+            });
+
+            window.addEventListener('message', event => {
+                if(event.origin === location.origin && event.source === window.parent && event.data?.type === 'studio-lang'){
+                    i18n.apply();
+                }
+            });
+            i18n.apply();
+            document.title = i18n.t(titleKey);
+            window.addEventListener('studio-lang-change', () => { document.title = i18n.t(titleKey); });
+        })();
+    </script>
+</body>
+</html>

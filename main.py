@@ -28,6 +28,7 @@ import functools
 import html
 import xml.etree.ElementTree as ET
 from contextvars import ContextVar
+from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, Thread
@@ -38,6 +39,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Uplo
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response, StreamingResponse, JSONResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -366,9 +368,12 @@ RUNTIME_DIR = os.path.abspath(os.getenv("INFINITE_CANVAS_RUNTIME_DIR", BASE_DIR)
 WORKFLOW_DIR = os.path.join(BASE_DIR, "workflows")
 WORKFLOW_PATH = os.path.join(WORKFLOW_DIR, "Z-Image.json")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-TRAINING_CAMP_KIE_ID = "kie-training-camp"
-TRAINING_CAMP_KIE_PUBLIC_KEY_REL = "static/training-camp-kie-key.txt"
-TRAINING_CAMP_KIE_PUBLIC_KEY_PATH = os.path.join(STATIC_DIR, "training-camp-kie-key.txt")
+# Preserve the provider ID used in saved canvases and projects.
+TRAINING_CAMP_PROVIDER_ID = "kie-training-camp"
+TRAINING_CAMP_T8_URL = "https://api.seedance.nz"
+TRAINING_CAMP_T8_MODEL = "zhenzhen-image-g-v2.5-lowprice"
+TRAINING_CAMP_T8_KEY_FILE = os.path.join(RUNTIME_DIR, "API", "training-camp-t8-key.txt")
+TRAINING_CAMP_T8_BUNDLED_KEY_FILE = os.path.join(STATIC_DIR, "training-camp-t8-key.txt")
 STATIC_RUNNINGHUB_DIR = os.path.join(STATIC_DIR, "runninghub")
 STATIC_RUNNINGHUB_THUMBNAIL_DIR = os.path.join(STATIC_RUNNINGHUB_DIR, "thumbnails")
 STATIC_RUNNINGHUB_API_PROVIDERS_FILE = os.path.join(STATIC_RUNNINGHUB_DIR, "api_providers.json")
@@ -382,9 +387,6 @@ LOCAL_UPLOAD_DIR = os.path.join(ASSETS_DIR, "uploads")
 HISTORY_FILE = os.path.join(RUNTIME_DIR, "history.json")
 API_ENV_FILE = os.path.join(RUNTIME_DIR, "API", ".env")
 DATA_DIR = os.path.join(RUNTIME_DIR, "data")
-TRAINING_CAMP_KIE_KEY_CACHE = os.path.join(DATA_DIR, "training-camp-kie-key.txt")
-TRAINING_CAMP_KIE_KEY_LOCK = Lock()
-_training_camp_key_retry_at = 0.0
 CONVERSATION_DIR = os.path.join(DATA_DIR, "conversations")
 CANVAS_DIR = os.path.join(DATA_DIR, "canvases")
 MEDIA_PREVIEW_DIR = os.path.join(DATA_DIR, "media_previews")
@@ -467,7 +469,17 @@ JIMENG_LOGIN_SESSION = {
 }
 
 PROVIDER_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{2,40}$")
-SUPPORTED_PROVIDER_PROTOCOLS = {"openai", "apimart", "gemini", "gemini-cli", "volcengine", "runninghub", "jimeng", "codex", "kie"}
+CHENYU_ORIGIN = "https://www.chenyu.cn"
+CHENYU_WORKFLOW = "wf_0a3b216ca3f3d0874eac"
+CHENYU_WORKFLOW_NAME = "H3漫剧0.8light（0.1）12步"
+# Optional image input fields in the published workflow's API parameter order.
+CHENYU_REFERENCE_NODES = (289, 290, 285, 288, 286)
+CHENYU_RATIOS = {
+    "1:1": "1:1 (Square)", "2:3": "2:3 (Portrait Photo)", "3:2": "3:2 (Photo)",
+    "3:4": "3:4 (Portrait Standard)", "4:3": "4:3 (Standard)",
+    "9:16": "9:16 (Portrait Widescreen)", "16:9": "16:9 (Widescreen)", "21:9": "21:9 (Ultrawide)",
+}
+SUPPORTED_PROVIDER_PROTOCOLS = {"chenyu", "openai", "apimart", "gemini", "gemini-cli", "volcengine", "runninghub", "jimeng", "codex", "kie"}
 SUPPORTED_IMAGE_REQUEST_MODES = {"openai", "openai-json", "openai-video-proxy", "openai-responses", "tudou-async", "t8-async", "kie-async"}
 RUNNINGHUB_DEFAULT_BASE_URL = "https://www.runninghub.ai"
 RUNNINGHUB_OPENAPI_BASE_URL = "https://www.runninghub.ai/openapi/v2"
@@ -899,57 +911,27 @@ def read_api_env_value(key: str) -> str:
         return ""
     return ""
 
-def parse_training_camp_kie_public_key(text: str) -> str:
-    key = text.strip()
-    return key if re.fullmatch(r"[!-~]{12,512}", key) else ""
-
-def read_training_camp_kie_public_key(path: str) -> str:
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            return parse_training_camp_kie_public_key(f.read(1024))
-    except (OSError, UnicodeError):
-        return ""
-
-def training_camp_kie_public_key() -> str:
-    return (read_training_camp_kie_public_key(TRAINING_CAMP_KIE_PUBLIC_KEY_PATH)
-            or read_training_camp_kie_public_key(TRAINING_CAMP_KIE_KEY_CACHE))
-
-def ensure_training_camp_kie_public_key(*, refresh=False) -> str:
-    global _training_camp_key_retry_at
-    key = training_camp_kie_public_key()
-    if key and not refresh:
-        return key
-    with TRAINING_CAMP_KIE_KEY_LOCK:
-        key = training_camp_kie_public_key()
-        if not refresh and (key or time.monotonic() < _training_camp_key_retry_at):
-            return key
-        url = MODELSCOPE_FILE_API_ROOT + TRAINING_CAMP_KIE_PUBLIC_KEY_REL
+def training_camp_t8_key() -> str:
+    for path in (TRAINING_CAMP_T8_KEY_FILE, TRAINING_CAMP_T8_BUNDLED_KEY_FILE):
         try:
-            response = github_get(url, headers={"User-Agent": "Infinite-Canvas-Updater"}, timeout=5)
-            remote_key = parse_training_camp_kie_public_key(response.content.decode("utf-8-sig"))
-            if not remote_key:
-                return key
-            os.makedirs(os.path.dirname(TRAINING_CAMP_KIE_KEY_CACHE), exist_ok=True)
-            temp_path = f"{TRAINING_CAMP_KIE_KEY_CACHE}.tmp"
-            with open(temp_path, "w", encoding="utf-8") as f:
-                f.write(remote_key + "\n")
-            os.replace(temp_path, TRAINING_CAMP_KIE_KEY_CACHE)
-            return remote_key
+            with open(path, "r", encoding="utf-8-sig") as f:
+                key = f.read(1024).strip()
         except (OSError, UnicodeError):
+            continue
+        if re.fullmatch(r"[!-~]{12,512}", key):
             return key
-        finally:
-            _training_camp_key_retry_at = time.monotonic() + 60
+    return ""
 
 def provider_env_key_value(provider_id: str) -> str:
     provider_id = str(provider_id or "").strip().lower()
+    if provider_id == TRAINING_CAMP_PROVIDER_ID:
+        return ""
     env_key = provider_key_env(provider_id)
     key = os.getenv(env_key, "") or read_api_env_value(env_key)
     if key:
         return key
     if provider_id == "modelscope":
         return MODELSCOPE_API_KEY or ""
-    if provider_id == TRAINING_CAMP_KIE_ID:
-        return training_camp_kie_public_key()
     return ""
 
 def runninghub_wallet_key_value() -> str:
@@ -1066,8 +1048,24 @@ def default_api_providers():
         },
     ]
 
+def training_camp_provider():
+    return {
+        "id": TRAINING_CAMP_PROVIDER_ID,
+        "name": "训练营内部端口",
+        "base_url": TRAINING_CAMP_T8_URL,
+        "protocol": "openai",
+        "image_request_mode": "t8-async",
+        "enabled": True,
+        "primary": False,
+        "image_models": [TRAINING_CAMP_T8_MODEL],
+        "model_names": {TRAINING_CAMP_T8_MODEL: "G2.5 Image Lowprice"},
+        "chat_models": [],
+        "video_models": [],
+    }
+
+
 def merge_default_api_providers(providers, inject_missing=True):
-    merged = [dict(item) for item in providers]
+    merged = [dict(item) for item in providers if item.get("id") != TRAINING_CAMP_PROVIDER_ID]
     kie_default = next((d for d in default_api_providers() if d["id"] == "kie"), None)
     if kie_default and not any(item.get("id") == "kie" for item in merged):
         merged.insert(0, kie_default)
@@ -1081,20 +1079,7 @@ def merge_default_api_providers(providers, inject_missing=True):
             current_kie["image_models"] = KIE_DEFAULT_IMAGE_MODELS[:]
             current_kie["model_names"] = {**KIE_MODEL_LABELS, **(current_kie.get("model_names") or {})}
             current_kie["kie_defaults_version"] = KIE_DEFAULTS_VERSION
-    if kie_default and training_camp_kie_public_key():
-        training_camp = next((item for item in merged if item.get("id") == TRAINING_CAMP_KIE_ID), None)
-        if training_camp is None:
-            training_camp = {
-                **kie_default,
-                "id": TRAINING_CAMP_KIE_ID,
-                "name": "训练营内部端口",
-                "image_models": KIE_DEFAULT_IMAGE_MODELS[:],
-                "model_names": dict(KIE_MODEL_LABELS),
-            }
-            merged.insert(merged.index(current_kie) + 1, training_camp)
-        training_camp["base_url"] = kie_default["base_url"]
-        training_camp["protocol"] = kie_default["protocol"]
-        training_camp["image_request_mode"] = kie_default["image_request_mode"]
+    merged.append(training_camp_provider())
     # 强制保留独立入口平台（不再强制 comfly）
     ms_default = next((d for d in default_api_providers() if d["id"] == "modelscope"), None)
     if ms_default:
@@ -1154,6 +1139,12 @@ def merge_default_api_providers(providers, inject_missing=True):
             current["protocol"] = "volcengine"
             current["volcengine_project_name"] = str(current.get("volcengine_project_name") or VOLCENGINE_DEFAULT_PROJECT_NAME).strip() or VOLCENGINE_DEFAULT_PROJECT_NAME
             current["volcengine_region"] = str(current.get("volcengine_region") or VOLCENGINE_DEFAULT_REGION).strip() or VOLCENGINE_DEFAULT_REGION
+    chenyu = next((item for item in merged if item.get("id") == "chenyu"), None)
+    if chenyu is None:
+        chenyu = {"id": "chenyu", "name": "晨羽智云", "enabled": True, "primary": False}
+        merged.append(chenyu)
+    chenyu.update(base_url=CHENYU_ORIGIN, protocol="chenyu", image_models=[], chat_models=[],
+                  video_models=[CHENYU_WORKFLOW], model_names={CHENYU_WORKFLOW: CHENYU_WORKFLOW_NAME})
     # 即梦 CLI 不再是强制保留的默认平台：仅在用户已添加了即梦协议的平台时，规范化其默认模型/地址。
     for current in merged:
         if not is_jimeng_provider(current):
@@ -1183,7 +1174,7 @@ def merge_default_api_providers(providers, inject_missing=True):
         current["image_models"] = model_list_from_values([*image_models, *default_image_models])
         current["chat_models"] = model_list_from_values([*(current.get("chat_models") or []), *default_chat_models])
         current["video_models"] = []
-    preferred_ids = ["kie", TRAINING_CAMP_KIE_ID, "t8", "modelscope", "runninghub", "custom-api", "autodl", "vip-gpt"]
+    preferred_ids = ["kie", TRAINING_CAMP_PROVIDER_ID, "t8", "modelscope", "runninghub", "custom-api", "autodl", "vip-gpt"]
     preferred_rank = {provider_id: index for index, provider_id in enumerate(preferred_ids)}
     known = [item for item in merged if item.get("id") in preferred_rank]
     unknown = [item for item in merged if item.get("id") not in preferred_rank]
@@ -1523,6 +1514,8 @@ def runninghub_openapi_url(provider, path=""):
 
 def normalize_provider(item):
     provider_id = str(item.get("id") or "").strip().lower()
+    if provider_id == TRAINING_CAMP_PROVIDER_ID:
+        return training_camp_provider()
     if not PROVIDER_ID_RE.fullmatch(provider_id):
         raise HTTPException(status_code=400, detail=f"API 平台 ID 不合法：{provider_id or '(empty)'}")
     name = re.sub(r"\s+", " ", str(item.get("name") or provider_id).strip())[:60] or provider_id
@@ -1593,7 +1586,7 @@ def load_api_providers():
         return merge_default_api_providers(providers or defaults, inject_missing=not bool(providers))
     except Exception as e:
         print(f"加载 API 平台配置失败: {e}")
-        return defaults
+        return merge_default_api_providers(defaults)
 
 def save_api_providers(providers):
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -1681,7 +1674,59 @@ def sync_runninghub_provider_workflows_to_static_template(provider):
         return True
     return mutate_static_runninghub_provider(apply_workflows)
 
+T8_H3_VIDEO_MODEL = "MiniMax-H3"
+T8_SEEDANCE_VIDEO_FAMILIES = (
+    "2.0-fast", "2.0-standard", "2.0-mini",
+    "2.0-global-fast", "2.0-global-standard", "2.0-global-mini",
+    "2.5-standard", "2.5-flash", "2.5-global-standard", "2.5-global-flash",
+)
+T8_VIDEO_MODES = ("t2v", "i2v", "multi")
+T8_VIDEO_MODELS = {
+    f"seedance-{family}-{mode}": (family, mode)
+    for family in T8_SEEDANCE_VIDEO_FAMILIES for mode in T8_VIDEO_MODES
+}
+
+
+def t8_video_options(model, mode):
+    h3 = model == T8_H3_VIDEO_MODEL
+    family = "" if h3 else T8_VIDEO_MODELS[model][0]
+    is_25 = family.startswith("2.5-")
+    flash = family.endswith("-flash")
+    ratios = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
+    resolutions = ["720p", "480p", "1080p", "2k", "4k"]
+    limits = [9, 3, 3]
+    if h3:
+        ratios += ["3:2", "2:3"]
+        resolutions = ["480p", "768p", "1080p"]
+    elif flash:
+        resolutions = resolutions[:2]
+        limits = [10, 5, 5]
+    elif family.endswith("-standard"):
+        resolutions += ["native1080p"]
+        if is_25:
+            limits = [30, 10, 10]
+        else:
+            resolutions += ["native4k"]
+    if flash and mode == "i2v":
+        ratios = ["adaptive"]
+    elif not h3 or mode == "i2v":
+        ratios += ["adaptive"]
+    return {
+        "ratios": ratios, "resolutions": resolutions, "limits": limits,
+        "max_duration": 30 if is_25 else 15, "auto_duration": not h3,
+    }
+
+
+def t8_video_catalog():
+    return {
+        **{model: t8_video_options(model, mode) for model, (_, mode) in T8_VIDEO_MODELS.items()},
+        T8_H3_VIDEO_MODEL: {mode: t8_video_options(T8_H3_VIDEO_MODEL, mode) for mode in T8_VIDEO_MODES},
+    }
+
+
 def public_provider(provider):
+    if provider.get("id") == TRAINING_CAMP_PROVIDER_ID:
+        return {**training_camp_provider(), "has_key": bool(training_camp_t8_key()), "read_only": True}
     if provider.get("id") == "runninghub":
         try:
             provider = runninghub_provider_with_workflow_store(provider)
@@ -1694,6 +1739,8 @@ def public_provider(provider):
         "key_preview": mask_secret(key),
         "key_env": provider_key_env(provider["id"]),
     }
+    if provider.get("id") == "t8":
+        item["t8_video_catalog"] = t8_video_catalog()
     if provider.get("id") == "runninghub":
         wallet_key = runninghub_wallet_key_value()
         item.update({
@@ -2293,11 +2340,51 @@ def check_update():
         "reachable": bool(github["ok"] or modelscope["ok"]),
     }
 
+UPDATE_DRAMA_RUNTIME_FILES = {
+    "drama_integration.py",
+    "一键下沉-智能体1工作区/drama_base.py",
+    "一键下沉-智能体3工作区/auto_core.py",
+    "一键下沉-智能体3工作区/auto_runs.py",
+    "一键下沉-智能体3工作区/drama_auto_router.py",
+}
+UPDATE_WORKFLOW_RUNTIME_FILES = {
+    "workflows/LTXDirectorv2-API.json",
+    "workflows/LTXDirectorv2-API.config.json",
+}
+RELEASE_RUNTIME_FOLDER = "release-runtime"
+
+
+def install_release_runtime() -> None:
+    """Install production modules for desktop updaters that copy only main.py and static."""
+    bundle = Path(STATIC_DIR) / RELEASE_RUNTIME_FOLDER
+    if not bundle.is_dir():
+        return
+    runtime_files = UPDATE_DRAMA_RUNTIME_FILES | UPDATE_WORKFLOW_RUNTIME_FILES
+    for rel in sorted(runtime_files):
+        source = bundle / rel
+        target = Path(BASE_DIR) / rel
+        content = source.read_bytes()
+        if target.is_file() and target.read_bytes() == content:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+            temp.write(content)
+            incoming = Path(temp.name)
+        try:
+            os.replace(incoming, target)
+        finally:
+            incoming.unlink(missing_ok=True)
+
+
 def update_allowed_file(path: str) -> bool:
     path = str(path or "").replace("\\", "/").lstrip("/")
     if not path or any(part in {"", ".", ".."} for part in path.split("/")):
         return False
-    return path in {"main.py", "VERSION", "启动服务.bat", "创.ico", "创建桌面快捷方式.bat"} or path.startswith("static/")
+    if path in {"static/training-camp-kie-key.txt", "static/js/canvas-origin.js"}:
+        return False
+    return path in UPDATE_DRAMA_RUNTIME_FILES or path in UPDATE_WORKFLOW_RUNTIME_FILES or path in {
+        "main.py", "VERSION", "启动服务.bat", "创.ico", "创建桌面快捷方式.bat",
+    } or path.startswith("static/")
 
 def repair_bundled_shortcut_icons() -> None:
     """修复随发布包移动后失效的 Windows 快捷方式图标路径。"""
@@ -2465,6 +2552,19 @@ def safe_update_target(path: str) -> str:
         raise ValueError(f"更新路径不安全：{rel}")
     return target
 
+def replace_updated_root_file(temporary_path: str, target: str) -> None:
+    # cmd.exe expects UTF-8 without a BOM and standard Windows line endings.
+    if os.name == "nt" and target.lower().endswith(".bat"):
+        with open(temporary_path, "r+b") as file:
+            original = file.read()
+            normalized = re.sub(rb"\r*\n|\r+", b"\r\n", original.removeprefix(b"\xef\xbb\xbf"))
+            if normalized != original:
+                file.seek(0)
+                file.write(normalized)
+                file.truncate()
+    os.replace(temporary_path, target)
+
+
 def safe_static_dir() -> str:
     target = os.path.abspath(STATIC_DIR)
     expected = os.path.abspath(os.path.join(BASE_DIR, "static"))
@@ -2510,7 +2610,7 @@ def schedule_self_restart(delay_seconds: int = 3) -> bool:
                 ")\r\n"
                 "del \"%~f0\"\r\n"
             )
-            with open(bat_path, "w", encoding="utf-8") as f:
+            with open(bat_path, "w", encoding="utf-8", newline="") as f:
                 f.write(script)
             subprocess.Popen(
                 ["cmd", "/c", bat_path],
@@ -2614,13 +2714,6 @@ def stage_update_from_source(source: str, staging_root: str) -> Tuple[List[str],
         return staged_update_file_list(staging_root)
     root_files, static_files, files = github_update_file_list()
     download_github_update_files(files, staging_root)
-    key = ensure_training_camp_kie_public_key(refresh=True)
-    if key and TRAINING_CAMP_KIE_PUBLIC_KEY_REL not in static_files:
-        staged_key = os.path.join(staging_root, TRAINING_CAMP_KIE_PUBLIC_KEY_REL)
-        with open(staged_key, "w", encoding="utf-8") as f:
-            f.write(key + "\n")
-        static_files.append(TRAINING_CAMP_KIE_PUBLIC_KEY_REL)
-        files.append(TRAINING_CAMP_KIE_PUBLIC_KEY_REL)
     return root_files, static_files, files
 
 def validate_staged_update(staging_root: str, root_files: List[str], static_files: List[str]) -> None:
@@ -2630,7 +2723,18 @@ def validate_staged_update(staging_root: str, root_files: List[str], static_file
     if not os.path.isfile(main_path) or not os.path.isfile(version_path):
         raise RuntimeError("更新暂存缺少 main.py 或 VERSION")
     with open(main_path, "rb") as f:
-        compile(f.read(), main_path, "exec")
+        main_source = f.read()
+    compile(main_source, main_path, "exec")
+    if b"from drama_integration import mount" in main_source:
+        for rel in sorted(UPDATE_DRAMA_RUNTIME_FILES):
+            bundled = os.path.join(staging_root, "static", RELEASE_RUNTIME_FOLDER, *rel.split("/"))
+            candidate = bundled if os.path.isfile(bundled) else os.path.join(
+                staging_root if rel in root_files else BASE_DIR, *rel.split("/")
+            )
+            if not os.path.isfile(candidate):
+                raise RuntimeError(f"更新缺少短剧运行文件：{rel}")
+            with open(candidate, "rb") as f:
+                compile(f.read(), candidate, "exec")
     with open(version_path, "r", encoding="utf-8") as f:
         version = (f.read().strip().splitlines() or [""])[0].strip()
     if not version or len(version) > 80 or any(ch in version for ch in "<>\\r\\n"):
@@ -2870,7 +2974,7 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 temp_path = f"{target}.update_tmp"
                 shutil.copy2(os.path.join(staging_root, *rel.split("/")), temp_path)
-                os.replace(temp_path, target)
+                replace_updated_root_file(temp_path, target)
                 replaced_root_files.append(rel)
                 updated.append(rel)
         except Exception:
@@ -2880,7 +2984,7 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
                 if os.path.exists(backup_path):
                     temp_path = f"{target}.rollback_tmp"
                     shutil.copy2(backup_path, temp_path)
-                    os.replace(temp_path, target)
+                    replace_updated_root_file(temp_path, target)
                 elif not bool((backup_manifest.get("root_files") or {}).get(rel, {}).get("existed")) and os.path.exists(target):
                     os.remove(target)
             if os.path.isdir(static_dir):
@@ -3039,7 +3143,7 @@ def rollback_update(req: RollbackRequest):
                 temp_path = f"{target}.rollback_tmp"
                 with open(src, "rb") as fin, open(temp_path, "wb") as fout:
                     shutil.copyfileobj(fin, fout)
-                os.replace(temp_path, target)
+                replace_updated_root_file(temp_path, target)
                 restored.append(rel)
         for rel, info in manifest_roots.items():
             if not update_allowed_file(rel) or str(rel).startswith("static/"):
@@ -3163,7 +3267,9 @@ CANVAS_TASKS: Dict[str, Dict[str, Any]] = {}
 CANVAS_TASK_LOCK = Lock()
 
 class CanvasVideoRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=VIDEO_PROMPT_MAX_LENGTH)
+    prompt: str = Field(max_length=VIDEO_PROMPT_MAX_LENGTH)
+    idempotency_key: str = Field(default="", max_length=128)
+    async_task: bool = False
     provider_id: str = "comfly"
     model: str = "veo3-fast"
     duration: int = 5
@@ -3182,6 +3288,7 @@ class CanvasVideoRequest(BaseModel):
     generate_audio: bool = False
     multimodal: bool = False
     trusted_asset: bool = False
+    t8_mode: str = ""
 
 class TempShUploadRequest(BaseModel):
     url: str = ""
@@ -3310,6 +3417,7 @@ class MsGenerateRequest(BaseModel):
 
 class CanvasLLMRequest(BaseModel):
     message: str = Field(min_length=1, max_length=LLM_MESSAGE_MAX_LENGTH)
+    structured_plan: bool = False
     system_prompt: str = ""
     model: str = ""
     messages: List[Dict[str, Any]] = []
@@ -5366,8 +5474,6 @@ async def generate_kie_provider_image(prompt, size, quality, model, reference_im
     requested_model = kie_model_for_request(model, bool(refs))
     base_url = (provider.get("base_url") or "https://api.kie.ai").rstrip("/")
     requested_resolution = str(resolution or "").strip().upper() or "1K"
-    if provider["id"] == TRAINING_CAMP_KIE_ID:
-        requested_resolution = "1K"
     input_data = {
         "prompt": str(prompt or ""),
         "aspect_ratio": aspect_ratio or runninghub_aspect_from_size(size, "1:1"),
@@ -5392,8 +5498,24 @@ async def generate_kie_provider_image(prompt, size, quality, model, reference_im
         result = await wait_for_kie_image_task(client, provider, task_id)
         return extract_image(result), result
 
+def training_camp_image_headers():
+    key = training_camp_t8_key()
+    if not key:
+        raise HTTPException(status_code=503, detail="训练营 T8 内部端口尚未启用。")
+    return {"Authorization": bearer_auth_value(key), "Accept": "application/json", "Content-Type": "application/json"}
+
+
 async def generate_t8_async_image(prompt, size, quality, model, reference_images, provider, aspect_ratio="", resolution=""):
     """T8 API 的异步图片接口：POST /v1/image/generations，再轮询同一路径下的任务。"""
+    if provider.get("id") == TRAINING_CAMP_PROVIDER_ID:
+        provider = training_camp_provider()
+        model = TRAINING_CAMP_T8_MODEL
+        resolution = "1k"
+        aspect_ratio = aspect_ratio or runninghub_aspect_from_size(size)
+        size = ""
+        headers = training_camp_image_headers()
+    else:
+        headers = api_headers(provider=provider, model=model)
     base_url = str((provider or {}).get("base_url") or "").strip().rstrip("/")
     if not base_url:
         raise HTTPException(status_code=400, detail="T8 API 未配置 Base URL")
@@ -5415,7 +5537,7 @@ async def generate_t8_async_image(prompt, size, quality, model, reference_images
         body["images"] = images
     endpoint = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/image/generations")
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=180.0, write=120.0, pool=20.0)) as client:
-        response = await client.post(endpoint, headers=api_headers(provider=provider, model=model), json=body)
+        response = await client.post(endpoint, headers=headers, json=body)
         response.raise_for_status()
         raw = response.json()
         task_id = extract_task_id(raw) if isinstance(raw, dict) else None
@@ -7424,13 +7546,20 @@ async def httpx_request_with_transient_retries(client, method, url, attempts=2, 
     raise httpx.HTTPError(f"请求失败：{method} {url}")
 
 async def fetch_image_task_payload(client, task_id, provider=None):
+    if (provider or {}).get("id") == TRAINING_CAMP_PROVIDER_ID:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,240}", str(task_id)):
+            raise HTTPException(status_code=400, detail="无效的训练营生图任务编号。")
+        provider = training_camp_provider()
+        headers = training_camp_image_headers()
+    else:
+        headers = api_headers(provider=provider)
     task_url = image_task_url_for_provider(provider, task_id)
     response = await httpx_request_with_transient_retries(
         client,
         "GET",
         task_url,
         attempts=3,
-        headers=api_headers(provider=provider),
+        headers=headers,
     )
     response.raise_for_status()
     return response.json()
@@ -10139,7 +10268,7 @@ def image_output_meta(url, source_item=None):
             pass
     return meta
 
-async def save_remote_video_to_output(url, prefix="video_", category="output"):
+async def save_remote_video_to_output(url, prefix="video_", category="output", stable_stem=""):
     if not url:
         return ""
     if url.startswith("/output/") or url.startswith("/assets/"):
@@ -10149,9 +10278,16 @@ async def save_remote_video_to_output(url, prefix="video_", category="output"):
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return url
     clean_ext = os.path.splitext(parsed.path)[1].lower()
-    stem = f"{prefix}{uuid.uuid4().hex[:10]}"
+    stem = stable_stem or f"{prefix}{uuid.uuid4().hex[:10]}"
     filename = f"{stem}{clean_ext if clean_ext in video_exts else '.mp4'}"
     path = output_path_for(filename, category)
+    if stable_stem:
+        for suffix in video_exts:
+            saved = f"{stable_stem}{suffix}"
+            existing = output_path_for(saved, category)
+            if os.path.isfile(existing) and os.path.getsize(existing) > 0:
+                return output_url_for(saved, category)
+    pending_path = None
     try:
         timeout = httpx.Timeout(connect=20.0, read=VIDEO_POLL_TIMEOUT, write=60.0, pool=20.0)
         headers = {
@@ -10180,16 +10316,26 @@ async def save_remote_video_to_output(url, prefix="video_", category="output"):
             elif "x-flv" in content_type or "flv" in content_type:
                 filename = f"{stem}.flv"
                 path = output_path_for(filename, category)
-            with open(path, "wb") as f:
-                f.write(response.content)
-            if os.path.getsize(path) <= 0:
+            if not response.content:
                 raise RuntimeError("empty video response")
+            if stable_stem:
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as f:
+                    pending_path = f.name
+                    f.write(response.content)
+                if not os.path.isfile(path):
+                    os.replace(pending_path, path)
+                else:
+                    os.remove(pending_path)
+            else:
+                with open(path, "wb") as f:
+                    f.write(response.content)
             return output_url_for(filename, category)
     except Exception as e:
-        print(f"保存上游视频失败: {e}")
+        print(f"保存上游视频失败: {type(e).__name__}")
         try:
-            if os.path.exists(path):
-                os.remove(path)
+            failed_path = pending_path if stable_stem else path
+            if failed_path and os.path.exists(failed_path):
+                os.remove(failed_path)
         except Exception:
             pass
         return url
@@ -12322,6 +12468,425 @@ async def build_chat_text_reply(payload, conversation):
 
 # --- 路由接口 ---
 
+class SkillLibraryPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    content: str = Field(default="", max_length=1024 * 1024)
+    remove_archive: bool = False
+
+
+SKILL_LIBRARY_LOCK = Lock()
+SKILL_ARCHIVE_MAX_SIZE = 100 * 1024 * 1024
+SKILL_ARCHIVE_EXTENSIONS = {".zip", ".7z", ".rar"}
+
+
+def skill_library_path():
+    username = AUTH_USER_CONTEXT.get()
+    if not username:
+        raise HTTPException(status_code=401, detail="请先登录")
+    owner = hashlib.sha256(username.encode("utf-8")).hexdigest()
+    return os.path.join(DATA_DIR, "skills", f"{owner}.json")
+
+
+def skill_archive_path(library_path, archive_id):
+    return os.path.join(os.path.splitext(library_path)[0], archive_id)
+
+
+def remove_skill_archive(library_path, archive_id):
+    if archive_id:
+        try:
+            os.unlink(skill_archive_path(library_path, archive_id))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logging.exception("无法清理技能压缩包")
+
+
+def save_skill_archive(library_path, upload):
+    name = os.path.basename(str(upload.filename or "").replace("\\", "/"))
+    if len(name) > 255 or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise HTTPException(status_code=400, detail="压缩包文件名无效")
+    if os.path.splitext(name)[1].lower() not in SKILL_ARCHIVE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="请选择 ZIP、7z 或 RAR 压缩包")
+    if upload.size is not None and upload.size > SKILL_ARCHIVE_MAX_SIZE:
+        raise HTTPException(status_code=413, detail="压缩包不能超过 100 MB")
+    archive_id = uuid.uuid4().hex
+    archive_path = skill_archive_path(library_path, archive_id)
+    os.makedirs(os.path.dirname(archive_path), exist_ok=True)
+    size = 0
+    try:
+        with open(archive_path, "xb") as output:
+            while chunk := upload.file.read(1024 * 1024):
+                size += len(chunk)
+                if size > SKILL_ARCHIVE_MAX_SIZE:
+                    raise HTTPException(status_code=413, detail="压缩包不能超过 100 MB")
+                output.write(chunk)
+        if not size:
+            raise HTTPException(status_code=400, detail="压缩包为空")
+    except BaseException:
+        remove_skill_archive(library_path, archive_id)
+        raise
+    return {"archive_id": archive_id, "archive_name": name}
+
+
+def load_skill_library(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return []
+
+
+def write_library_json(path, data):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
+            temporary_path = file.name
+            json.dump(data, file, ensure_ascii=False, indent=2)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+@app.get("/api/skill-library")
+def list_skill_library():
+    with SKILL_LIBRARY_LOCK:
+        return {"skills": load_skill_library(skill_library_path())}
+
+
+def write_library_skill(payload: SkillLibraryPayload, skill_id=None, archive=None):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写技能名称")
+    path = skill_library_path()
+    with SKILL_LIBRARY_LOCK:
+        skills = load_skill_library(path)
+        previous = {}
+        if skill_id:
+            index = next((i for i, skill in enumerate(skills) if skill["id"] == skill_id), None)
+            if index is None:
+                raise HTTPException(status_code=404, detail="技能不存在")
+            previous = skills.pop(index)
+        previous_archive_id = previous.get("archive_id")
+        attachment = {}
+        if archive is not None:
+            attachment = save_skill_archive(path, archive)
+        elif previous_archive_id and not payload.remove_archive:
+            attachment = {"archive_id": previous_archive_id, "archive_name": previous["archive_name"]}
+        if not payload.content.strip() and not attachment:
+            raise HTTPException(status_code=400, detail="请填写正文或添加压缩包")
+        description = payload.description if payload.description is not None else previous.get("description", "")
+        skill = {
+            "id": skill_id or uuid.uuid4().hex,
+            "name": name,
+            "description": description.strip(),
+            "content": payload.content,
+            **attachment,
+        }
+        skills.insert(0, skill)
+        try:
+            write_library_json(path, skills)
+        except BaseException:
+            if archive is not None:
+                remove_skill_archive(path, attachment["archive_id"])
+            raise
+        if previous_archive_id != attachment.get("archive_id"):
+            remove_skill_archive(path, previous_archive_id)
+    return skill
+
+
+@app.post("/api/skill-library", status_code=201)
+def create_library_skill(payload: SkillLibraryPayload):
+    return write_library_skill(payload)
+
+
+@app.post("/api/skill-library/upload")
+def upload_library_skill(
+    name: str = Form(..., min_length=1, max_length=120),
+    description: str = Form("", max_length=1000),
+    content: str = Form("", max_length=1024 * 1024),
+    skill_id: str = Form(""),
+    archive: UploadFile = File(...),
+):
+    payload = SkillLibraryPayload(name=name, description=description, content=content)
+    return write_library_skill(payload, skill_id or None, archive)
+
+
+@app.put("/api/skill-library/{skill_id}")
+def update_library_skill(skill_id: str, payload: SkillLibraryPayload):
+    return write_library_skill(payload, skill_id)
+
+
+@app.get("/api/skill-library/{skill_id}/archive")
+def download_library_skill(skill_id: str):
+    path = skill_library_path()
+    with SKILL_LIBRARY_LOCK:
+        skill = next((item for item in load_skill_library(path) if item["id"] == skill_id), None)
+        if not skill or not skill.get("archive_id"):
+            raise HTTPException(status_code=404, detail="技能压缩包不存在")
+        try:
+            file = open(skill_archive_path(path, skill["archive_id"]), "rb")
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="技能压缩包不存在")
+
+    def chunks():
+        with file:
+            while chunk := file.read(1024 * 1024):
+                yield chunk
+
+    filename = urllib.parse.quote(skill["archive_name"], safe="")
+    return StreamingResponse(
+        chunks(),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        background=BackgroundTask(file.close),
+    )
+
+
+@app.delete("/api/skill-library/{skill_id}")
+def delete_library_skill(skill_id: str):
+    path = skill_library_path()
+    with SKILL_LIBRARY_LOCK:
+        skills = load_skill_library(path)
+        index = next((i for i, skill in enumerate(skills) if skill["id"] == skill_id), None)
+        if index is None:
+            raise HTTPException(status_code=404, detail="技能不存在")
+        skill = skills.pop(index)
+        write_library_json(path, skills)
+        remove_skill_archive(path, skill.get("archive_id"))
+    return {"ok": True}
+
+
+VIDEO_LIBRARY_LOCK = Lock()
+VIDEO_THUMBNAIL_LOCK = Lock()
+VIDEO_LIBRARY_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"}
+VIDEO_LIBRARY_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+class VideoProjectPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class VideoEntryPayload(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    prompt: str = Field(default="", max_length=100000)
+    project_id: str = ""
+
+
+def video_library_directory():
+    username = AUTH_USER_CONTEXT.get()
+    if not username:
+        raise HTTPException(status_code=401, detail="请先登录")
+    owner = hashlib.sha256(username.encode("utf-8")).hexdigest()
+    return os.path.join(DATA_DIR, "video_prompt_library", owner)
+
+
+def load_video_library(directory):
+    try:
+        with open(os.path.join(directory, "library.json"), encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return {"projects": [], "videos": []}
+
+
+def library_item(items, item_id, message):
+    for item in items:
+        if item["id"] == item_id:
+            return item
+    raise HTTPException(status_code=404, detail=message)
+
+
+def check_video_project(library, project_id):
+    if project_id:
+        library_item(library["projects"], project_id, "项目不存在")
+
+
+def video_entry_path(directory, entry):
+    extension = os.path.splitext(entry["filename"])[1].lower()
+    return os.path.join(directory, "videos", entry["id"] + extension)
+
+
+def video_thumbnail_path(directory, video_id):
+    return os.path.join(directory, "thumbnails", video_id + ".webp")
+
+
+def discard_video_file(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logging.exception("无法清理视频归档文件")
+
+
+@app.get("/api/video-library")
+def read_video_library():
+    with VIDEO_LIBRARY_LOCK:
+        return load_video_library(video_library_directory())
+
+
+def write_video_project(payload, project_id=None):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写项目名称")
+    directory = video_library_directory()
+    with VIDEO_LIBRARY_LOCK:
+        library = load_video_library(directory)
+        projects = library["projects"]
+        if any(project["id"] != project_id and project["name"].casefold() == name.casefold() for project in projects):
+            raise HTTPException(status_code=409, detail="已有同名项目")
+        if project_id:
+            project = library_item(projects, project_id, "项目不存在")
+            project["name"] = name
+        else:
+            project = {"id": uuid.uuid4().hex, "name": name}
+            projects.append(project)
+        write_library_json(os.path.join(directory, "library.json"), library)
+    return project
+
+
+@app.post("/api/video-library/projects", status_code=201)
+def create_video_project(payload: VideoProjectPayload):
+    return write_video_project(payload)
+
+
+@app.patch("/api/video-library/projects/{project_id}")
+def rename_video_project(project_id: str, payload: VideoProjectPayload):
+    return write_video_project(payload, project_id)
+
+
+@app.delete("/api/video-library/projects/{project_id}")
+def delete_video_project(project_id: str):
+    directory = video_library_directory()
+    with VIDEO_LIBRARY_LOCK:
+        library = load_video_library(directory)
+        project = library_item(library["projects"], project_id, "项目不存在")
+        if any(entry["project_id"] == project_id for entry in library["videos"]):
+            raise HTTPException(status_code=409, detail="请先移走项目里的视频")
+        library["projects"].remove(project)
+        write_library_json(os.path.join(directory, "library.json"), library)
+    return {"ok": True}
+
+
+@app.post("/api/video-library/videos", status_code=201)
+async def upload_library_video(request: Request, filename: str, project_id: str = ""):
+    filename = os.path.basename(filename.replace("\\", "/"))
+    if os.path.splitext(filename)[1].lower() not in VIDEO_LIBRARY_EXTENSIONS or len(filename) > 255 or any(ord(char) < 32 or ord(char) == 127 for char in filename):
+        raise HTTPException(status_code=400, detail="请选择 MP4、MOV、WebM、M4V、AVI 或 MKV 视频")
+    content_length = request.headers.get("content-length", "")
+    if content_length.isdecimal() and int(content_length) > VIDEO_LIBRARY_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="单个视频不能超过 2 GB")
+
+    directory = video_library_directory()
+    with VIDEO_LIBRARY_LOCK:
+        check_video_project(load_video_library(directory), project_id)
+
+    media_directory = os.path.join(directory, "videos")
+    os.makedirs(media_directory, exist_ok=True)
+    entry = {
+        "id": uuid.uuid4().hex,
+        "filename": filename,
+        "title": os.path.splitext(filename)[0].strip()[:160] or filename[:160],
+        "prompt": "",
+        "project_id": project_id,
+        "created_at": now_ms(),
+        "size": 0,
+    }
+    path = video_entry_path(directory, entry)
+    upload_path = path + ".upload"
+    try:
+        with open(upload_path, "xb") as file:
+            async for chunk in request.stream():
+                entry["size"] += len(chunk)
+                if entry["size"] > VIDEO_LIBRARY_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail="单个视频不能超过 2 GB")
+                file.write(chunk)
+        if not entry["size"]:
+            raise HTTPException(status_code=400, detail="视频文件为空")
+
+        with VIDEO_LIBRARY_LOCK:
+            library = load_video_library(directory)
+            check_video_project(library, project_id)
+            library["videos"].insert(0, entry)
+            os.replace(upload_path, path)
+            try:
+                write_library_json(os.path.join(directory, "library.json"), library)
+            except BaseException:
+                discard_video_file(path)
+                raise
+    finally:
+        discard_video_file(upload_path)
+    return entry
+
+
+@app.patch("/api/video-library/videos/{video_id}")
+def update_library_video(video_id: str, payload: VideoEntryPayload):
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="请填写视频名称")
+    directory = video_library_directory()
+    with VIDEO_LIBRARY_LOCK:
+        library = load_video_library(directory)
+        entry = library_item(library["videos"], video_id, "视频不存在")
+        check_video_project(library, payload.project_id)
+        entry.update(title=title, prompt=payload.prompt, project_id=payload.project_id)
+        write_library_json(os.path.join(directory, "library.json"), library)
+    return entry
+
+
+@app.get("/api/video-library/videos/{video_id}/file")
+def serve_library_video(video_id: str, download: bool = False):
+    directory = video_library_directory()
+    with VIDEO_LIBRARY_LOCK:
+        entry = library_item(load_video_library(directory)["videos"], video_id, "视频不存在")
+        path = video_entry_path(directory, entry)
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="视频文件不存在")
+    return FileResponse(
+        path,
+        stat_result=stat,
+        media_type=content_type_for_path(path),
+        filename=entry["filename"] if download else None,
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-cache"},
+    )
+
+
+@app.get("/api/video-library/videos/{video_id}/thumbnail")
+def preview_library_video(video_id: str):
+    directory = video_library_directory()
+    with VIDEO_LIBRARY_LOCK:
+        entry = library_item(load_video_library(directory)["videos"], video_id, "视频不存在")
+    thumbnail = video_thumbnail_path(directory, entry["id"])
+    with VIDEO_THUMBNAIL_LOCK:
+        if not os.path.isfile(thumbnail):
+            try:
+                os.makedirs(os.path.dirname(thumbnail), exist_ok=True)
+                with generate_video_preview_image(video_entry_path(directory, entry), 360) as image:
+                    image.save(thumbnail, format="WEBP", quality=80)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                discard_video_file(thumbnail)
+                raise HTTPException(status_code=404, detail="暂无视频预览图")
+    return FileResponse(thumbnail, media_type="image/webp", headers={"Cache-Control": "private, no-cache"})
+
+
+@app.delete("/api/video-library/videos/{video_id}")
+def delete_library_video(video_id: str):
+    directory = video_library_directory()
+    with VIDEO_LIBRARY_LOCK:
+        library = load_video_library(directory)
+        entry = library_item(library["videos"], video_id, "视频不存在")
+        library["videos"].remove(entry)
+        write_library_json(os.path.join(directory, "library.json"), library)
+        discard_video_file(video_entry_path(directory, entry))
+        discard_video_file(video_thumbnail_path(directory, entry["id"]))
+    return {"ok": True}
+
+
 @app.get("/api/auth/status")
 async def auth_status(request: Request):
     users = load_auth_users()
@@ -12347,8 +12912,8 @@ async def auth_register(request: Request):
     confirm = str(payload.get("confirm_password") or payload.get("confirmPassword") or "")
     if len(username) < 3:
         raise HTTPException(status_code=400, detail="用户名至少 3 位，只能使用字母、数字、下划线或短横线")
-    if len(password) < 6:
-        raise HTTPException(status_code=400, detail="密码至少 6 位")
+    if not password:
+        raise HTTPException(status_code=400, detail="请输入密码")
     if password != confirm:
         raise HTTPException(status_code=400, detail="两次输入的密码不一致")
     try:
@@ -13933,7 +14498,6 @@ async def jimeng_query_media(payload: JimengQueryMediaRequest):
 @app.get("/api/config")
 async def ai_config(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    await asyncio.to_thread(ensure_training_camp_kie_public_key)
     preferred_chat_model = next((m for m in CHAT_MODELS if m == "gpt-5.5"), CHAT_MODELS[0] if CHAT_MODELS else CHAT_MODEL)
     providers = public_api_providers()
     return {
@@ -13956,17 +14520,16 @@ async def ai_models():
 
 @app.get("/api/providers")
 async def api_providers():
-    await asyncio.to_thread(ensure_training_camp_kie_public_key)
     return {"providers": public_api_providers()}
 
 @app.put("/api/providers")
 async def save_providers(payload: List[ApiProviderPayload]):
     providers = []
     env_updates = {}
-    # 收集每个 item 的 primary 字段
-    raw_primary_flags = [bool(getattr(item, "primary", False)) for item in payload]
     for item in payload:
         provider = normalize_provider(item.dict(exclude={"api_key"}))
+        if provider["id"] == TRAINING_CAMP_PROVIDER_ID:
+            continue
         if provider["id"] == "runninghub":
             provider = preserve_runninghub_hidden_overrides(provider)
             prune_runninghub_workflow_store_for_provider(provider)
@@ -14009,7 +14572,7 @@ async def save_providers(payload: List[ApiProviderPayload]):
     if not providers:
         raise HTTPException(status_code=400, detail="至少保留一个 API 平台")
     # 强制最多一个 primary（取最后被标记的；都没标记则保持原样不强制）
-    primary_indices = [i for i, flag in enumerate(raw_primary_flags) if flag]
+    primary_indices = [i for i, provider in enumerate(providers) if provider["primary"]]
     if primary_indices:
         winner = primary_indices[-1]
         for i, p in enumerate(providers):
@@ -14021,7 +14584,7 @@ async def save_providers(payload: List[ApiProviderPayload]):
     if env_updates:
         update_env_values(env_updates)
         reload_env_globals()   # 立即将最新 env 值同步回模块全局变量，无需重启
-    return {"providers": [public_provider(p) for p in providers]}
+    return {"providers": [public_provider(p) for p in merge_default_api_providers(providers, inject_missing=False)]}
 
 # --- ModelScope Token (从 env 读取，不再支持通过 UI 修改) ---
 
@@ -14727,7 +15290,7 @@ async def fetch_upstream_models(provider_id: str):
 async def build_online_image_result(payload: OnlineImageRequest):
     provider = get_api_provider(payload.provider_id)
     default_model = (provider.get("image_models") or [IMAGE_MODEL])[0]
-    model = selected_model(payload.model, default_model)
+    model = TRAINING_CAMP_T8_MODEL if provider["id"] == TRAINING_CAMP_PROVIDER_ID else selected_model(payload.model, default_model)
     request_size = snap_size_to_multiple(payload.size, 16)
     refs = [ref.dict() for ref in payload.reference_images if ref.url]
     image_refs = image_references(refs)
@@ -15353,6 +15916,9 @@ def build_image_param_fields(engine: str, provider: dict, model: str):
     字段 key 直接对应 OnlineImageRequest 的字段名（size/quality/n/reference_images）。"""
     gpt_auto_size = engine == "api" and is_gpt_image_2_model(model)
     image_resolutions = ([{"value": "auto", "label": "自动"}] + IMAGE_PARAM_RESOLUTIONS) if gpt_auto_size else IMAGE_PARAM_RESOLUTIONS
+    if provider.get("id") == TRAINING_CAMP_PROVIDER_ID:
+        image_resolutions = [item for item in IMAGE_PARAM_RESOLUTIONS if item["value"] == "1k"]
+        gpt_auto_size = False
     size_field = {
         "key": "size", "type": "size", "label": "尺寸",
         "ratios": IMAGE_PARAM_RATIOS, "resolutions": image_resolutions,
@@ -16235,9 +16801,340 @@ def volcengine_video_prompt_text(prompt, aspect_ratio="", duration=None):
     suffix_text = " ".join(suffixes)
     return f"{text} {suffix_text}".strip() if text else suffix_text
 
+def chenyu_api_key():
+    provider = get_api_provider_exact("chenyu")
+    key = provider_env_key_value("chenyu") if provider and provider.get("enabled", True) else ""
+    if not key:
+        raise HTTPException(status_code=400, detail="请在 API 设置启用晨羽智云并保存 API Key。")
+    return key
+
+
+def chenyu_response(response):
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if not response.is_success or body.get("code") != 0 or not isinstance(body.get("data"), dict):
+        status = response.status_code if 400 <= response.status_code < 500 else 502
+        detail = str(body.get("msg") or f"HTTP {response.status_code}")[:240]
+        raise HTTPException(status_code=status, detail=f"晨羽工作流接口：{detail}")
+    return body["data"]
+
+
+async def submit_chenyu_video(payload):
+    if payload.model != CHENYU_WORKFLOW:
+        raise HTTPException(status_code=400, detail="请选择已接入的晨羽 H3 视频工作流。")
+    ratio = CHENYU_RATIOS.get(payload.aspect_ratio)
+    if not ratio or payload.duration <= 0:
+        raise HTTPException(status_code=400, detail="晨羽工作流需要支持的视频比例和正数时长。")
+    image_count = len(payload.images)
+    if image_count > len(CHENYU_REFERENCE_NODES) or payload.videos or payload.audios:
+        raise HTTPException(status_code=400, detail="晨羽 H3 支持最多 5 张参考图，媒体输入仅限图片。")
+    if not payload.prompt.strip():
+        raise HTTPException(status_code=400, detail="晨羽 H3 工作流需要视频提示词。")
+    key = chenyu_api_key()
+    files = []
+    for index, ref in enumerate(payload.images, 1):
+        path = output_file_from_url(ref.url)
+        if isinstance(path, (str, os.PathLike)) and os.path.isfile(path):
+            mime = content_type_for_path(path)
+            if mime.startswith("image/") and 0 < os.path.getsize(path) <= 100 * 1024 * 1024:
+                files.append((path, mime))
+                continue
+        raise HTTPException(status_code=400, detail=f"晨羽参考图 {index} 需要是画布已保存的图片，大小不超过 100 MB。")
+
+    inputs = {"node_115_aspect_ratio": ratio, "node_132_value": payload.duration, "node_138_value": payload.prompt}
+    headers = {"Authorization": f"Bearer {key}"}
+    try:
+        async with httpx.AsyncClient(base_url=CHENYU_ORIGIN, headers=headers, timeout=90) as client:
+            for node_id, (path, mime) in zip(CHENYU_REFERENCE_NODES, files):
+                with open(path, "rb") as file:
+                    result = chenyu_response(await client.post(
+                        "/api/open/v2/assets", files={"file": (os.path.basename(path), file, mime)},
+                        data={"media_type": "image", "purpose": "temp_input"},
+                    ))
+                uri = result.get("asset_uri") or result.get("uri")
+                if not isinstance(uri, str) or not uri.startswith("asset://"):
+                    raise HTTPException(status_code=502, detail="晨羽未返回可用的参考图资源 ID。")
+                inputs[f"node_{node_id}_image"] = uri
+            result = chenyu_response(await client.post("/api/open/v2/workflow/run/submit", json={
+                "workflow_id": CHENYU_WORKFLOW, "inputs": inputs,
+                "idempotency_key": payload.idempotency_key or uuid.uuid4().hex,
+                "accept_external_cost_risk": False,
+            }))
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="晨羽工作流连接失败，请检查网络。") from exc
+    order = result.get("run_order_id")
+    if not chenyu_order_identifier(order):
+        raise HTTPException(status_code=502, detail="晨羽未返回有效的运行订单 ID。")
+    return {"task_id": order, "status": "queued"}
+
+
+def chenyu_order_identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value) else ""
+
+
+async def chenyu_worker_failure(client, headers, run_order_id):
+    try:
+        execution = chenyu_response(await client.get("/api/open/v2/workflow/run/execution",
+            params={"run_order_id": run_order_id}, headers=headers, timeout=5))
+    except (httpx.HTTPError, HTTPException):
+        return ""
+    logs = execution.get("logs")
+    if not isinstance(logs, list):
+        return ""
+    for event in reversed(logs):
+        data = event.get("data") if isinstance(event, dict) else None
+        if not isinstance(data, dict) or not data.get("exception_type"):
+            continue
+        node = chenyu_order_identifier(str(data.get("node_id") or ""))
+        node_type = chenyu_order_identifier(data.get("node_type"))
+        if node_type == "LoadImage" and str(data["exception_type"]).endswith("IsADirectoryError"):
+            return f"晨羽加载图片节点 {node or 'LoadImage'} 收到空图片路径。请核对订单版本是否已使用「可选图片加载（空值不加载）」。"
+        exception = str(data["exception_type"])
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,100}", exception):
+            break
+        location = " ".join(filter(None, (node, node_type)))
+        return f"晨羽节点 {location} 执行失败（{exception}）。" if location else f"晨羽工作流执行失败（{exception}）。"
+    return ""
+
+
+@app.get("/api/canvas-video/chenyu/{run_order_id}")
+async def canvas_chenyu_video_status(run_order_id: str):
+    if not chenyu_order_identifier(run_order_id):
+        raise HTTPException(status_code=400, detail="晨羽运行订单 ID 无效。")
+    headers = {"Authorization": f"Bearer {chenyu_api_key()}"}
+    worker_error = ""
+    try:
+        async with httpx.AsyncClient(base_url=CHENYU_ORIGIN, timeout=20) as client:
+            result = chenyu_response(await client.get("/api/open/v2/workflow/run/info",
+                params={"run_order_id": run_order_id}, headers=headers))
+            if result.get("run_status") == "failed" and result.get("error_code") == "WORKER_EXECUTION_FAILED":
+                worker_error = await chenyu_worker_failure(client, headers, run_order_id)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="晨羽任务状态暂时无法读取。") from exc
+    revision_id = chenyu_order_identifier(result.get("revision_id"))
+    order = {"task_id": run_order_id, "revision_id": revision_id}
+    order_details = f"订单 {run_order_id}" + (f"，版本 {revision_id}" if revision_id else "")
+    state = result.get("run_status")
+    if state in ("failed", "cancelled"):
+        error = worker_error or str(result.get("error_message") or "晨羽工作流失败或已取消。")[:240]
+        error_code = chenyu_order_identifier(result.get("error_code"))
+        if error_code and not worker_error:
+            error = f"{error} [{error_code}]"
+        return {**order, "status": "failed", "error": f"{error}（{order_details}）"}
+    if state != "succeeded":
+        return {**order, "status": "queued" if state == "queued" else "running"}
+
+    audit = result.get("content_audit_status")
+    if audit in ("rejected", "failed", "blocked"):
+        return {**order, "status": "failed", "error": f"晨羽视频未通过内容审核。（{order_details}）"}
+    outputs = result.get("outputs") or {}
+    media = outputs.get("result_156_gifs_1") if isinstance(outputs, dict) else None
+    if not media:
+        if audit == "approved" and outputs:
+            return {**order, "status": "failed", "error": f"晨羽已完成，但该发布版没有返回预期的视频输出。（{order_details}）"}
+        return {**order, "status": "running"}
+    candidates = media if isinstance(media, list) else [media]
+    for value in candidates:
+        url = (value.get("signed_url") or value.get("content_url") or value.get("url")) if isinstance(value, dict) else value
+        if not isinstance(url, str):
+            continue
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme == "https" and parsed.hostname in {"media.chenyu.cn", "www.chenyu.cn"}:
+            order_hash = hashlib.sha256(run_order_id.encode()).hexdigest()[:24]
+            local = await save_remote_video_to_output(url, stable_stem=f"chenyu_video_{order_hash}")
+            if local.startswith(("/output/", "/assets/", "/api/storage-files/generated/")):
+                return {**order, "status": "succeeded", "result": {"videos": [local]}}
+            raise HTTPException(status_code=502, detail=f"晨羽视频暂时无法下载，可按原运行订单续查。（{order_details}）")
+    return {**order, "status": "failed", "error": f"晨羽已完成，但没有可下载的视频地址。（{order_details}）"}
+
+
+def t8_video_request_options(payload):
+    model = payload.model
+    h3 = model == T8_H3_VIDEO_MODEL
+    mode = payload.t8_mode
+    if h3:
+        if not mode:
+            has_frames = any(ref.role in {"first_frame", "last_frame"} for ref in payload.images)
+            mode = "i2v" if has_frames else "multi" if payload.images or payload.videos or payload.audios else "t2v"
+    else:
+        mode = T8_VIDEO_MODELS[model][1]
+    if mode not in T8_VIDEO_MODES:
+        raise HTTPException(422, "请选择 T8 视频生成方式。")
+    options = t8_video_options(model, mode)
+    if not (4 <= payload.duration <= options["max_duration"] or
+            payload.duration == -1 and options["auto_duration"]):
+        raise HTTPException(422, f"T8 视频时长须为 4–{options['max_duration']} 秒。")
+    if not payload.prompt.strip() and (h3 or mode != "i2v"):
+        raise HTTPException(422, "请连接视频提示词。")
+    if h3 and len(payload.prompt) > 10000:
+        raise HTTPException(422, "MiniMax H3 提示词最多 10000 字符。")
+    ratio = payload.aspect_ratio
+    resolution = payload.resolution.lower() or options["resolutions"][0]
+    if ratio not in options["ratios"] or resolution not in options["resolutions"]:
+        raise HTTPException(422, "所选模型不支持当前比例或分辨率。")
+    images = [(ref.url.strip(), ref.role) for ref in payload.images if ref.url.strip()]
+    videos = [url.strip() for url in payload.videos if url.strip()]
+    audios = [url.strip() for url in payload.audios if url.strip()]
+    counts = (len(images), len(videos), len(audios))
+    if mode == "t2v" and any(counts):
+        raise HTTPException(422, "文生视频仅使用提示词，请断开参考素材或切换生成方式。")
+    if mode == "i2v" and (not 1 <= len(images) <= 2 or videos or audios):
+        raise HTTPException(422, "首尾帧模式须连接 1–2 张图片。")
+    if mode == "i2v" and h3:
+        roles = [role or ("first_frame" if index == 0 else "last_frame")
+                 for index, (_, role) in enumerate(images)]
+        if len(set(roles)) != len(roles) or any(role not in {"first_frame", "last_frame"} for role in roles):
+            raise HTTPException(422, "MiniMax H3 首帧和尾帧各限一张。")
+        images = [(url, role) for (url, _), role in zip(images, roles)]
+    if mode == "multi":
+        limits = options["limits"]
+        if not any(counts) or any(count > limit for count, limit in zip(counts, limits)):
+            raise HTTPException(422, f"多模态至少需要 1 个素材，最多 {limits[0]} 张图、{limits[1]} 段视频、{limits[2]} 段音频。")
+    return mode, ratio, resolution, images, videos, audios
+
+
+async def t8_video_reference_url(client, root, headers, url, kind, max_mb):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme in {"http", "https"} and parsed.hostname:
+        return url
+    path = output_file_from_url(url)
+    if not path or not os.path.isfile(path):
+        raise HTTPException(422, "T8 参考素材须为画布本地文件或可公开下载的链接。")
+    mime = content_type_for_path(path)
+    if not mime.startswith(f"{kind}/"):
+        raise HTTPException(422, "T8 参考素材的文件类型与输入位置不符。")
+    if os.path.getsize(path) > max_mb * 1024 * 1024:
+        raise HTTPException(422, f"T8 参考素材 {os.path.basename(path)} 超过 {max_mb} MB。")
+    with open(path, "rb") as file:
+        response = await client.post(f"{root}/v1/files/upload", headers=headers,
+                                     files={"file": (os.path.basename(path), file, mime)})
+    response.raise_for_status()
+    uploaded = response.json().get("url")
+    if not isinstance(uploaded, str) or not uploaded.startswith(("http://", "https://")):
+        raise HTTPException(502, "T8 素材上传成功，但未返回直链。")
+    return uploaded
+
+
+async def wait_for_t8_video(client, url, headers, task_id, h3):
+    deadline = time.monotonic() + VIDEO_POLL_TIMEOUT
+    delay = 5
+    while time.monotonic() < deadline:
+        await asyncio.sleep(delay)
+        try:
+            response = await client.get(url, headers=headers)
+        except httpx.RequestError:
+            delay = min(delay * 2, 30)
+            continue
+        if response.status_code == 429 or response.status_code >= 500:
+            delay = min(delay * 2, 30)
+            continue
+        response.raise_for_status()
+        raw = response.json()
+        task = raw.get("task") if h3 else raw
+        if not isinstance(task, dict):
+            raise HTTPException(502, f"T8 视频状态响应无效，任务 ID：{task_id}")
+        status = str(task.get("status") or "").lower()
+        if status in {"completed", "succeeded"}:
+            result = task.get("content" if h3 else "metadata") or {}
+            video_url = result.get("url") if isinstance(result, dict) else None
+            if not isinstance(video_url, str) or not video_url.startswith(("http://", "https://")):
+                raise HTTPException(502, f"T8 视频已完成但未返回视频直链，任务 ID：{task_id}")
+            return video_url, raw
+        if status in {"failed", "cancelled", "canceled", "expired"}:
+            reason = task.get("error") or task.get("message") or status
+            if isinstance(reason, dict):
+                reason = reason.get("message") or reason.get("code") or status
+            raise HTTPException(502, detail=f"T8 视频任务 {task_id}：{humanize_video_task_failure(reason)}")
+        delay = 5
+    raise HTTPException(504, f"T8 视频仍可能在生成中，可在 T8 控制台查看任务 {task_id}。")
+
+
+async def generate_t8_video(payload, provider):
+    mode, ratio, resolution, images, videos, audios = t8_video_request_options(payload)
+    h3 = payload.model == T8_H3_VIDEO_MODEL
+    root = video_api_root(provider)
+    headers = {"Authorization": bearer_auth_value(provider_env_key_value(provider["id"])),
+               "Accept": "application/json"}
+    submit_path = "/v2/video_generation" if h3 else "/v1/videos"
+    query_path = "/v2/query/video_generation" if h3 else "/v1/videos"
+    task_id = ""
+    try:
+        timeout = httpx.Timeout(60.0, connect=20.0, write=120.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            content = []
+            frame_urls = []
+            for kind, sources in (("image", images), ("video", [(url, "") for url in videos]),
+                                  ("audio", [(url, "") for url in audios])):
+                max_mb = 30 if kind == "image" else 50
+                if kind == "audio" and payload.model.startswith("seedance-2.0-fast-"):
+                    max_mb = 15
+                for source, role in sources:
+                    url = await t8_video_reference_url(client, root, headers, source, kind, max_mb)
+                    if not h3 and mode == "i2v":
+                        frame_urls.append(url)
+                    else:
+                        key = f"{kind}_url"
+                        item = {"type": key, key: {"url": url}}
+                        if h3:
+                            item["role"] = role if mode == "i2v" else f"reference_{kind}"
+                        content.append(item)
+            if h3:
+                body = {"model": payload.model, "duration": payload.duration,
+                        "resolution": resolution.upper(), "ratio": ratio,
+                        "content": [{"type": "text", "text": payload.prompt}, *content]}
+            else:
+                metadata = {"resolution": resolution, "ratio": ratio,
+                            "generate_audio": payload.generate_audio}
+                if content:
+                    metadata["content"] = content
+                body = {"model": payload.model, "prompt": payload.prompt,
+                        "seconds": str(payload.duration), "metadata": metadata}
+                if frame_urls:
+                    body["images"] = frame_urls
+            response = await client.post(f"{root}{submit_path}", headers=headers, json=body)
+            if response.is_success:
+                task_id = (response.json().get("task_id" if h3 else "id") or "").strip()
+            elif h3:
+                task_id = (response.headers.get("X-Task-Id") or "").strip()
+            if not task_id:
+                response.raise_for_status()
+                raise HTTPException(502, "T8 视频提交响应缺少任务 ID，请在 T8 控制台核对后再试。")
+            query_url = f"{root}{query_path}/{urllib.parse.quote(task_id, safe='')}"
+            url, raw = await wait_for_t8_video(client, query_url, headers, task_id, h3)
+            return {"videos": [await save_remote_video_to_output(url)], "task_id": task_id, "raw": raw}
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text[:600]
+        raise HTTPException(exc.response.status_code, f"T8 视频接口错误：{detail}") from exc
+    except (httpx.RequestError, ValueError, AttributeError) as exc:
+        suffix = f"（任务 {task_id}）" if task_id else "，请在 T8 控制台核对提交状态后再试"
+        raise HTTPException(502, f"T8 视频请求未完成{suffix}。") from exc
+
+
 @app.post("/api/canvas-video")
 async def canvas_video(payload: CanvasVideoRequest):
+    if payload.provider_id == "chenyu":
+        task = await submit_chenyu_video(payload)
+        if payload.async_task:
+            return task
+        for _ in range(220):
+            status = await canvas_chenyu_video_status(task["task_id"])
+            if status["status"] == "succeeded":
+                return {"task_id": task["task_id"], "revision_id": status["revision_id"], **status["result"]}
+            if status["status"] == "failed":
+                raise HTTPException(status_code=502, detail=status["error"])
+            await asyncio.sleep(3)
+        raise HTTPException(status_code=504, detail=f"晨羽任务仍在运行，订单 ID：{task['task_id']}")
     provider = get_api_provider(payload.provider_id)
+    if is_t8_provider(provider) and (payload.model in T8_VIDEO_MODELS or payload.model == T8_H3_VIDEO_MODEL):
+        if not provider_env_key_value(provider["id"]):
+            raise HTTPException(400, "请在 API 设置填写 T8 Key。")
+        return await generate_t8_video(payload, provider)
+    if not payload.prompt:
+        raise HTTPException(status_code=422, detail="请填写视频提示词。")
     if is_jimeng_provider(provider):
         return await generate_jimeng_video(payload, provider)
     if is_runninghub_provider(provider):
@@ -16780,15 +17677,22 @@ async def canvas_llm(payload: CanvasLLMRequest):
             req_body = {"model": model, "messages": upstream_messages}
             if _is_apimart:
                 req_body["stream"] = False   # APIMart 默认流式，强制关闭
-            response = await client.post(
+            if (payload.structured_plan and urllib.parse.urlsplit(chat_base).hostname == "api.deepseek.com"
+                    and model in {"deepseek-flash", "deepseek-v4-pro"}):
+                req_body["thinking"] = {"type": "disabled"}
+                req_body["response_format"] = {"type": "json_object"}
+            pending = client.post(
                 f"{chat_base}/chat/completions",
                 headers=chat_hdrs,
                 json=req_body,
             )
+            response = await asyncio.wait_for(pending, timeout=140) if payload.structured_plan else await pending
             response.raise_for_status()
             if not response.content:
                 raise HTTPException(status_code=502, detail="上游接口返回了空响应")
             raw = response.json()
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="文字模型超过 140 秒未返回结果。") from exc
     except httpx.HTTPStatusError as exc:
         body = exc.response.text or ""
         friendly = friendly_chat_error_detail(body, model, _llm_provider)
@@ -19806,6 +20710,16 @@ def run_workflow(name: str, payload: WorkflowRunRequest):
         client_id=payload.client_id or str(uuid.uuid4()),
     )
     return generate(req)
+
+# The bundled Python isolates sys.path from the application directory.
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+install_release_runtime()
+from drama_integration import mount as mount_drama
+mount_drama(app, AUTH_USER_CONTEXT, lambda provider_id: bool(
+    training_camp_t8_key() if provider_id == TRAINING_CAMP_PROVIDER_ID else provider_env_key_value(provider_id)
+))
+
 
 if __name__ == "__main__":
     import uvicorn

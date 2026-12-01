@@ -20,6 +20,7 @@
       <button class="submit" id="submitButton" type="submit" disabled>登录并进入画布</button>
     </form>
     <div class="hint" id="hint" role="status">正在检查登录状态…</div>
+    <button class="submit" id="retryButton" type="button" hidden>重新连接画布</button>
     <div class="note">登录信息保存在运行服务的设备上。<br>请不要在公共电脑上保存自己的密码。</div>
   </main>
   <script>
@@ -29,6 +30,8 @@
     const password = $('password');
     const confirmation = $('confirmPassword');
     const submit = $('submitButton');
+    const retry = $('retryButton');
+    const connectionError = '无法连接画布服务。请从「启动服务.bat」打开画布，或在服务恢复后重试。';
     let mode = 'login';
     let needsUsername = false;
 
@@ -42,8 +45,7 @@
       $('confirmField').hidden = !registering;
       confirmation.required = registering;
       password.autocomplete = registering ? 'new-password' : 'current-password';
-      password.minLength = registering ? 6 : 0;
-      password.placeholder = registering ? '至少 6 位' : '输入密码';
+      password.placeholder = registering ? '设置密码' : '输入密码';
       submit.textContent = registering
         ? (needsUsername ? '注册并进入画布' : '设置密码并进入画布')
         : '登录并进入画布';
@@ -53,6 +55,7 @@
 
     $('loginTab').onclick = () => setMode('login');
     $('registerTab').onclick = () => setMode('register');
+    retry.onclick = loadAuthStatus;
     $('authForm').onsubmit = async event => {
       event.preventDefault();
       if (submit.disabled) return;
@@ -69,19 +72,24 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || '操作失败');
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data?.ok) throw new Error(data?.detail || '画布服务响应异常，请重试。');
         hint.textContent = '成功，正在进入画布…';
         hint.className = 'hint ok';
         location.replace('/');
       } catch (error) {
-        hint.textContent = error.message;
+        hint.textContent = error instanceof TypeError ? connectionError : error.message;
         hint.className = 'hint error';
+        retry.hidden = !(error instanceof TypeError);
         submit.disabled = false;
       }
     };
 
     async function loadAuthStatus() {
+      submit.disabled = true;
+      retry.hidden = true;
+      hint.textContent = '正在检查登录状态…';
+      hint.className = 'hint';
       try {
         const response = await fetch('/api/auth/status', { cache: 'no-store' });
         if (!response.ok) throw new Error();
@@ -98,8 +106,9 @@
         setMode(status.has_users ? 'login' : 'register');
         submit.disabled = false;
       } catch {
-        hint.textContent = '无法检查登录状态，请刷新页面重试。';
+        hint.textContent = connectionError;
         hint.className = 'hint error';
+        retry.hidden = false;
       }
     }
 

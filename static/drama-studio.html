@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>剧本短剧制作</title>
+<style>
+:root{color-scheme:dark;--bg:#111419;--panel:#1b212a;--input:#141922;--line:#344152;--text:#edf2f9;--muted:#aab8ca;--accent:#f9d28d}*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 10% 0,#242d39,transparent 55%) var(--bg);color:var(--text);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1360px,100%);margin:auto;padding:clamp(16px,3vw,40px);display:grid;gap:18px}h1,h2,h3,p,figure{margin:0}
+h1{font-size:clamp(26px,4vw,38px);letter-spacing:-.03em}h2{font-size:19px}h3{font-size:15px}
+small,.muted,label{color:var(--muted)}[hidden]{display:none!important}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:clamp(12px,2vw,20px)}
+.stack{display:grid;gap:10px;align-content:start}.bar,.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.bar{justify-content:space-between}
+button,input,select,textarea,a.action{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--input);color:var(--text);font:inherit}
+button,a.action{font-weight:650;cursor:pointer;text-decoration:none}button:disabled{opacity:.45;cursor:default}button:not(:disabled):hover,a.action:hover{border-color:var(--accent)}
+.primary{background:var(--accent);border-color:var(--accent);color:#271c0c}.stage[aria-selected=true],.row[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+label{display:grid;gap:4px;font-size:12px}input,select,textarea{width:100%;min-width:0}textarea{min-height:96px;resize:vertical}#source{min-height:185px}#search{width:min(220px,100%)}
+.layout{display:grid;grid-template-columns:minmax(185px,255px) minmax(0,1fr);align-items:start;gap:15px}.layout aside{min-width:0}
+.config{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:8px}.row{text-align:left;overflow-wrap:anywhere}
+.entries{display:grid;gap:6px;max-height:540px;overflow:auto}.entries small{display:block;font-weight:400}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:inherit;color:var(--muted)}#status{min-height:21px;overflow-wrap:anywhere;white-space:pre-wrap}
+#status.error{color:#ffb6a8}.image-preview,video{display:block;max-width:100%;max-height:350px;background:#0c1017;border-radius:8px}
+#references{display:flex;gap:8px;flex-wrap:wrap}#references span{padding:3px 8px;border:1px solid var(--line);border-radius:6px}
+dialog{width:min(720px,calc(100% - 22px));max-height:90vh;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}dialog::backdrop{background:#0009}
+dialog p{color:var(--muted)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:740px){.layout{grid-template-columns:1fr}.entries{max-height:210px}}
+.segment-workspace{display:grid;grid-template-columns:minmax(150px,.8fr) minmax(240px,1.65fr) minmax(155px,.95fr);gap:12px;align-items:start}.segment-panel{border:1px solid var(--line);border-radius:10px;padding:10px;min-width:0}.episode-select{min-width:min(210px,100%)}.segment-workspace #references{display:grid}.ref-card{display:grid;gap:6px;border:1px solid var(--line);border-radius:8px;padding:7px;overflow-wrap:anywhere}.ref-card img{width:100%;max-height:94px;object-fit:contain;border-radius:6px}.ref-card button,.ref-card select{font-size:12px}.segment-workspace summary{cursor:pointer;color:var(--muted)}.segment-workspace pre{max-height:160px;overflow:auto}.segment-panel video{width:100%}#segmentList{grid-auto-flow:column;grid-auto-columns:minmax(135px,165px);grid-template-columns:none;overflow:auto;padding:3px 1px 7px}#segmentList .row{min-height:60px}#segmentList img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:4px}#videoPrompt{min-height:190px}@media(max-width:1150px){.segment-workspace{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.segment-workspace .segment-panel:nth-child(2){grid-row:1 / span 2;grid-column:2}.segment-workspace .segment-panel:last-child{grid-column:1}}@media(max-width:820px){.segment-workspace{grid-template-columns:1fr}.segment-workspace .segment-panel:nth-child(2),.segment-workspace .segment-panel:last-child{grid-row:auto;grid-column:auto}}
+.ref-card{grid-template-columns:54px minmax(0,1fr);align-items:center;gap:5px}.ref-card img{grid-column:1;grid-row:1 / span 2;width:54px;height:56px;object-fit:cover}.ref-card>div,.ref-card>select,.ref-card>button{grid-column:2}.ref-card:not(:has(img))>*{grid-column:1/-1}.ref-card>button{justify-self:start;padding:3px 7px}.ref-card>select{padding:5px}.segment-panel #continuity{margin-top:5px}
+#projectHome{gap:26px}.project-composer{width:min(900px,100%);margin-inline:auto}.project-composer textarea{min-height:115px}.project-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(112px,180px);gap:10px}#homeStatus:empty{display:none}.project-composer.dragging{outline:2px dashed var(--accent);outline-offset:3px}.project-library{padding-bottom:10px}.project-library>.bar{border-bottom:1px solid var(--line);padding-bottom:12px}.project-library>.bar select{width:auto}.project-library [aria-pressed=true]{color:var(--accent);border-color:var(--accent)}.project-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,252px),1fr));gap:12px}.project-card{display:grid;grid-template-rows:132px auto;min-width:0;overflow:hidden;padding:0;text-align:left;background:var(--panel)}.project-card:hover{border-color:var(--accent)}.project-card-cover{position:relative;display:grid;place-items:center;overflow:hidden;background:linear-gradient(130deg,#3a4658,#222b3b 72%);color:#e6c899}.project-tile:nth-child(3n+2) .project-card-cover{background:linear-gradient(130deg,#514051,#283043 77%)}.project-tile:nth-child(3n) .project-card-cover{background:linear-gradient(130deg,#334f4d,#222c3b 77%)}.project-card-initial{font-size:32px;letter-spacing:.08em}.project-card-cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.project-card-count{position:absolute;left:10px;top:9px;background:#151922e8;color:var(--text);border:1px solid #ffffff25;border-radius:7px;padding:3px 7px;font-size:12px}.project-card-body{padding:12px;display:grid;gap:4px;min-width:0}.project-card-body strong{overflow-wrap:anywhere}.project-card-body small{font-weight:400}.project-grid.is-list{grid-template-columns:1fr}.is-list .project-card{grid-template-columns:105px minmax(0,1fr);grid-template-rows:minmax(72px,auto);align-items:stretch}.is-list .project-card-initial{font-size:19px}.is-list .project-card-count{inset:5px auto auto 5px;font-size:10px}.project-context{padding-bottom:10px;border-bottom:1px solid var(--line)}.project-context h2{overflow-wrap:anywhere}.project-context small{margin-left:auto}.project-library #search{width:min(220px,100%)}@media(max-width:520px){.project-fields{grid-template-columns:1fr}.project-library #search{width:100%}}
+.project-tile{position:relative;display:grid;min-width:0}.project-tile .project-card{width:100%}.project-delete{position:absolute;inset:9px 9px auto auto;font-size:12px;padding:3px 7px;border-radius:7px;border-color:#ffffff29;background:#151922ef;color:var(--text)}.project-delete:not(:disabled):hover{color:#ffb6a8;border-color:#ffb6a8}.is-list .project-card-body{padding-right:64px}
+.workbench-nav{display:grid;grid-template-columns:minmax(195px,.72fr) minmax(0,1.75fr);align-items:end;gap:12px}
+.workbench-nav .stage{display:grid;min-width:0;gap:1px;text-align:left;padding:7px 12px;border-radius:8px;background:#18212c}
+.workbench-nav .stage small{font-size:11px;font-weight:400;color:#aab8ca}
+.workbench-nav .stage[aria-selected=true]{background:#263440;box-shadow:inset 2px 0 #f9d28d}
+.workbench-nav .actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.gate,.impact{padding:8px 11px;border-left:2px solid #e9b973;background:#342d25;color:#f2d4a3;border-radius:0 5px 5px 0}
+.asset-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(285px,360px);gap:14px;align-items:start}
+.asset-filters{padding-bottom:10px;border-bottom:1px solid var(--line);justify-content:space-between}
+#assetBatchProgress:empty{display:none}
+.asset-filters .scope{display:flex;align-items:center;gap:5px}.scope select{width:auto}
+.asset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,165px),1fr));gap:10px}
+.asset-tile{display:grid;gap:0;padding:0;overflow:hidden;background:#18212c;align-content:start}
+.asset-tile>img,.asset-placeholder{width:100%;aspect-ratio:4/3;object-fit:cover;background:#121922}
+.asset-placeholder{display:grid;place-items:center;color:#91aabd;font-size:30px;background:repeating-linear-gradient(135deg,#18212b 0,#18212b 12px,#1c2734 12px,#1c2734 13px)}
+.asset-tile>strong,.asset-tile>small{margin-inline:9px}.asset-tile>strong{margin-top:7px}.asset-tile>small{margin-bottom:8px}
+.detail-panel{padding:12px;border:1px solid var(--line);border-radius:9px;background:#17212b;min-width:0}
+.detail-panel .image-preview{width:100%;max-height:210px;object-fit:contain}
+.detail-section{border-top:1px solid var(--line);padding-top:10px}.detail-section textarea{min-height:65px}
+.detail-section #assetPrompt{min-height:125px}.version-strip{display:flex;gap:6px;overflow:auto;padding:3px}
+.version-thumb{flex:0 0 59px;padding:3px;font-size:10px;text-align:center}.version-thumb img{width:100%;height:38px;object-fit:cover;display:block}
+audio{max-width:100%;width:100%}.detail-panel #removeVoice{justify-self:start}
+.ref-card .ref-mode{font-size:11px;color:var(--muted)}#useTextRef[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.ref-actions{display:flex;flex-wrap:wrap;gap:4px}.ref-actions button{padding:2px 5px;font-size:11px}
+.segment-toolbar button,.asset-filters button{padding:4px 8px;font-size:12px}.segment-toolbar:has(#segmentFilters:empty){display:none}
+.source-reading{background:#131b25;border:1px solid #354459;border-radius:6px;padding:8px;min-height:70px}
+.render-actions{border-top:1px solid var(--line);padding-top:8px}.render-actions input{width:85px}
+.timeline-controls{justify-content:center}.timeline-controls button{padding:4px 9px}.timeline-controls small{min-width:55px;text-align:center}
+.segment-panel video{background:#0e151e;max-height:min(58vh,570px)}#segmentList .row{min-height:80px}
+#segmentList .row[data-state="changed"] small,#promptState.changed{color:#f2c175}
+#segmentList .row[data-state="failed"] small{color:#ffb6a8}
+#expandedText textarea{min-height:50vh}#newAssetSegments label{display:flex;align-items:center;gap:7px}#newAssetSegments input{width:auto}
+.screen-reader{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media(max-width:790px){.asset-layout{grid-template-columns:1fr}.workbench-nav{grid-template-columns:1fr}.asset-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,140px),1fr))}}
+</style>
+</head>
+<body>
+<main>
+<header class="bar"><div><h1>剧本短剧制作</h1><p class="muted">从原稿、参考资产到可生成视频的段落。</p></div><div class="actions"><button id="configure" type="button">生成线路</button><button id="openVideos" type="button">打开视频归档</button></div></header>
+<section id="projectHome" class="stack" aria-label="剧本项目库" hidden>
+<form id="quickProject" class="panel stack project-composer">
+    <div class="bar"><h2>新建剧本项目</h2><div class="actions"><button id="homeImport" type="button">导入原稿</button><button class="primary" type="submit">创建项目</button></div></div>
+    <input id="homeFile" type="file" accept=".txt,.md,.markdown" hidden>
+    <div class="project-fields"><label>项目名称<input id="homeTitle" required maxlength="100" placeholder="例如：A 项目"></label><label>计划集数<input id="homeTarget" type="number" min="1" max="200" placeholder="留空自动分集"></label></div>
+    <label>原稿<textarea id="homeSource" maxlength="180000" placeholder="粘贴这部剧的原稿，也可以拖入 TXT 或 Markdown。"></textarea></label>
+    <p id="homeStatus" class="muted" role="status"></p>
+</form>
+<section class="stack project-library" aria-labelledby="projectsTitle">
+    <div class="bar"><div><h2 id="projectsTitle">我的剧本项目</h2><small id="projectCount"></small></div>
+    <div class="actions"><input id="search" type="search" placeholder="搜索项目名称" aria-label="搜索项目名称">
+    <select id="projectSort" aria-label="项目排序"><option value="recent">最近更新</option><option value="name">按名称</option><option value="episodes">按分集数</option></select>
+    <button id="cardView" type="button" aria-pressed="true">卡片</button><button id="listView" type="button" aria-pressed="false">列表</button></div></div>
+    <div id="projects" class="project-grid"></div>
+</section>
+</section>
+<div id="projectWorkspace" class="stack" hidden>
+<div class="bar project-context"><div class="actions"><button id="backToProjects" type="button">← 项目库</button><h2 id="activeProjectTitle">剧本项目</h2></div><small id="activeProjectMeta"></small></div>
+<div class="workbench-nav"><label class="episode-select">当前分集<select id="episode"></select></label>
+<nav class="actions" aria-label="制作阶段"><button id="tab-script" class="stage" type="button" aria-selected="true"><strong>1 · 剧本</strong><small id="scriptPhase"></small></button><button id="tab-assets" class="stage" type="button" aria-selected="false"><strong>2 · 资产</strong><small id="assetPhase"></small></button><button id="tab-segments" class="stage" type="button" aria-selected="false"><strong>3 · 段落</strong><small id="segmentPhase"></small></button></nav></div>
+<p id="status" role="status"></p>
+<section id="script" class="panel stack">
+<div class="bar"><h2>剧本原稿</h2><div class="actions"><button id="import" type="button">导入 TXT / Markdown</button><button id="draft" type="button" hidden>恢复旧草稿</button><button id="copySource" type="button">复制正文</button></div></div>
+<input id="textFile" type="file" accept=".txt,.md,.markdown" hidden>
+<div class="project-fields"><label>项目名<input id="title" maxlength="100" autocomplete="off"></label><label>计划集数<input id="targetEpisodes" type="number" min="1" max="200" placeholder="留空自动分集"></label></div>
+<label>原稿<textarea id="source" maxlength="180000" placeholder="粘贴剧本或小说，也可以把文本文件拖到这里。"></textarea></label>
+<div class="config"><label>内容类型<select id="inputKind"><option>剧本</option><option>小说</option></select></label><label>制作风格<select id="style"><option>真人写实</option><option>3D 漫剧</option></select></label><label>成片比例<select id="ratio"><option>9:16</option><option>16:9</option><option>1:1</option></select></label><label>文字模型<select id="planner"></select></label></div>
+<div class="actions"><button id="save" type="button">保存项目</button><button id="analyze" class="primary" type="button">AI 分集与拆段</button><button id="cancelPlan" type="button" hidden>停止拆解</button><button id="confirmPlan" type="button">确认计划</button></div>
+<small id="planWait" class="muted" aria-live="off"></small>
+<div id="plan" class="stack"></div>
+</section>
+<section id="assets" class="panel stack" hidden>
+  <div class="bar"><div><h2>本集资产</h2><p id="assetProgress" class="muted"></p></div>
+    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
+  </div>
+  <p id="assetBatchProgress" class="muted" role="status"></p>
+  <p id="assetGate" class="gate" role="status" hidden></p>
+  <div id="assetWorkspace" class="asset-layout">
+    <div class="stack">
+      <div class="asset-filters actions"><div id="assetKinds" class="actions" aria-label="按资产类型筛选"></div><label class="scope">范围<select id="assetScope"><option value="episode">本集用到</option><option value="project">全部资产</option></select></label></div>
+      <div id="assetList" class="asset-grid"></div>
+    </div>
+    <aside id="assetEditor" class="stack detail-panel" hidden>
+      <div class="bar"><h3 id="assetTitle"></h3><small id="assetUsage"></small></div>
+      <div class="asset-media stack">
+        <img id="assetImage" class="image-preview" alt="采用的资产参考图" hidden>
+        <div id="imageVersions" class="version-strip" aria-label="可用图像版本"></div>
+        <label>采用参考图<select id="versions"></select></label>
+        <div class="actions"><button id="uploadImage" type="button">上传参考图</button><button id="pickImage" type="button">从素材库选图</button><button id="generateImage" type="button">生成参考图</button><button id="useTextRef" type="button" aria-pressed="false">不用图（用文字描述）</button></div>
+        <p id="textRefNote" class="muted" hidden>跟随项目的段落会使用资产定义中的文字。候选图片可以随时重新采用。</p>
+        <input id="imageFile" type="file" accept="image/*" hidden>
+        <label id="libraryLabel" hidden>素材库图片<select id="libraryImages"></select></label>
+      </div>
+      <section class="stack detail-section" id="characterAudio" hidden>
+        <div class="bar"><h3>角色参考音频</h3><button id="uploadVoice" type="button">上传音频</button></div>
+        <input id="voiceFile" type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden>
+        <audio id="voiceSample" controls preload="metadata" hidden></audio>
+        <button id="removeVoice" type="button" hidden>取消采用音频</button>
+        <small>可选，支持 MP3 或 WAV，最大 30 MB。</small>
+      </section>
+      <section class="stack detail-section">
+        <h3>资产定义</h3><p id="assetImpact" class="impact"></p>
+        <div class="bar"><small>图片线路 <span id="imageServiceLabel"></span></small><button id="configureImage" type="button">设置</button></div>
+        <label>名称<input id="assetName" maxlength="100" autocomplete="off"></label>
+        <label>资产设定<textarea id="assetDescription" maxlength="2500"></textarea></label>
+        <div id="characterFields" class="stack" hidden>
+          <label>人物英文名<input id="assetEnglishName" maxlength="100" autocomplete="off"></label>
+          <label>固定声线<textarea id="assetVoice" maxlength="1500"></textarea></label>
+        </div>
+        <label>图片提示词<textarea id="assetPrompt" maxlength="6000" aria-describedby="assetPromptNote"></textarea></label>
+        <small id="assetPromptNote" hidden></small>
+        <div class="actions"><button id="rewriteAsset" type="button">重写图片提示词</button><button id="saveAsset" class="primary" type="button">保存资产定义</button></div>
+        <div class="bar"><button id="saveToLibrary" type="button">存入素材库</button><button id="foldAmbientProp" type="button" hidden>并入本集场景描述</button><button id="removeAsset" type="button">移除资产</button></div>
+      </section>
+    </aside>
+  </div>
+</section>
+<section id="segments" class="panel stack" hidden>
+  <div class="bar"><h2>视频段落</h2><div class="actions"><button id="splitSavedScenes" type="button" hidden></button><button id="batchPrompt" type="button">编排本集提示词</button><button id="batchVideo" type="button">生成本集视频</button><button id="produceEpisode" class="primary" type="button">制作本集</button><button id="pauseBatch" type="button" hidden>当前任务后暂停</button></div></div>
+  <div class="bar segment-toolbar"><div id="segmentFilters" class="actions" aria-label="按段落状态筛选"></div></div>
+  <p id="segmentGate" class="gate" role="status" hidden></p>
+  <div id="segmentEditor" class="segment-workspace" hidden>
+    <div class="segment-panel stack"><div class="bar"><h3>本段参考</h3><small id="refCount"></small></div><div id="references"></div>
+      <div id="chenyuRefs" class="stack" hidden><h3>晨羽参考图</h3><small>请选择两张参考图并填写本段提示词。图片按图 1、图 2 的顺序提交。</small>
+      <label>参考图 1<select id="chenyuRef1"></select></label><label>参考图 2<select id="chenyuRef2"></select></label></div></div>
+    <div class="segment-panel stack"><h3 id="segmentTitle"></h3>
+      <div class="bar"><h3>视频提示词</h3><small id="promptState"></small><button id="expandPrompt" type="button">放大</button></div>
+      <label class="screen-reader" for="videoPrompt">视频提示词</label><textarea id="videoPrompt" placeholder="用 AI 编排镜头，或直接编辑提示词。"></textarea>
+      <div class="bar"><h3>剧本片段</h3><button id="expandSource" type="button">放大</button></div>
+      <pre id="segmentSource" class="source-reading"></pre>
+      <details><summary>起始与末帧</summary><pre id="continuity"></pre></details>
+      <div class="actions"><button id="writePrompt" type="button">AI 编排镜头</button><button id="saveSegment" type="button">保存提示词</button><button id="makeStoryboard" type="button">生成分镜图</button></div>
+      <div class="bar render-actions"><label>编排时长（秒）<input id="segmentSeconds" type="number" min="1" max="600" step="1"></label><small id="segmentRatio"></small><button id="generateVideo" class="primary" type="button">生成本段视频</button></div>
+    </div>
+    <div class="segment-panel stack"><h3>视频预览</h3><p id="movieEmpty" class="muted">视频生成后会显示在这里。</p><img id="storyboard" class="image-preview" alt="本段分镜图" hidden><video id="movie" controls playsinline preload="metadata" hidden></video><label id="movieVersionLabel" hidden>采用的视频版本<select id="movieVersions"></select></label><details id="movieSnapshot" hidden><summary>查看该版本生成记录</summary><pre id="movieSnapshotText"></pre></details><button id="archiveVideo" type="button" hidden>存入视频归档</button></div>
+  </div>
+  <div id="segmentList" class="entries" aria-label="本集段落"></div>
+  <div class="bar timeline-controls"><button id="prevSegment" type="button">上一段</button><small id="segmentPosition"></small><button id="nextSegment" type="button">下一段</button></div>
+</section>
+</div>
+</main>
+<dialog id="newAssetDialog"><form id="newAssetForm" class="stack">
+  <div class="bar"><h2>添加本集资产</h2><button data-close-dialog="newAssetDialog" type="button">关闭</button></div>
+  <div class="config"><label>类型<select id="newAssetKind"><option value="character">人物</option><option value="scene">场景</option><option value="prop">物品</option></select></label><label>名称<input id="newAssetName" maxlength="100" required></label></div>
+  <label>设定<textarea id="newAssetDescription" maxlength="2500"></textarea></label>
+  <fieldset class="stack"><legend>关联到本集段落</legend><div id="newAssetSegments" class="stack"></div></fieldset>
+  <button class="primary" type="submit">添加到所选段落</button>
+</form></dialog>
+<dialog id="saveLibraryDialog"><form id="saveLibraryForm" class="stack">
+  <div class="bar"><h2>存入素材库</h2><button data-close-dialog="saveLibraryDialog" type="button">关闭</button></div>
+  <label>图片分类<select id="libraryDestination"></select></label>
+  <button class="primary" type="submit">保存图片</button>
+</form></dialog>
+<dialog id="expandedText"><div class="stack">
+  <div class="bar"><h2 id="expandedTitle"></h2><button data-close-dialog="expandedText" type="button">关闭</button></div>
+  <label class="screen-reader" for="expandedBody">内容</label><textarea id="expandedBody"></textarea>
+  <button id="applyExpanded" class="primary" type="button">应用编辑</button>
+</div></dialog>
+<dialog id="workflows"><div class="stack">
+<div class="bar"><h2>生成线路</h2><button id="closeConfig" type="button">关闭</button></div>
+<div class="config"><label>用途<select id="workflowKind"><option value="image">资产图</option><option value="storyboard">分镜图</option><option value="video">段落视频</option></select></label>
+<label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
+<div id="comfyGeneration" class="stack"><label>已导入工作流<select id="workflowName"></select></label><div id="fieldMappings" class="stack"></div></div>
+<div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label></div>
+<div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
+<p id="configStatus" role="status"></p><div class="actions"><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
+<script src="/static/js/drama-b/bridge.js?v=2026.11.22.3"></script>
+<script src="/static/js/drama-studio.js?v=2026.11.22.3.1796101310"></script>
+</body></html>

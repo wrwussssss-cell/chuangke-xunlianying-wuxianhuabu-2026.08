@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>视频提示词</title>
+    <script src="/static/js/theme.js?v=2026.11.22.3.1795279612"></script>
+    <script src="/static/js/i18n.js?v=2026.11.22.3.1796101310"></script>
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.11.22.3.1795279585">
+    <style>
+        :root { --page:#f3f4f6; --paper:#fff; --edge:#dce2ea; --ink:#172234; --muted:#526377; --accent:#111827; --on-accent:#fff; --media:#161c26; --danger:#a62f32; }
+        :root.studio-theme-dark { --page:#08090c; --paper:#111216; --edge:#343942; --ink:#e8e8ea; --muted:#a7afbb; --accent:#e8e8ea; --on-accent:#111216; --media:#07080a; --danger:#ff9c9c; }
+        * { box-sizing:border-box; }
+        [hidden] { display:none !important; }
+        body { margin:0; color:var(--ink); background:var(--page); font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif; }
+        .library { display:grid; grid-template-columns:minmax(180px,230px) minmax(0,1fr); width:min(1450px,100%); margin:auto; padding:clamp(14px,3vw,36px); gap:clamp(14px,2.5vw,28px); }
+        .projects { align-self:start; padding:14px; min-width:0; }
+        .panel { border:1px solid var(--edge); border-radius:16px; background:var(--paper); }
+        .project-head, .heading, .toolbar, .detail-head, .editor-actions, .dialog-actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+        .project-head { margin-bottom:12px; }
+        h1, h2, h3, p { margin:0; }
+        h1 { font-size:clamp(24px,2.8vw,34px); letter-spacing:-.025em; }
+        h2 { font-size:17px; }
+        h3 { font-size:15px; }
+        button, .download { padding:7px 11px; border:1px solid var(--edge); border-radius:8px; background:var(--paper); color:var(--ink); font:inherit; font-weight:650; text-decoration:none; cursor:pointer; }
+        button:hover, .download:hover { border-color:var(--muted); }
+        button:disabled { opacity:.48; cursor:default; }
+        .primary { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+        .danger { color:var(--danger); }
+        .project-list { display:grid; gap:4px; max-height:52vh; overflow:auto; }
+        .project { text-align:left; min-width:0; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:center; border-color:transparent; }
+        .project[aria-pressed="true"] { background:var(--page); border-color:var(--edge); }
+        .project-name, .video-title, .filename { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+        .count, .muted, .filename { color:var(--muted); font-size:12px; font-weight:400; }
+        .project-actions { display:flex; flex-wrap:wrap; gap:5px; margin-top:12px; }
+        .project-actions button { font-size:12px; }
+        .workspace { min-width:0; display:flex; flex-direction:column; gap:15px; }
+        .heading { gap:12px; }
+        #operationStatus { color:var(--muted); overflow-wrap:anywhere; font-size:12px; }
+        #uploadProgress { width:min(240px,100%); accent-color:var(--accent); }
+        .gallery { padding:14px; }
+        .toolbar { margin-bottom:12px; }
+        .gallery-label { min-width:0; }
+        #filterTitle { overflow-wrap:anywhere; }
+        input, select, textarea { width:100%; min-width:0; padding:8px 10px; border:1px solid var(--edge); border-radius:8px; background:var(--paper); color:var(--ink); font:inherit; }
+        #searchVideos { width:min(290px,100%); }
+        .video-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,175px),1fr)); gap:10px; }
+        .video-card { padding:0; text-align:left; min-width:0; overflow:hidden; display:flex; flex-direction:column; }
+        .video-card[aria-pressed="true"] { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+        .preview { position:relative; width:100%; aspect-ratio:16 / 9; background:var(--media); color:#a5afbe; display:grid; place-items:center; }
+        .preview img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; opacity:0; pointer-events:none; }
+        .preview img.ready { opacity:1; }
+        .preview svg { width:26px; height:26px; }
+        .video-info { display:grid; width:100%; min-width:0; gap:3px; padding:9px 10px; }
+        .empty { padding:28px 10px; text-align:center; color:var(--muted); }
+        .detail { padding:15px; min-width:0; }
+        .detail-head { margin-bottom:12px; }
+        .detail-title { display:grid; min-width:0; gap:2px; }
+        .detail-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:start; gap:15px; }
+        #player { width:100%; max-height:420px; aspect-ratio:16 / 9; border-radius:10px; background:var(--media); }
+        #videoForm, .file-panel, .project-form { display:grid; align-content:start; gap:8px; min-width:0; }
+        #videoForm label, .project-form label { font-size:12px; font-weight:700; }
+        #promptText { resize:vertical; min-height:155px; }
+        .editor-actions { justify-content:flex-start; }
+        dialog { width:min(420px,calc(100% - 28px)); border:1px solid var(--edge); border-radius:15px; background:var(--paper); color:var(--ink); padding:18px; }
+        dialog::backdrop { background:#10172280; }
+        :is(button, a, textarea, input, select):focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+        @media(max-width:740px) {
+            .library { grid-template-columns:minmax(0,1fr); }
+            .project-list { grid-template-columns:repeat(auto-fit,minmax(min(100%,125px),1fr)); max-height:210px; }
+            .detail-grid { grid-template-columns:minmax(0,1fr); }
+        }
+    </style>
+</head>
+<body>
+<main class="library">
+    <aside class="projects panel" aria-labelledby="projectsTitle">
+        <div class="project-head">
+            <h2 id="projectsTitle" data-i18n="videoLib.projects">项目</h2>
+            <button id="newProject" type="button" data-i18n="videoLib.newProject">新建项目</button>
+        </div>
+        <div id="projectList" class="project-list"></div>
+        <div id="projectActions" class="project-actions" hidden>
+            <button id="renameProject" type="button" data-i18n="videoLib.rename">重命名</button>
+            <button id="deleteProject" class="danger" type="button" data-i18n="videoLib.deleteProject">删除项目</button>
+        </div>
+    </aside>
+    <section class="workspace" aria-labelledby="libraryTitle">
+        <header class="heading">
+            <h1 id="libraryTitle" data-i18n="nav.videoPrompts">视频提示词</h1>
+            <button id="uploadVideos" class="primary" type="button" data-i18n="videoLib.upload" disabled>导入视频</button>
+            <input id="videoFiles" type="file" accept=".mp4,.mov,.webm,.m4v,.avi,.mkv" multiple hidden>
+            <progress id="uploadProgress" max="1" hidden aria-labelledby="operationStatus"></progress>
+        </header>
+        <p id="operationStatus" role="status" hidden></p>
+        <section class="gallery panel" aria-labelledby="filterTitle">
+            <div class="toolbar">
+                <div class="gallery-label">
+                    <h2 id="filterTitle"></h2>
+                    <p id="filteredCount" class="count"></p>
+                </div>
+                <input id="searchVideos" type="search" aria-labelledby="filterTitle" data-i18n-placeholder="videoLib.search" placeholder="搜索视频名称或提示词">
+            </div>
+            <div id="videoGrid" class="video-grid"></div>
+            <p id="emptyVideos" class="empty" hidden></p>
+        </section>
+        <section id="videoDetail" class="detail panel" aria-labelledby="detailTitle" hidden>
+            <div class="detail-head">
+                <div class="detail-title">
+                    <h2 id="detailTitle"></h2>
+                    <p id="originalFilename" class="filename"></p>
+                </div>
+                <a id="downloadVideo" class="download" data-i18n="videoLib.download" download>下载原视频</a>
+            </div>
+            <div class="detail-grid">
+                <div class="file-panel">
+                    <video id="player" controls playsinline preload="metadata"></video>
+                    <p id="playbackNote" class="muted" data-i18n="videoLib.playbackNote" hidden>浏览器无法预览这个视频，可以下载原文件播放。</p>
+                </div>
+                <form id="videoForm">
+                    <label for="videoName" data-i18n="videoLib.videoName">视频名称</label>
+                    <input id="videoName" maxlength="160" required>
+                    <label for="videoProject" data-i18n="videoLib.project">所属项目</label>
+                    <select id="videoProject"></select>
+                    <label for="promptText" data-i18n="videoLib.prompt">提示词</label>
+                    <textarea id="promptText" maxlength="100000" data-i18n-placeholder="videoLib.promptHint" placeholder="粘贴生成这个视频时用的提示词"></textarea>
+                    <div class="editor-actions">
+                        <button id="saveVideo" class="primary" type="submit" data-i18n="videoLib.save">保存</button>
+                        <button id="copyPrompt" type="button" data-i18n="videoLib.copy">复制提示词</button>
+                        <button id="useDraft" type="button" data-i18n="videoLib.useDraft" hidden>带入旧草稿</button>
+                        <button id="deleteVideo" class="danger" type="button" data-i18n="videoLib.deleteVideo">删除视频</button>
+                    </div>
+                </form>
+            </div>
+        </section>
+    </section>
+</main>
+<dialog id="projectDialog" aria-labelledby="projectDialogTitle">
+    <form id="projectForm" class="project-form">
+        <h2 id="projectDialogTitle"></h2>
+        <label for="projectName" data-i18n="videoLib.projectName">项目名称</label>
+        <input id="projectName" maxlength="80" required>
+        <p id="projectError" class="muted" role="status" hidden></p>
+        <div class="dialog-actions">
+            <button id="closeProjectDialog" type="button" data-i18n="common.cancel">取消</button>
+            <button id="saveProject" class="primary" type="submit" data-i18n="videoLib.save">保存</button>
+        </div>
+    </form>
+</dialog>
+<script src="/static/js/video-library.js?v=2026.11.22.3.1796101310"></script>
+</body>
+</html>
