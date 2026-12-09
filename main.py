@@ -1887,6 +1887,8 @@ def current_app_version():
     except Exception:
         return ""
 
+SERVER_LOADED_VERSION = current_app_version()
+
 def update_notes_path() -> str:
     return os.path.join(STATIC_DIR, "update-notes.json")
 
@@ -2158,6 +2160,8 @@ def app_info():
     version = current_app_version()
     return {
         "version": version,
+        "running_version": SERVER_LOADED_VERSION,
+        "restart_required": SERVER_LOADED_VERSION != version,
         "instance_id": CLIENT_ID,
         "repo_url": GITHUB_REPO_URL,
         "version_url": GITHUB_VERSION_URL,
@@ -5507,62 +5511,77 @@ def training_camp_image_headers():
     return {"Authorization": bearer_auth_value(key), "Accept": "application/json", "Content-Type": "application/json"}
 
 
-async def t8_async_reference_image_urls(reference_images):
-    """Convert local canvas references to public URLs required by T8."""
+async def t8_async_reference_image_urls(reference_images, provider, headers):
+    """Upload local references through T8's authenticated /v1/files/upload."""
     urls = []
-    for index, ref in enumerate((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX], start=1):
-        value = str((ref or {}).get("url") or "").strip()
-        if not value:
-            continue
-        cleanup_path = ""
-        try:
-            if value.startswith("data:image/"):
-                header, separator, encoded = value.partition(",")
-                if not separator or ";base64" not in header.lower():
-                    raise HTTPException(status_code=400, detail="\u53c2\u8003\u56fe\u0020\u0064\u0061\u0074\u0061\u0020\u0055\u0052\u004c\u0020\u683c\u5f0f\u65e0\u6548")
-                mime = header[5:].split(";", 1)[0].strip().lower()
-                if not mime.startswith("image/"):
-                    raise HTTPException(status_code=400, detail="\u53c2\u8003\u56fe\u4e0d\u662f\u56fe\u7247")
-                raw = base64.b64decode(re.sub(r"\\s+", "", encoded), validate=True)
-                ext = mimetypes.guess_extension(mime) or ".png"
-                if ext == ".jpe":
-                    ext = ".jpg"
-                os.makedirs(OUTPUT_OUTPUT_DIR, exist_ok=True)
-                filename = f"t8_reference_{uuid.uuid4().hex}{ext}"
-                cleanup_path = os.path.join(OUTPUT_OUTPUT_DIR, filename)
-                with open(cleanup_path, "wb") as fh:
-                    fh.write(raw)
-                local_url = output_url_for(filename, "output")
-            else:
+    upload_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+    endpoint = provider_endpoint_url(provider, "", "/v1/files/upload")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), follow_redirects=True) as client:
+        for index, ref in enumerate((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX], 1):
+            value = str((ref or {}).get("url") or "").strip()
+            if not value:
+                continue
+            try:
                 parsed = urllib.parse.urlsplit(value)
-                local_url = value
-                if parsed.scheme.lower() in {"http", "https"}:
-                    host = (parsed.hostname or "").lower()
-                    is_local_host = (
-                        host in {"localhost", "127.0.0.1", "::1"}
-                        or re.match(r"^(?:10\\.|192\\.168\\.|198\\.18\\.|172\\.(?:1[6-9]|2[0-9]|3[01])\\.)", host)
-                    )
-                    if not is_local_host:
-                        urls.append(value)
-                        continue
-                    local_url = urllib.parse.unquote(parsed.path or "")
-            uploaded = await upload_local_video_to_cloud(local_url)
-            public_url = str((uploaded or {}).get("url") or "").strip()
-            public_parts = urllib.parse.urlsplit(public_url)
-            if public_parts.scheme.lower() not in {"http", "https"} or not public_parts.netloc:
-                raise HTTPException(status_code=502, detail="\u56fe\u7247\u4e0a\u4f20\u670d\u52a1\u672a\u8fd4\u56de\u516c\u7f51\u0020\u0048\u0054\u0054\u0050\u0028\u0053\u0029\u0020\u5730\u5740")
-            urls.append(public_url)
-        except HTTPException as exc:
-            raise HTTPException(status_code=502, detail=f"T8 \u7b2c\u0020{index}\u0020\u5f20\u53c2\u8003\u56fe\u8f6c\u516c\u7f51\u94fe\u63a5\u5931\u8d25\uff1a{exc.detail}") from exc
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"T8 \u7b2c\u0020{index}\u0020\u5f20\u53c2\u8003\u56fe\u8f6c\u516c\u7f51\u94fe\u63a5\u5931\u8d25\uff1a{exc}") from exc
-        finally:
-            if cleanup_path:
-                try:
-                    os.remove(cleanup_path)
-                except OSError:
-                    pass
+                local_path = output_file_from_url(value)
+                if local_path and os.path.isfile(local_path):
+                    with open(local_path, "rb") as fh:
+                        content = fh.read()
+                    filename = os.path.basename(local_path)
+                    mime = content_type_for_path(local_path)
+                elif value.startswith("data:image/"):
+                    header, _, encoded = value.partition(",")
+                    if ";base64" not in header.lower():
+                        raise ValueError("参考图不是有效的 base64 图片")
+                    mime = header[5:].split(";", 1)[0].lower()
+                    content = base64.b64decode(re.sub(r"\s+", "", encoded), validate=True)
+                    filename = "reference" + (mimetypes.guess_extension(mime) or ".png")
+                elif parsed.scheme.lower() in {"http", "https"}:
+                    response = await client.get(value)
+                    response.raise_for_status()
+                    content = response.content
+                    mime = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                    filename = "reference" + (mimetypes.guess_extension(mime) or ".png")
+                else:
+                    raise ValueError("本地参考图不存在或地址格式无效")
+                # Validate file bytes, not just URL suffix or Content-Type.
+                with Image.open(BytesIO(content)) as image:
+                    image.verify()
+                if not mime.startswith("image/"):
+                    raise ValueError("参考图地址返回的不是图片文件")
+                if len(content) > 50 * 1024 * 1024:
+                    raise ValueError("参考图超过 T8 上传接口的 50MB 限制")
+                response = await client.post(endpoint, headers=upload_headers,
+                    files={"file": (filename, content, mime)})
+                response.raise_for_status()
+                result = response.json()
+                public_url = str(result.get("url") or "").strip()
+                parts = urllib.parse.urlsplit(public_url)
+                if parts.scheme not in {"http", "https"} or not parts.hostname:
+                    raise ValueError("T8 上传接口未返回图片直链")
+                urls.append(public_url)
+            except Exception as exc:
+                detail = str(getattr(exc, "detail", exc))
+                if isinstance(exc, httpx.HTTPStatusError):
+                    detail = f"上传/读取返回 HTTP {exc.response.status_code}"
+                raise HTTPException(502, detail=f"T8 第 {index} 张参考图上传失败：{detail}") from exc
     return urls
+
+
+def t8_image_aspect_ratio(size="", aspect_ratio=""):
+    supported = ("16:9", "1:1", "1:2", "1:3", "21:9", "2:1", "2:3", "3:1", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "9:21")
+    value = str(aspect_ratio or size or "").strip().lower().replace(" ", "").replace("*", "x")
+    if value in supported or value == "auto":
+        return value
+    aliases = {"wide": "16:9", "tall": "9:16", "square": "1:1", "portrait": "3:4", "landscape": "4:3"}
+    if value in aliases:
+        return aliases[value]
+    match = re.fullmatch(r"(\d+)x(\d+)", str(size or "").strip().lower().replace("*", "x"))
+    if match and int(match.group(2)) > 0:
+        ratio = int(match.group(1)) / int(match.group(2))
+        return min(supported, key=lambda item: abs(ratio - int(item.split(":")[0]) / int(item.split(":")[1])))
+    return "1:1"
+
 
 async def generate_t8_async_image(prompt, size, quality, model, reference_images, provider, aspect_ratio="", resolution=""):
     """T8 API 的异步图片接口：POST /v1/image/generations，再轮询同一路径下的任务。"""
@@ -5570,8 +5589,6 @@ async def generate_t8_async_image(prompt, size, quality, model, reference_images
         provider = training_camp_provider()
         model = TRAINING_CAMP_T8_MODEL
         resolution = "1k"
-        aspect_ratio = aspect_ratio or runninghub_aspect_from_size(size)
-        size = ""
         headers = training_camp_image_headers()
     else:
         headers = api_headers(provider=provider, model=model)
@@ -5584,14 +5601,8 @@ async def generate_t8_async_image(prompt, size, quality, model, reference_images
         "n": 1,
         "resolution": str(resolution or "1k").strip().lower() if str(resolution or "").strip().lower() in {"1k", "2k", "4k"} else "1k",
     }
-    ratio = str(aspect_ratio or "").strip().replace(" ", "")
-    if re.fullmatch(r"\d+:\d+", ratio):
-        body["size"] = ratio
-    else:
-        value = str(size or "").strip().lower().replace("*", "x")
-        if re.fullmatch(r"\d{2,5}x\d{2,5}", value):
-            body["size"] = value
-    images = await t8_async_reference_image_urls(reference_images)
+    body["size"] = t8_image_aspect_ratio(size, aspect_ratio)
+    images = await t8_async_reference_image_urls(reference_images, provider, headers)
     if images:
         body["images"] = images
     endpoint = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/image/generations")
