@@ -218,7 +218,7 @@ class GenerationEngine:
                      "credentialConfigured": True if provider_kind == "comfyui" else self._credential_configured(provider_id),
                      "costStatus": "local" if provider_kind == "comfyui" else "unknown"})
         if is_chenyu_video(purpose, caps):
-            caps.update(maxReferenceImages=2, minReferenceImages=2, durationSec=None, supportsAudio=False)
+            caps.update(maxReferenceImages=5, durationSec=None, supportsAudio=False)
         # 参考版工作包：双参考图模型不支持时必须在预检阶段就能拦住
         if provider_kind == "api" and model_id and re.search(r"(single|one[-_]?ref|no[-_]?ref)", model_id, re.I):
             caps["maxReferenceImages"] = 0
@@ -262,7 +262,7 @@ class GenerationEngine:
                 if not mock and not caps.get("credentialConfigured") and route["providerKind"] == "api":
                     code, message = "CREDENTIAL_MISSING", "外部平台未配置 API Key，请在 API 设置中填写"
                 elif len(refs) < caps.get("minReferenceImages", 0):
-                    code, message = "REFERENCE_NOT_READY", "晨羽 H3 工作流需要两张参考图"
+                    code, message = "REFERENCE_NOT_READY", f"该线路需要至少 {caps['minReferenceImages']} 张参考图"
                 elif len(refs) > (sum(key in params["workflowBindings"] for key in (f"ref{i}" for i in range(6))) if route["providerKind"] == "comfyui" and params.get("workflowBindings") else caps["maxReferenceImages"]):
                     code, message = "MODEL_CAPABILITY_UNSUPPORTED", f"该线路最多支持 {caps['maxReferenceImages']} 张参考图，本次 {len(refs)} 张"
                 elif is_chenyu_video(purpose, route) and not str(item.get("prompt") or "").strip():
@@ -363,7 +363,8 @@ class GenerationEngine:
             self.jobs[job_id] = record
             self.index[key] = job_id
             self.save_jobs()
-        asyncio.create_task(self._advance(job_id, status))
+        if record["mock"]:
+            asyncio.create_task(self._advance(job_id, status))
         return deep(record), False
 
     async def _advance(self, job_id: str, status: str) -> None:

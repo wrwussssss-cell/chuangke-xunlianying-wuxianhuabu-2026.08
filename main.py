@@ -3478,6 +3478,8 @@ class CanvasAssetDownloadRequest(BaseModel):
     urls: List[str] = []
     items: List[Dict[str, Any]] = []
     filename: str = "canvas-output-images.zip"
+    manifest: Optional[Dict[str, Any]] = None
+    strict: bool = False
 
 class CanvasWorkflowExportRequest(BaseModel):
     nodes: List[Dict[str, Any]] = []
@@ -17901,6 +17903,8 @@ async def check_canvas_assets(payload: CanvasAssetCheckRequest):
 
 @app.post("/api/canvas-assets/download")
 async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
+    if payload.strict:
+        return await asyncio.to_thread(download_local_production_assets, payload)
     buffer = BytesIO()
     used_names = set()
     count = 0
@@ -17955,6 +17959,49 @@ async def download_canvas_assets(payload: CanvasAssetDownloadRequest):
     encoded = urllib.parse.quote(filename)
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"}
     return Response(buffer.getvalue(), media_type="application/zip", headers=headers)
+
+def download_local_production_assets(payload: CanvasAssetDownloadRequest):
+    raw_items = payload.items or [{"url": url} for url in payload.urls]
+    if not 1 <= len(raw_items) <= 1000:
+        raise HTTPException(status_code=400, detail="交付范围须包含 1 到 1000 个媒体文件")
+    files = []
+    used_names = {"交付清单.json".casefold()}
+    for item in raw_items:
+        url = str(item.get("url") or "")
+        path = output_file_from_url(url)
+        if not path or not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="交付中的本地媒体已不可用")
+        name = sanitize_export_filename(str(item.get("name") or ""), os.path.basename(path))
+        stem, extension = os.path.splitext(name)
+        candidate = name
+        suffix = 2
+        while candidate.casefold() in used_names:
+            candidate = f"{stem}-{suffix}{extension}"
+            suffix += 1
+        used_names.add(candidate.casefold())
+        files.append((path, candidate))
+    manifest = None
+    if payload.manifest is not None:
+        manifest = json.dumps({**payload.manifest, "files": [name for _, name in files]}, ensure_ascii=False).encode("utf-8")
+        if len(manifest) > 256 * 1024:
+            raise HTTPException(status_code=413, detail="交付清单过大")
+    descriptor, archive = tempfile.mkstemp(prefix="drama-delivery-", suffix=".zip")
+    os.close(descriptor)
+    try:
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zipped:
+            for path, name in files:
+                zipped.write(path, name)
+            if manifest is not None:
+                zipped.writestr("交付清单.json", manifest)
+        filename = sanitize_export_filename(payload.filename, "短剧交付.zip")
+        if not filename.lower().endswith(".zip"):
+            filename += ".zip"
+        return FileResponse(archive, media_type="application/zip", filename=filename,
+                            headers={"X-Drama-Delivery": "1"},
+                            background=BackgroundTask(os.unlink, archive))
+    except Exception:
+        os.unlink(archive)
+        raise
 
 def sanitize_export_filename(name: str, fallback: str) -> str:
     base = os.path.basename(str(name or "").strip()) or fallback
@@ -20726,6 +20773,6 @@ if __name__ == "__main__":
     # 关闭服务端协议级 WebSocket ping：部分客户端（如 PS UXP 面板）不会自动回 pong，
     # 默认 20s ping/20s 超时会把这些连接每隔一会儿就踢掉造成"频繁断连"。
     # 客户端有自己的应用层心跳 + 断线重连兜底，这里禁用协议 ping 更稳。
-    port = int(os.getenv("PORT", "3000"))
+    port = int(os.getenv("PORT", "3001"))
     uvicorn.run(app, host="0.0.0.0", port=port,
                 ws_ping_interval=None, ws_ping_timeout=None)

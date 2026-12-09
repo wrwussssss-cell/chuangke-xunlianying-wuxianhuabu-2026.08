@@ -1,6 +1,7 @@
 """Shared short-drama project state for the Canvas workbench and generation API."""
 from pathlib import Path
 import copy
+import json
 import os
 import re
 import sys
@@ -109,16 +110,81 @@ def put_production(project_id: str, request: Request, body: dict = Body(...)):
 
 @router.put("/studio-projects/{client_id}")
 def sync_studio(client_id: str, request: Request, body: dict = Body(...)):
-    """Keep the existing browser draft and publish its snapshot under a stable A project ID."""
+    return save_studio(client_id, account(request), body)
+
+
+@router.get("/studio-projects")
+def list_studio(request: Request):
+    username = account(request)
+    base = projects.owner_dir(username)
+    records = []
+    unreadable = 0
+    with projects.LOCK:
+        unreadable += apply_studio_recovery(base, username)
+        for path in projects.list_project_files(base):
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    item = json.load(stream)
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid project document")
+            except (OSError, ValueError):
+                unreadable += 1
+                continue
+            if not item.get("studioClientId"):
+                continue
+            records.append({"id": item["studioClientId"], "rev": item.get("studioRevision", 0),
+                            "deleted": bool(item.get("deleted")),
+                            "state": None if item.get("deleted") else item.get("studioState")})
+    return projects.ok({"projects": records, "unreadable": unreadable})
+
+
+def apply_studio_recovery(base, username):
+    """Import an owner-scoped local recovery batch under the normal project lock."""
+    pending = Path(base) / "studio-recovery-pending.json"
+    if not pending.is_file():
+        return 0
+    try:
+        batch = checked_list(json.loads(pending.read_text(encoding="utf-8")), "待恢复项目")
+    except (OSError, ValueError, projects.DramaError):
+        return 1
+    conflicts = 0
+    for body in batch:
+        try:
+            client_id = record_id((body.get("project") or {}).get("id"), "待恢复项目")
+            save_studio(client_id, username, body)
+        except projects.DramaError:
+            conflicts += 1
+    if not conflicts:
+        pending.rename(pending.with_name(projects.new_id("studio-recovery-applied") + ".json"))
+    return conflicts
+
+
+def studio_result(project):
+    return projects.ok({"projectId": project["projectId"], "revision": project["productionRevision"],
+                        "studioRevision": project["studioRevision"], "stateStored": "studioState" in project})
+
+
+def save_studio(client_id, username, body):
+    """Atomically save the complete editor state together with its production handoff."""
     try:
         project_id = "prj_" + UUID(client_id).hex
     except ValueError:
         raise projects.DramaError(422, "INVALID_PRODUCTION", "剧本项目编号不正确。")
     info = body.get("project") or {}
     revision = info.get("rev")
-    if info.get("id") != client_id or not isinstance(revision, int) or revision < 1:
+    if info.get("id") != client_id or type(revision) is not int or revision < 1:
         raise projects.DramaError(422, "INVALID_PRODUCTION", "项目或修订编号不正确。")
-    username = account(request)
+    state = body.get("studioState")
+    if state is not None:
+        if not isinstance(state, dict) or state.get("id") != client_id or state.get("rev") != revision or \
+                not isinstance(state.get("source"), str) or state["source"] != (body.get("sourceText") or "") or \
+                not isinstance(state.get("title"), str) or not state["title"].strip():
+            raise projects.DramaError(422, "INVALID_PRODUCTION", "项目原稿或完整工作台数据不匹配。")
+        checked_list(state.get("episodes"), "剧本分集")
+        checked_list(state.get("assets"), "剧本资产")
+        expected = body.get("expectedStudioRevision")
+        if type(expected) is not int or expected < 0:
+            raise projects.DramaError(422, "INVALID_PRODUCTION", "缺少同步基准版本。")
     base = projects.owner_dir(username)
     with projects.LOCK:
         try:
@@ -126,10 +192,18 @@ def sync_studio(client_id: str, request: Request, body: dict = Body(...)):
             if project.get("deleted") or project.get("studioClientId") != client_id:
                 raise projects.DramaError(409, "PROJECT_NOT_AVAILABLE", "正式工作台项目已删除或编号已占用。")
             saved = project.get("studioRevision", 0)
+            prior_state = project.get("studioState")
             if revision < saved:
                 raise projects.DramaError(409, "REVISION_CONFLICT", "制作数据已有更新，请重开项目。")
             if revision == saved:
-                return projects.ok({"projectId": project_id, "revision": project["productionRevision"]})
+                if state is not None and prior_state is None:
+                    project["studioState"] = state
+                    projects.save_project(base, project)
+                elif state is not None and state != prior_state:
+                    raise projects.DramaError(409, "REVISION_CONFLICT", "同一版本在另一窗口已有更新，本地草稿已保留。")
+                return studio_result(project)
+            if prior_state is not None and (state is None or expected != saved):
+                raise projects.DramaError(409, "REVISION_CONFLICT", "另一窗口已保存更新，请从项目库打开最新版本。")
         except projects.DramaError as exc:
             if exc.status != 404:
                 raise
@@ -156,13 +230,16 @@ def sync_studio(client_id: str, request: Request, body: dict = Body(...)):
             })
         project["episodes"] = snapshot_episodes
         project["studioRevision"] = revision
+        if state is not None:
+            project["studioState"] = state
         project["revision"] += 1
         view = production_view(project, body)
-        return projects.ok({"projectId": project_id, "revision": store_production(base, project, view)})
+        store_production(base, project, view)
+        return studio_result(project)
 
 
 @router.delete("/studio-projects/{client_id}")
-def delete_studio(client_id: str, request: Request):
+def delete_studio(client_id: str, request: Request, expected: int | None = None):
     try:
         project_id = "prj_" + UUID(client_id).hex
     except ValueError:
@@ -177,6 +254,8 @@ def delete_studio(client_id: str, request: Request):
             return projects.ok({})
         if project.get("studioClientId") != client_id:
             raise projects.DramaError(409, "PROJECT_NOT_AVAILABLE", "项目编号与工作台不匹配。")
+        if not project.get("deleted") and project.get("studioState") is not None and expected != project.get("studioRevision"):
+            raise projects.DramaError(409, "REVISION_CONFLICT", "项目在另一窗口更新过，请核对最新版本后再删除。")
         project["deleted"] = True
         project["updatedAt"] = projects.now_ms()
         projects.save_project(base, project)
