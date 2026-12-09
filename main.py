@@ -5507,6 +5507,63 @@ def training_camp_image_headers():
     return {"Authorization": bearer_auth_value(key), "Accept": "application/json", "Content-Type": "application/json"}
 
 
+async def t8_async_reference_image_urls(reference_images):
+    """Convert local canvas references to public URLs required by T8."""
+    urls = []
+    for index, ref in enumerate((reference_images or [])[:ONLINE_IMAGE_REFERENCE_MAX], start=1):
+        value = str((ref or {}).get("url") or "").strip()
+        if not value:
+            continue
+        cleanup_path = ""
+        try:
+            if value.startswith("data:image/"):
+                header, separator, encoded = value.partition(",")
+                if not separator or ";base64" not in header.lower():
+                    raise HTTPException(status_code=400, detail="\u53c2\u8003\u56fe\u0020\u0064\u0061\u0074\u0061\u0020\u0055\u0052\u004c\u0020\u683c\u5f0f\u65e0\u6548")
+                mime = header[5:].split(";", 1)[0].strip().lower()
+                if not mime.startswith("image/"):
+                    raise HTTPException(status_code=400, detail="\u53c2\u8003\u56fe\u4e0d\u662f\u56fe\u7247")
+                raw = base64.b64decode(re.sub(r"\\s+", "", encoded), validate=True)
+                ext = mimetypes.guess_extension(mime) or ".png"
+                if ext == ".jpe":
+                    ext = ".jpg"
+                os.makedirs(OUTPUT_OUTPUT_DIR, exist_ok=True)
+                filename = f"t8_reference_{uuid.uuid4().hex}{ext}"
+                cleanup_path = os.path.join(OUTPUT_OUTPUT_DIR, filename)
+                with open(cleanup_path, "wb") as fh:
+                    fh.write(raw)
+                local_url = output_url_for(filename, "output")
+            else:
+                parsed = urllib.parse.urlsplit(value)
+                local_url = value
+                if parsed.scheme.lower() in {"http", "https"}:
+                    host = (parsed.hostname or "").lower()
+                    is_local_host = (
+                        host in {"localhost", "127.0.0.1", "::1"}
+                        or re.match(r"^(?:10\\.|192\\.168\\.|198\\.18\\.|172\\.(?:1[6-9]|2[0-9]|3[01])\\.)", host)
+                    )
+                    if not is_local_host:
+                        urls.append(value)
+                        continue
+                    local_url = urllib.parse.unquote(parsed.path or "")
+            uploaded = await upload_local_video_to_cloud(local_url)
+            public_url = str((uploaded or {}).get("url") or "").strip()
+            public_parts = urllib.parse.urlsplit(public_url)
+            if public_parts.scheme.lower() not in {"http", "https"} or not public_parts.netloc:
+                raise HTTPException(status_code=502, detail="\u56fe\u7247\u4e0a\u4f20\u670d\u52a1\u672a\u8fd4\u56de\u516c\u7f51\u0020\u0048\u0054\u0054\u0050\u0028\u0053\u0029\u0020\u5730\u5740")
+            urls.append(public_url)
+        except HTTPException as exc:
+            raise HTTPException(status_code=502, detail=f"T8 \u7b2c\u0020{index}\u0020\u5f20\u53c2\u8003\u56fe\u8f6c\u516c\u7f51\u94fe\u63a5\u5931\u8d25\uff1a{exc.detail}") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"T8 \u7b2c\u0020{index}\u0020\u5f20\u53c2\u8003\u56fe\u8f6c\u516c\u7f51\u94fe\u63a5\u5931\u8d25\uff1a{exc}") from exc
+        finally:
+            if cleanup_path:
+                try:
+                    os.remove(cleanup_path)
+                except OSError:
+                    pass
+    return urls
+
 async def generate_t8_async_image(prompt, size, quality, model, reference_images, provider, aspect_ratio="", resolution=""):
     """T8 API 的异步图片接口：POST /v1/image/generations，再轮询同一路径下的任务。"""
     if provider.get("id") == TRAINING_CAMP_PROVIDER_ID:
@@ -5534,7 +5591,7 @@ async def generate_t8_async_image(prompt, size, quality, model, reference_images
         value = str(size or "").strip().lower().replace("*", "x")
         if re.fullmatch(r"\d{2,5}x\d{2,5}", value):
             body["size"] = value
-    images = await tudou_async_reference_images(reference_images)
+    images = await t8_async_reference_image_urls(reference_images)
     if images:
         body["images"] = images
     endpoint = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/image/generations")

@@ -2,6 +2,12 @@
 
 所有版本更新都记录在这里。`mac/` 是 Apple Silicon（M 系列）Mac 独立发布包，Windows 版本仍在仓库根目录。
 
+## 2026-12-09 - v2026.12.09.1
+
+- 修复训练营内部 T8 图生图参考图上传：本地图片先转为公网 HTTP(S) 地址再提交，支持 0～5 张可选图；不上传时继续按文生图处理。
+- 保留 T8 已修复的宽高比映射，继续按接口支持格式发送画幅比例。
+- 参考图采用现有临时公网图床通道，上传失败会明确提示，不再把 base64 或本地地址误发给 T8。
+
 ## 2026-12-01 ? v2026.11.22.4
 
 - Windows external edition and ModelScope Studio incremental source update.
