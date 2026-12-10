@@ -2586,38 +2586,40 @@ def schedule_self_restart(delay_seconds: int = 3) -> bool:
             launcher = os.path.join(BASE_DIR, "启动服务.bat")
             if not os.path.exists(launcher):
                 launcher = os.path.join(BASE_DIR, "start.bat")
+            if not os.path.isfile(launcher):
+                logging.error("Cannot restart Canvas: no Windows launcher in %s", BASE_DIR)
+                return False
             bat_path = os.path.join(BASE_DIR, "_self_restart.bat")
-            log_path = os.path.join(BASE_DIR, "_self_restart.log")
+            env = os.environ.copy()
+            env.update({
+                "CANVAS_RESTART_DIRECTORY": BASE_DIR,
+                "CANVAS_RESTART_LAUNCHER": launcher,
+                "CANVAS_RESTART_LOG": os.path.join(BASE_DIR, "_self_restart.log"),
+            })
+            # Keep the script ASCII. cmd can misread Chinese paths embedded in a
+            # batch file even after chcp 65001. The child inherits Unicode paths.
             script = (
                 "@echo off\r\n"
-                "chcp 65001 >nul\r\n"
-                "setlocal\r\n"
-                f"set \"APP_DIR={BASE_DIR}\"\r\n"
-                f"set \"LAUNCHER={launcher}\"\r\n"
-                f"set \"LOG_FILE={log_path}\"\r\n"
-                "echo [%date% %time%] restart scheduled >> \"%LOG_FILE%\"\r\n"
-                f"timeout /t {delay} /nobreak >nul\r\n"
-                "echo [%date% %time%] stopping old process >> \"%LOG_FILE%\"\r\n"
+                "setlocal DisableDelayedExpansion\r\n"
+                "echo [%date% %time%] restart scheduled >> \"%CANVAS_RESTART_LOG%\"\r\n"
+                f"powershell -NoProfile -Command \"Start-Sleep -Seconds {delay}\"\r\n"
+                "echo [%date% %time%] stopping old process >> \"%CANVAS_RESTART_LOG%\"\r\n"
                 f"taskkill /F /PID {pid} >nul 2>&1\r\n"
-                "timeout /t 2 /nobreak >nul\r\n"
-                "cd /d \"%APP_DIR%\"\r\n"
-                "if exist \"%LAUNCHER%\" (\r\n"
-                "  echo [%date% %time%] starting launcher: %LAUNCHER% >> \"%LOG_FILE%\"\r\n"
-                "  start \"ComfyUI-API-Modelscope\" /D \"%APP_DIR%\" cmd /k call \"%LAUNCHER%\"\r\n"
-                ") else (\r\n"
-                "  echo [%date% %time%] launcher missing, fallback to python main.py >> \"%LOG_FILE%\"\r\n"
-                "  if exist \"%APP_DIR%\\python\\python.exe\" (\r\n"
-                "    start \"ComfyUI-API-Modelscope\" /D \"%APP_DIR%\" cmd /k \"\"%APP_DIR%\\python\\python.exe\" main.py\"\r\n"
-                "  ) else (\r\n"
-                "    start \"ComfyUI-API-Modelscope\" /D \"%APP_DIR%\" cmd /k python main.py\r\n"
-                "  )\r\n"
+                "powershell -NoProfile -Command \"Start-Sleep -Seconds 2\"\r\n"
+                "if not exist \"%CANVAS_RESTART_LAUNCHER%\" (\r\n"
+                "  echo [%date% %time%] launcher missing >> \"%CANVAS_RESTART_LOG%\"\r\n"
+                "  exit /b 1\r\n"
                 ")\r\n"
+                "echo [%date% %time%] starting Windows launcher >> \"%CANVAS_RESTART_LOG%\"\r\n"
+                "start \"ComfyUI-API-Modelscope\" /D \"%CANVAS_RESTART_DIRECTORY%\" \"%ComSpec%\" /d /c \"\"%CANVAS_RESTART_LAUNCHER%\"\"\r\n"
                 "del \"%~f0\"\r\n"
             )
             with open(bat_path, "w", encoding="utf-8", newline="") as f:
                 f.write(script)
             subprocess.Popen(
-                ["cmd", "/c", bat_path],
+                [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", "_self_restart.bat"],
+                cwd=BASE_DIR,
+                env=env,
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
                 close_fds=True,
             )
@@ -2924,6 +2926,19 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
             detail = "；".join(download_errors) or "未知错误"
             print(f"[update] 所有下载源均失败 → {detail}")
             raise HTTPException(status_code=502, detail=f"所有下载源均失败 → {detail}")
+
+        # The Windows download is the external edition. Keep the internal
+        # launcher's browser address, port, and matching PowerShell helper.
+        if os.name == "nt":
+            launcher_name = "启动服务.bat"
+            local_launcher = Path(BASE_DIR) / launcher_name
+            if local_launcher.is_file() and b"http://198.18.0.1:" in local_launcher.read_bytes():
+                for rel in (launcher_name, "static/desktop/check-canvas-port.ps1"):
+                    original = Path(BASE_DIR) / rel
+                    if original.is_file():
+                        staged = Path(staging_root) / rel
+                        staged.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(original, staged)
 
         validate_staged_update(staging_root, root_files, static_files)
 
@@ -5608,6 +5623,11 @@ async def generate_t8_async_image(prompt, size, quality, model, reference_images
     endpoint = provider_endpoint_url(provider, "image_generation_endpoint", "/v1/image/generations")
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=180.0, write=120.0, pool=20.0)) as client:
         response = await client.post(endpoint, headers=headers, json=body)
+        if images and response.is_error and "images must contain public http(s) urls" in response.text.lower():
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=f"T8 已上传 {len(images)} 张参考图，但上游拒绝了官方图片直链。画布运行版本：{SERVER_LOADED_VERSION}。",
+            )
         response.raise_for_status()
         raw = response.json()
         task_id = extract_task_id(raw) if isinstance(raw, dict) else None

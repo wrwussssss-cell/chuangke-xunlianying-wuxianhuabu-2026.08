@@ -2191,7 +2191,7 @@
 
         function updateProjectUpdateTitle() {
             const gitBtn = document.getElementById('github-entry-btn');
-            setProjectVersionBadge(appInfo.version || gitBtn?.dataset.localVersion || '');
+            setProjectVersionBadge(appInfo.running_version || appInfo.version || gitBtn?.dataset.localVersion || '');
             if(!gitBtn?.classList.contains('update-available')) return;
             const remoteVersion = gitBtn.dataset.remoteVersion || '';
             const isEn = window.StudioI18n?.lang?.() === 'en';
@@ -2675,8 +2675,8 @@
                         : `（${sourceName} 不可用，已自动兜底切换到 ${usedLabel}）`)
                     : '';
                 setUpdateSummary(
-                    'ok',
-                    isEn ? 'Update complete' : '更新完成',
+                    'warn',
+                    restarting ? (isEn ? 'Restarting' : '等待服务重启') : (isEn ? 'Restart required' : '文件已安装，等待重启'),
                     (restarting
                         ? (isEn
                             ? `Updated ${data.count || 0} files. The backend will restart in about 3 seconds; this page will reload when it returns.`
@@ -2687,8 +2687,7 @@
                 );
                 document.getElementById('github-entry-btn')?.classList.remove('update-available');
                 btn?.classList.remove('show');
-                setProjectVersionBadge(data.version || document.getElementById('github-entry-btn')?.dataset.remoteVersion || appInfo.version);
-                if(restarting) waitForBackendAndReload(data.instance_id || appInfo.instance_id);
+                if(restarting) waitForBackendAndReload(data.instance_id || appInfo.instance_id, data.version);
             } catch(e) {
                 const msg = (e && e.name === 'AbortError')
                     ? (isEn ? 'Update timed out. Switch source or check your network, then retry.' : '更新超时。请切换下载源或检查网络后重试。')
@@ -2705,23 +2704,25 @@
                 refreshUpdateButtonText();
             }
         }
-        async function waitForBackendAndReload(previousInstance) {
+        async function waitForBackendAndReload(previousInstance, expectedVersion = '') {
             const deadline = Date.now() + 90 * 1000;
-            let disconnected = false;
+            const isEn = window.StudioI18n?.lang?.() === 'en';
             await new Promise(r => setTimeout(r, 4000));
             while(Date.now() < deadline) {
                 try {
-                    const response = await fetch('/api/app-info', { cache:'no-store' });
+                    const response = await fetch('/api/app-info', { cache:'no-store', signal:AbortSignal.timeout(3000) });
                     if(response.ok) {
                         const info = await response.json();
-                        const restarted = info.instance_id ? info.instance_id !== previousInstance : disconnected;
-                        if(restarted) { location.reload(); return; }
+                        const restarted = info.instance_id && info.instance_id !== previousInstance;
+                        const versionMatches = !expectedVersion || (info.running_version || info.version) === expectedVersion;
+                        if(restarted && versionMatches && !info.restart_required) { location.reload(); return; }
                     }
-                } catch {
-                    disconnected = true;
-                }
+                } catch {}
                 await new Promise(r => setTimeout(r, 1500));
             }
+            setUpdateSummary('warn', isEn ? 'Restart not confirmed' : '尚未确认服务重启',
+                isEn ? 'Close the Canvas service window, run the launcher from this installation folder, then reopen Canvas.'
+                    : '请关闭画布服务窗口，双击此安装目录里的「启动服务.bat」，再打开画布。');
         }
         async function rollbackProjectUpdate() {
             const isEn = window.StudioI18n?.lang?.() === 'en';
@@ -2776,7 +2777,7 @@
                 const info = await fetch('/api/app-info', { cache:'no-store' }).then(r => r.json()).catch(() => ({}));
                 appInfo = {...appInfo, ...info};
                 let current = String(appInfo.version || '').trim();
-                setProjectVersionBadge(current);
+                setProjectVersionBadge(appInfo.running_version || current);
                 let best = null;
                 let reachable = false;
                 let serverChecked = false;
@@ -2787,7 +2788,7 @@
                         const d = await r.json();
                         serverChecked = true;
                         reachable = !!d.reachable;
-                        if(d.current) { current = String(d.current).trim(); setProjectVersionBadge(current); }
+                        if(d.current) { current = String(d.current).trim(); setProjectVersionBadge(appInfo.running_version || current); }
                         if(d.latest?.version) best = {source:d.latest.source, version:d.latest.version, update_notes:d.latest.update_notes || d.update_notes || null};
                     }
                 } catch(e) {}
@@ -2815,6 +2816,9 @@
                 if(manual) {
                     if(hasUpdate) {
                         openProjectUpdateModal();
+                    } else if(appInfo.restart_required) {
+                        alert(isEn ? 'The files were updated. Restart the Canvas service from this installation folder.'
+                            : '更新文件已安装。请关闭画布服务窗口，再双击这个安装目录里的「启动服务.bat」。');
                     } else if(reachable) {
                         alert(isEn ? `You are on the latest version (${versionLabel(current)}).` : `已是最新版本（${versionLabel(current)}）。`);
                     } else {
