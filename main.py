@@ -2,6 +2,7 @@ import json
 import uuid
 import base64
 import hashlib
+import ipaddress
 import hmac
 import datetime
 import urllib.request
@@ -5526,6 +5527,41 @@ def training_camp_image_headers():
     return {"Authorization": bearer_auth_value(key), "Accept": "application/json", "Content-Type": "application/json"}
 
 
+def t8_canvas_reference_path(value, current_host=""):
+    """Recognize a Canvas media link without fetching its authenticated HTTP page."""
+    for _ in range(2):
+        parsed = urllib.parse.urlsplit(str(value or "").strip())
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme not in {"http", "https"} or not host:
+                return ""
+            if host not in {"localhost", "198.18.0.1", current_host.lower()}:
+                try:
+                    address = ipaddress.ip_address(host)
+                except ValueError:
+                    return ""
+                if not (address.is_loopback or address.is_private):
+                    return ""
+        if parsed.path.startswith(("/assets/", "/output/", "/api/storage-files/")):
+            return parsed.path
+        if parsed.path == "/api/media-preview":
+            value = urllib.parse.parse_qs(parsed.query).get("url", [""])[0]
+            continue
+        return ""
+    return ""
+
+
+def normalize_training_camp_canvas_references(payload, request):
+    if payload.provider_id != TRAINING_CAMP_PROVIDER_ID:
+        return
+    host = request.url.hostname or ""
+    for ref in payload.reference_images:
+        for field in ("url", "originalLocalUrl"):
+            local_url = t8_canvas_reference_path(getattr(ref, field), host)
+            if local_url:
+                setattr(ref, field, local_url)
+
+
 async def t8_async_reference_image_urls(reference_images, provider, headers):
     """Upload local references through T8's authenticated /v1/files/upload."""
     urls = []
@@ -5538,34 +5574,43 @@ async def t8_async_reference_image_urls(reference_images, provider, headers):
                 continue
             try:
                 parsed = urllib.parse.urlsplit(value)
-                local_path = output_file_from_url(value)
+                original_ref = t8_canvas_reference_path(ref.get("originalLocalUrl"))
+                local_ref = t8_canvas_reference_path(value)
+                local_path = (output_file_from_url(original_ref) if original_ref else None) or (
+                    output_file_from_url(local_ref) if local_ref else None
+                )
                 if local_path and os.path.isfile(local_path):
                     with open(local_path, "rb") as fh:
-                        content = fh.read()
-                    filename = os.path.basename(local_path)
-                    mime = content_type_for_path(local_path)
+                        content = fh.read(50 * 1024 * 1024 + 1)
+                elif local_ref:
+                    raise ValueError("画布里的原参考图已不存在，请重新上传这张图")
                 elif value.startswith("data:image/"):
                     header, _, encoded = value.partition(",")
                     if ";base64" not in header.lower():
                         raise ValueError("参考图不是有效的 base64 图片")
-                    mime = header[5:].split(";", 1)[0].lower()
                     content = base64.b64decode(re.sub(r"\s+", "", encoded), validate=True)
-                    filename = "reference" + (mimetypes.guess_extension(mime) or ".png")
                 elif parsed.scheme.lower() in {"http", "https"}:
                     response = await client.get(value)
                     response.raise_for_status()
                     content = response.content
-                    mime = response.headers.get("content-type", "").split(";", 1)[0].lower()
-                    filename = "reference" + (mimetypes.guess_extension(mime) or ".png")
                 else:
                     raise ValueError("本地参考图不存在或地址格式无效")
-                # Validate file bytes, not just URL suffix or Content-Type.
-                with Image.open(BytesIO(content)) as image:
-                    image.verify()
-                if not mime.startswith("image/"):
-                    raise ValueError("参考图地址返回的不是图片文件")
                 if len(content) > 50 * 1024 * 1024:
                     raise ValueError("参考图超过 T8 上传接口的 50MB 限制")
+                with Image.open(BytesIO(content)) as image:
+                    image.verify()
+                fmt = _sniff_image_ext_bytes(content[:16])
+                if fmt not in {".png", ".jpg", ".webp"}:
+                    with Image.open(BytesIO(content)) as image:
+                        still = ImageOps.exif_transpose(image).convert("RGBA")
+                        output = BytesIO()
+                        still.save(output, format="PNG")
+                        content = output.getvalue()
+                    fmt = ".png"
+                if len(content) > 50 * 1024 * 1024:
+                    raise ValueError("转换后的参考图超过 T8 上传接口的 50MB 限制")
+                filename = f"reference_{index}{fmt}"
+                mime = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}[fmt]
                 response = await client.post(endpoint, headers=upload_headers,
                     files={"file": (filename, content, mime)})
                 response.raise_for_status()
@@ -15451,7 +15496,8 @@ async def build_online_image_result(payload: OnlineImageRequest):
     return result
 
 @app.post("/api/online-image")
-async def online_image(payload: OnlineImageRequest):
+async def online_image(payload: OnlineImageRequest, request: Request):
+    normalize_training_camp_canvas_references(payload, request)
     return await build_online_image_result(payload)
 
 # Midjourney is intentionally kept outside the generic image-generation flow.
@@ -15908,7 +15954,8 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
             })
 
 @app.post("/api/canvas-image-tasks")
-async def create_canvas_image_task(payload: OnlineImageRequest):
+async def create_canvas_image_task(payload: OnlineImageRequest, request: Request):
+    normalize_training_camp_canvas_references(payload, request)
     task_id = f"canvas_img_{uuid.uuid4().hex}"
     with CANVAS_TASK_LOCK:
         CANVAS_TASKS[task_id] = {
