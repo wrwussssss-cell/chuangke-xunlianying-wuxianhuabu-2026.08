@@ -33,6 +33,7 @@ dialog p{color:var(--muted)}:focus-visible{outline:2px solid var(--accent);outli
 .asset-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(285px,360px);gap:14px;align-items:start}
 .asset-filters{padding-bottom:10px;border-bottom:1px solid var(--line);justify-content:space-between}
 #assetBatchProgress:empty{display:none}
+#characterArchiveLink{color:var(--accent);text-underline-offset:3px}#retryCharacterArchive{padding:3px 8px;font-size:12px}
 .asset-filters .scope{display:flex;align-items:center;gap:5px}.scope select{width:auto}
 .asset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,165px),1fr));gap:10px}
 .asset-tile{display:grid;gap:0;padding:0;overflow:hidden;background:#18212c;align-content:start}
@@ -304,7 +305,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   <div class="actions"><button id="openFullAuto" class="primary" type="button">全自动</button><div id="projectTools"></div></div>
 </header>
 <small id="projectSyncStatus" class="muted" role="status" hidden></small>
-<div id="autoProductionBar" class="bar gate" hidden><div id="autoProductionStatus" role="status" aria-atomic="true"><strong id="autoProductionTitle"></strong><p id="autoProductionDetail" hidden></p><small id="autoProductionError" hidden></small></div><div class="actions"><button id="viewFullAutoProgress" type="button">查看进度</button><button id="pauseFullAuto" type="button" hidden>当前步骤后暂停</button><button id="inspectFullAuto" type="button" hidden>查看中断位置</button></div></div>
+<div id="autoProductionBar" class="bar gate" hidden><div id="autoProductionStatus" role="status" aria-atomic="true"><strong id="autoProductionTitle"></strong><p id="autoProductionDetail" hidden></p><small id="autoProductionError" hidden></small><small id="autoReadOnlyNotice" style="display:block;color:#ff7b7b;margin-top:4px;font-weight:500" hidden></small></div><div class="actions"><button id="viewFullAutoProgress" type="button">查看进度</button><button id="pauseFullAuto" type="button" hidden>当前步骤后暂停</button><button id="resumeFullAuto" class="primary" type="button" hidden>从暂停处继续</button><button id="inspectFullAuto" type="button" hidden>查看中断位置</button></div></div>
 <p id="status" role="status"></p>
 <section id="script" class="script-workspace" aria-label="剧本工作区">
   <aside class="panel stack script-rail" aria-labelledby="scriptRailTitle">
@@ -329,8 +330,9 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <section id="assets" class="panel stack" hidden>
   <div class="bar"><div><h2>本集资产</h2><p id="assetProgress" class="muted"></p></div>
     <div id="assetEpisodeSelect"><label id="episodeField" class="episode-select"><span class="screen-reader">当前分集</span><select id="episode"></select></label></div>
-    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
+    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.12.archive" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
   </div>
+  <div class="actions"><small id="characterArchiveStatus" role="status"></small><button id="retryCharacterArchive" type="button" hidden>重试归档</button><a id="characterArchiveLink" target="_blank" rel="noopener">查看本项目人物 ↗</a></div>
   <p id="assetBatchProgress" class="muted" role="status"></p>
   <p id="assetGate" class="gate" role="status" hidden></p>
   <div id="assetWorkspace" class="asset-layout">
@@ -437,6 +439,10 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <div class="auto-progress-scroll" id="autoProgressScroll">
       <div class="auto-dialog-status"><strong id="autoDialogStatus" role="status"></strong><p id="autoDialogError" role="status" hidden></p></div>
       <div id="autoSetupView">
+        <div class="stack" style="gap:6px;margin-bottom:10px;padding:10px 12px;border:1px solid var(--line,#2a3242);border-radius:10px;background:rgba(255,255,255,.02)">
+          <label class="action-choice"><input id="autoReviewSuspicious" type="checkbox" checked> 生图前发现可疑资产（如意识状态、动作短语误拆、远程人物）时暂停让我确认（推荐）</label>
+          <label class="action-choice"><input id="autoPauseBeforePrompts" type="checkbox"> 每集参考图就绪后、编写视频提示词前暂停让我核对一次</label>
+        </div>
         <table class="auto-progress-table"><thead><tr><th scope="col">分集</th><th scope="col">剧本</th><th scope="col">资产</th><th scope="col">提示词</th><th scope="col">视频</th></tr></thead><tbody id="autoEpisodeProgress"></tbody></table>
       </div>
       <div class="auto-run" id="autoRunView" hidden>
@@ -452,6 +458,20 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       </div>
     </div>
     <footer class="bar auto-dialog-footer"><small id="autoScopeProgress"></small><div class="actions"><label id="autoConcurrencyField">并发任务数<select id="autoConcurrency"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label><button id="autoSelectAll" type="button">全选</button><button id="autoDialogInspect" type="button" hidden>查看中断位置</button><button id="autoDialogPause" type="button" hidden>当前步骤后暂停</button><button id="autoDialogStop" type="button" hidden>结束本次</button><button id="autoDialogNew" type="button" hidden>新建全自动</button><button id="autoDialogDelivery" class="primary" type="button" hidden>交付成片</button><button id="autoDialogStart" class="primary" type="button">开始全自动</button></div></footer>
+  </div>
+</dialog>
+<dialog id="assetReviewDialog" aria-labelledby="assetReviewHeading">
+  <div class="stack" style="min-width:min(680px,90vw);max-width:760px">
+    <div class="bar"><h2 id="assetReviewHeading">资产与编排前核对</h2><button id="assetReviewClose" type="button">关闭</button></div>
+    <p id="assetReviewSummary" class="muted"></p>
+    <div id="assetReviewBody" class="stack" style="max-height:58vh;overflow:auto;gap:10px"></div>
+    <div class="bar">
+      <button id="assetReviewPause" type="button" hidden>暂停全自动，我去手动修改</button>
+      <div class="actions">
+        <button id="assetReviewCancel" type="button">取消</button>
+        <button id="assetReviewConfirm" class="primary" type="button">应用并继续</button>
+      </div>
+    </div>
   </div>
 </dialog>
 <dialog id="newAssetDialog"><form id="newAssetForm" class="stack">
@@ -507,7 +527,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted"></small></div>
       <div class="actions">
         <button id="libraryPickerRefresh" type="button">刷新</button>
-        <a class="action" href="/static/asset-manager.html" target="_blank" rel="noopener">打开素材库管理 ↗</a>
+        <a class="action" href="/static/asset-manager.html?v=2026.12.12.archive" target="_blank" rel="noopener">打开素材库管理 ↗</a>
         <button data-close-dialog="libraryPickerDialog" type="button">关闭</button>
       </div>
     </div>
@@ -540,6 +560,6 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
-<script src="/static/js/drama-b/bridge.js?v=2026.12.12.2"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.12.8"></script>
+<script src="/static/js/drama-b/bridge.js?v=2026.12.12.3"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.12.12"></script>
 </body></html>

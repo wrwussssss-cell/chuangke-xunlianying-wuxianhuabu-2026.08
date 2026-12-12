@@ -3607,6 +3607,13 @@ class AssetLibraryAddRequest(BaseModel):
     drama_meta: Optional[Dict[str, Any]] = None
     skip_classify: bool = False
 
+class DramaCharacterArchiveRequest(AssetLibraryAddRequest):
+    project_id: str
+    asset_id: str
+    generation_id: str
+    episode: str
+    version: int
+
 class AssetLibraryBatchAddRequest(BaseModel):
     category_id: str = ""
     library_id: str = ""
@@ -8346,7 +8353,7 @@ def migrate_asset_item_registrations(item):
     for key in AVATAR_LEGACY_FLAT_FIELDS:
         item.pop(key, None)
 
-def load_asset_library():
+def load_asset_library(*, strict=False):
     if not os.path.exists(ASSET_LIBRARY_PATH):
         lib = default_asset_library()
         save_asset_library(lib)
@@ -8354,7 +8361,11 @@ def load_asset_library():
     try:
         with open(ASSET_LIBRARY_PATH, "r", encoding="utf-8") as f:
             lib = json.load(f)
-    except Exception:
+        if strict and (not isinstance(lib, dict) or not (lib.get("libraries") or lib.get("categories"))):
+            raise ValueError("Invalid library index")
+    except Exception as exc:
+        if strict:
+            raise HTTPException(status_code=503, detail="素材库索引暂时无法读取，已保留原文件") from exc
         lib = default_asset_library()
     return normalize_asset_library(lib)
 
@@ -8733,9 +8744,7 @@ def save_asset_library(lib):
     lib = normalize_asset_library(lib)
     sort_asset_library_items(lib)
     lib["updated_at"] = now_ms()
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(ASSET_LIBRARY_PATH, "w", encoding="utf-8") as f:
-        json.dump(lib, f, ensure_ascii=False, indent=2)
+    write_library_json(ASSET_LIBRARY_PATH, lib)
     if GLOBAL_LOOP:
         asyncio.run_coroutine_threadsafe(manager.broadcast_asset_library_updated(int(lib["updated_at"])), GLOBAL_LOOP)
 
@@ -18895,8 +18904,9 @@ async def upload_asset_library_workflows(
     library_id: str = Form(""),
     category_id: str = Form(""),
 ):
-    lib = load_asset_library()
-    _, cat = asset_library_workflow_category(lib, library_id, category_id)
+    # Check the target before creating files, then read the fresh index after asynchronous uploads.
+    library, _ = asset_library_workflow_category(load_asset_library(strict=True), library_id, category_id)
+    library_id = library["id"]
     added = []
     for file in files[:100]:
         raw = await file.read()
@@ -18905,10 +18915,12 @@ async def upload_asset_library_workflows(
         if not (lower.endswith(".json") or lower.endswith(".zip") or raw[:2] == b"PK"):
             continue
         item = make_workflow_library_item_from_bytes(raw, filename, os.path.splitext(filename)[0])
-        cat.setdefault("items", []).append(item)
         added.append(item)
     if not added:
         raise HTTPException(status_code=400, detail="没有可上传的工作流文件")
+    lib = load_asset_library(strict=True)
+    _, cat = asset_library_workflow_category(lib, library_id, category_id)
+    cat.setdefault("items", []).extend(added)
     save_asset_library(lib)
     return {"library": lib, "items": added}
 
@@ -19312,6 +19324,79 @@ async def delete_asset_library_category(category_id: str, library_id: str = ""):
     save_asset_library(lib)
     return {"library": lib}
 
+def drama_character_category(lib, project_id, title):
+    # Project ids survive title changes. Never reuse an unrelated, same-named folder.
+    library = find_asset_library(lib, "default")
+    categories = library["categories"]
+    cat = next((c for c in categories if c.get("drama_project_id") == project_id), None)
+    label = "短剧人物 · " + sanitize_asset_name(title, "未命名项目")[:80]
+    if cat and cat.get("drama_title") == title:
+        return cat
+    names = {c.get("name") for c in categories if c is not cat}
+    name = label
+    suffix = 1
+    while name in names:
+        suffix += 1
+        name = f"{label}（{suffix}）"
+    if not cat:
+        cat = {"id": f"cat_{uuid.uuid4().hex[:12]}", "type": "image", "items": [],
+               "drama_project_id": project_id, "dir": unique_asset_category_dir(library, name[:52])}
+        categories.append(cat)
+    cat.update(name=name, drama_title=title)
+    return cat
+
+
+@app.post("/api/asset-library/drama-characters")
+async def archive_drama_character(payload: DramaCharacterArchiveRequest):
+    meta = sanitize_drama_meta(payload.drama_meta)
+    prompt = str((payload.drama_meta or {}).get("prompt") or "")
+    if (payload.asset_role != "character" or not prompt.strip() or payload.version < 1
+            or not all(s.strip() for s in (payload.project_id, payload.asset_id, payload.generation_id, payload.name))):
+        raise HTTPException(status_code=400, detail="请提供人物、生成记录和当次提示词")
+    key = hashlib.sha256(json.dumps([payload.project_id, payload.asset_id, payload.generation_id]).encode()).hexdigest()
+    # Keep lookup, independent file copy and atomic index replacement together (no await).
+    lib = load_asset_library(strict=True)
+    for library in lib["libraries"]:
+        for cat in library["categories"]:
+            for item in cat.get("items", []):
+                if (item.get("drama_archive") or {}).get("key") == key:
+                    return {"item_id": item["id"], "category": cat["name"], "created": False}
+    src = output_file_from_url(payload.url)
+    if not src or not os.path.isfile(src):
+        raise HTTPException(status_code=404, detail="人物图文件尚未就绪")
+    try:
+        with Image.open(src) as image:
+            image.verify()
+    except (OSError, ValueError, SyntaxError) as exc:
+        raise HTTPException(status_code=400, detail="人物图文件损坏或格式不支持") from exc
+    cat = drama_character_category(lib, payload.project_id, meta.get("source_project", "未命名项目"))
+    title = f"{payload.name[:60]} · V{payload.version}"
+    _, item = make_asset_library_item(src, title + asset_library_safe_extension(src, "image"), subdir=cat["dir"])
+    item.update(asset_role="character", tags=sanitize_asset_tags(payload.tags), drama_meta=meta,
+                drama_archive={"key": key, "episode": payload.episode[:160], "version": payload.version,
+                               "asset_id": payload.asset_id, "project_id": payload.project_id, "prompt": prompt})
+    cat["items"].append(item)
+    try:
+        save_asset_library(lib)
+    except Exception:
+        remove_asset_library_file(item)
+        raise
+    return {"item_id": item["id"], "category": cat["name"], "created": True}
+
+
+def append_library_media(entries):
+    # Classification may have yielded while other requests archived new character designs.
+    lib = load_asset_library(strict=True)
+    folders = {(library["id"], cat["id"]): cat for library in lib["libraries"] for cat in library["categories"]}
+    for library_id, category_id, item in entries:
+        cat = folders.get((library_id, category_id))
+        if not cat or cat.get("type") != "image":
+            raise HTTPException(status_code=409, detail="保存期间素材分组已变更，请刷新后重试")
+        cat.setdefault("items", []).append(item)
+    save_asset_library(lib)
+    return lib
+
+
 @app.post("/api/asset-library/items")
 async def add_asset_library_item(payload: AssetLibraryAddRequest):
     lib = load_asset_library()
@@ -19343,13 +19428,12 @@ async def add_asset_library_item(payload: AssetLibraryAddRequest):
         classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or src)
         if classification:
             item["classification"] = classification
-    cat.setdefault("items", []).append(item)
-    save_asset_library(lib)
+    lib = append_library_media([(payload.library_id or lib["active_library_id"], cat["id"], item)])
     return {"library": lib, "item": item}
 
 @app.post("/api/asset-library/items/batch")
 async def batch_add_asset_library_items(payload: AssetLibraryBatchAddRequest):
-    added = []
+    entries = []
     lib = load_asset_library()
     default_cat = find_asset_category_in_library(lib, payload.category_id, payload.library_id) if payload.category_id else None
     if payload.category_id and not default_cat:
@@ -19386,10 +19470,9 @@ async def batch_add_asset_library_items(payload: AssetLibraryBatchAddRequest):
             classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or src)
             if classification:
                 item["classification"] = classification
-        cat.setdefault("items", []).append(item)
-        added.append(item)
-    save_asset_library(lib)
-    return {"library": lib, "items": added}
+        entries.append((target_lib_id or lib["active_library_id"], cat["id"], item))
+    lib = append_library_media(entries)
+    return {"library": lib, "items": [e[2] for e in entries]}
 
 @app.get("/api/shared-folders")
 async def list_shared_folders():
@@ -19489,9 +19572,8 @@ async def import_shared_folder_files(payload: SharedFolderImport):
             classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or abs_path)
             if classification:
                 item["classification"] = classification
-        cat.setdefault("items", []).append(item)
         added.append(item)
-    save_asset_library(lib)
+    lib = append_library_media([(payload.library_id or lib["active_library_id"], cat["id"], item) for item in added])
     return {"library": lib, "items": added}
 
 async def caption_image_with_provider(abs_path, prompt, provider_id, model, ms_model=""):
@@ -19681,13 +19763,20 @@ async def classify_asset_library_items(payload: AssetLibraryClassifyRequest):
             continue
         try:
             classification = await classify_image_with_provider(path, payload.provider, payload.model, payload.ms_model, payload.prompt)
-            item["classification"] = classification
             changed = True
             result.update({"ok": True, "classification": classification})
         except Exception as exc:
             result["error"] = str(getattr(exc, "detail", "") or exc)
         results.append(result)
     if changed:
+        lib = load_asset_library(strict=True)
+        for result in results:
+            if result["ok"]:
+                item = find_asset_item_in_library(lib, result["id"], payload.library_id)
+                if item:
+                    item["classification"] = result["classification"]
+                else:
+                    result.update(ok=False, error="资产已移除")
         save_asset_library(lib)
     return {"library": lib, "count": sum(1 for item in results if item.get("ok")), "items": results}
 
@@ -19728,6 +19817,10 @@ async def register_asset_library_avatar(item_id: str, payload: AssetAvatarRegist
         )
     else:
         raise HTTPException(status_code=400, detail="该平台的认证后端尚未接入。")
+    lib = load_asset_library(strict=True)
+    target_item = find_asset_item_in_library(lib, item_id, payload.library_id)
+    if not target_item:
+        raise HTTPException(status_code=404, detail="资产已移除")
     regs = target_item.get("registrations")
     if not isinstance(regs, dict):
         regs = {}
@@ -19768,6 +19861,12 @@ async def check_asset_library_avatar(item_id: str, payload: AssetAvatarRegisterR
         )
     else:
         raise HTTPException(status_code=400, detail="该平台的认证后端尚未接入。")
+    lib = load_asset_library(strict=True)
+    target_item = find_asset_item_in_library(lib, item_id, payload.library_id)
+    regs = (target_item or {}).get("registrations") or {}
+    reg = regs.get(platform) or {}
+    if reg.get("task_id") != task_id:
+        raise HTTPException(status_code=409, detail="资产认证任务已变更")
     reg["status"] = result["status"]
     reg["detail"] = result.get("detail") or ""
     if result["status"] == "Active" and result.get("asset_uri"):

@@ -1003,6 +1003,7 @@ function assetItemSearchText(item, cat=null){
         item?.name, item?.url, assetKindLabel(item), assetRoleLabel(assetRoleOf(item, cat)),
         tags, meta.character_name, meta.english_name, meta.gender, meta.age_group, meta.style,
         meta.appearance, meta.description, meta.voice, meta.prompt, meta.source_project, meta.notes,
+        item?.drama_archive?.episode, item?.drama_archive?.prompt,
         assetClassificationSearchText(item),
     ].filter(Boolean).join(' ').toLowerCase();
 }
@@ -1474,7 +1475,14 @@ async function loadAll(){
     const libs = assetLibraries();
     activeAssetLibraryId = (libs.find(lib => lib.id === 'default') || libs[0])?.id || '';
     activeWorkflowLibraryId = (libs.find(lib => lib.id === 'default') || libs[0])?.id || '';
-    activeAssetCategoryId = '';
+    const projectId = new URLSearchParams(location.search).get('dramaProject');
+    const archive = projectId && assetCategories().find(cat=>cat.drama_project_id === projectId);
+    activeAssetCategoryId = archive?.id || '';
+    if(archive){
+        activeTab = 'assets';
+        activeAssetSmartView = activeAssetClassFilter = '';
+        assetTreeFocus = 'category';
+    }
     activeWorkflowCategoryId = '';
     selectedAssetId = '';
     selectedWorkflowId = '';
@@ -1483,7 +1491,7 @@ async function loadAll(){
     selectedPromptIds.clear();
     selectedCanvasAssetIds.clear();
     render();
-    setStatus('准备就绪');
+    setStatus(projectId && !archive ? '该项目还没有自动归档的人物图，当前显示默认素材库。' : '准备就绪');
 }
 
 const skillManager = document.getElementById('skillManager');
@@ -2851,7 +2859,11 @@ function renderAssetDetail(item){
                     <div class="detail-meta"><span>复用次数</span><strong>${Number(item.use_count || 0)} 次</strong></div>
                     <div class="detail-meta"><span>收录时间</span><strong>${escapeHtml(formatDate(item.created_at))}</strong></div>
                     ${meta.source_project ? `<div class="detail-meta" style="grid-column:1/-1;"><span>来源项目</span><strong>${escapeHtml(meta.source_project)}</strong></div>` : ''}
+                    ${item.drama_archive ? `<div class="detail-meta" style="grid-column:1/-1;"><span>生成记录</span><strong>${escapeHtml(item.drama_archive.episode)} · 版本 ${Number(item.drama_archive.version)}</strong></div>` : ''}
                 </div>
+                ${item.drama_archive?.prompt ? `<details class="detail-profile-card"><summary>生成时的提示词</summary>
+                    <label class="detail-field"><textarea readonly rows="6" aria-label="生成时的提示词">${escapeHtml(item.drama_archive.prompt)}</textarea></label>
+                </details>` : ''}
                 <div class="detail-profile-card">
                     <div class="detail-caption-head">
                         <strong>分类与复用资料</strong>
