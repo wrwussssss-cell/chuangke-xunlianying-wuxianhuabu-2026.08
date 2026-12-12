@@ -385,7 +385,10 @@ function assetsToGenerate(episode = selectedEpisode()){
 function pendingImage(asset){ return asset?.imageTask || asset?.imageRequest; }
 function confirmedImageQueue(episode){
     const segments = episode.segments.filter(segment=>!segmentAssetRecognitionNeeded(segment));
-    return assetsToGenerate({...episode,segments});
+    return assetsToGenerate({...episode,segments}).sort((a,b)=>{
+        const rank = item=>item.kind === 'character' ? (item.appearance ? 1 : 0) : item.kind === 'scene' ? 2 : 3;
+        return rank(a)-rank(b);
+    });
 }
 function missingReferences(episode = selectedEpisode()){
     return assetsNeeded(episode).filter(asset=>!asset.versions || episode.segments.some(segment=>{
@@ -560,6 +563,7 @@ function refreshActions(){
     set('completeCharacterPrompts','完善本集人物提示词（'+missingPrompts.length+'）');
     $('configureImage').disabled = busy;
     $('saveToLibrary').disabled = !canEditAsset || !activeVersion(asset);
+    if($('batchSaveToLibrary')) $('batchSaveToLibrary').disabled = !canEditAsset || !project.assets.some(item=>activeVersion(item));
     $('removeAsset').disabled = !canEditAsset || !asset;
     $('useTextRef').disabled = !canEditAsset || !asset || Boolean(asset.storyEvidence);
     $('recognizeReference').disabled = !canEditAsset || !activeVersion(asset) || !writeable;
@@ -932,7 +936,11 @@ async function requestLLM(system, input, context, structured, images, planner, o
     const elapsed = setInterval(update,1000);
     const timer = setTimeout(()=>controller.abort(new Error('文字模型超过 '+timeoutMs/1000+' 秒未返回结果。')),timeoutMs);
     try {
-        const response = await api('/api/canvas-llm',request);
+        const doFetch = ()=>api('/api/canvas-llm',request);
+        const response = autoWorking ? await retryAutoRequest(()=>{
+            if(controller.signal.aborted || planning.cancelled) throw controller.signal.reason || new Error('已停止拆解。');
+            return doFetch();
+        }) : await doFetch();
         if(controller.signal.aborted) throw controller.signal.reason;
         return readJson(response.text);
     } catch(error){
@@ -969,7 +977,7 @@ const PLAN_PROMPT = [
     '同场优先做完整回合：铺垫、问句与直接回答、动作结果或笑点。同一动作链中途、同一个问答的暂时停点标 continuous；实际换场、换时、主要人物组合变化或已经结束的动作链标 hard。短段必须同时向前和向后试装；能在 15 秒、48 个有效字、两名主要说话人内完成同一回合时合并。',
     '程序已知的场次和明确实演的回忆起点都是硬边界。常规段登记实际承载动作的一个主场景；若本段包含明确的段内闪回、回忆切入或跨场收束，允许绑定「1 个主场景 + 1 个闪回/转场场景」。镜中反射、换景别、屏幕画面、内心声提及的地点，以及对比句里明确否定的地点都不单设场景图。原稿明确叠化时采用落点场景。场景候选有歧义时可留到逐段识别，用原文划清段界。',
     '一个视频段可以有多次切镜。相邻两段整段合并超容量时，检查能否移动段界，把问句和直接回应装进同一段。先看几轮对白与动作如何收束，避免一个小动作或一句话单独成段。',
-    '前置资料只用于识别角色和理解背景。制作规格和人物小传不计时、不生成信息卡，不编成 P01。P01 必须从正文中原稿确实安排的第一个可拍事件开始。连续动作的铺垫应装到动作完成或关键台词落地，问答与直接回应优先放在同一段。',
+    '前置资料只用于识别角色和理解背景。制作规格和人物小传不计时、不生成信息卡，不编成 P01。P01 必须从正文中原稿确实安排的第一个可拍事件开始。连续动作的铺垫应装到动作完成或关键台词落地，问答与直接回应优先放在同一段。若前文已有大段单人氛围与心理独白（含 3 个以上核心视觉意象如孤灯、时间、道具群、窗外夜景，自然表演加内心独白已达 10–13 秒），紧接手机震动、群消息多位异地人物发声或突发外部打断时，应在此处拆成相邻两段（前段专注建立单人氛围与独白，后段切入屏幕/手机矛盾与异地人物切镜），禁止把大段氛围铺垫与多人远程催促硬塞进同一个 14–15 秒段落。',
     'seconds 只写 10–15 的整数，shortReason 说明为什么短段不能合并。仅 ritual 或原稿镜头组 shot-group 可短至 7 秒。只有程序标记为已知场尾或集尾的段落可用 scene-end，最低 8 秒且边界为 hard。批次结束不等于场尾。使用短段例外时必须填 shortReason。naturalSeconds 写真实正数。assets 和 dialogue 必须是数组，内容为空时写 []。',
     'dialogue 只登记原文实际发声与明确心声/内心独白/OS，保留原句、人物和顺序。普通小说叙述默认不自动改为画外音，尽量留给镜头表演与视觉运镜。电话或视频通话时，若对端人物有情绪表演、多轮来回对话或需要切到对方拿着电话/视频画面说话，设 phoneOnly=false、voiceover=false 并正常绑定该角色资产以支持双端对切；只有原稿明确「只闻其声、不露面」或未点开语音时才设 phoneOnly=true、voiceover=true。叙述里的引号、屏幕文字和文件名不当作对白。',
     'keepVoiceover 只在把这句原声改为出声会泄露秘密、改变剧情因果或违反原稿明确要求时填写具体原因。voiceover 只记录原稿说话方式，由画布按段落绑定人数决定实现。仅登记划段所需的场景和人物造型名称，注明涉及的关键物品。复用已有名称。start/end 记录连续性。本轮只交付段界、对白和估时，图片提示词及详细分镜稍后逐段写。',
@@ -979,14 +987,14 @@ const PLAN_PROMPT = [
 ].join('\n');
 
 async function loadSegmentRules(){
-    const response = await fetch('/static/drama-segment-rules.md?v=2026.12.12.3');
+    const response = await fetch('/static/drama-segment-rules.md?v=2026.12.12.4');
     if(!response.ok) throw new Error('无法加载拆段规则。请刷新后重试。');
     return response.text();
 }
 
 async function loadWorkRules(kind,style = project.style){
     const name = kind === 'asset' ? 'asset' : 'video-prompt';
-    const version = kind === 'asset' ? '2026.12.12.2' : '2026.12.12.4';
+    const version = kind === 'asset' ? '2026.12.12.2' : '2026.12.12.6';
     const response = await fetch('/static/drama-'+name+'-rules.md?v='+version);
     if(!response.ok) throw new Error('无法加载制作规则，请刷新后重试。');
     const rules = await response.text();
@@ -1144,6 +1152,23 @@ function findSpeakerAsset(name,people){
     });
     return legacy.length === 1 ? legacy[0] : null;
 }
+function isRemoteCommunicationLine(segment,line,asset){
+    const source = String(segment?.source || '');
+    const rows = source.split(/\r?\n/u);
+    const names = [line?.speaker,asset?.characterName,asset && legacyCharacterName(asset)].filter(Boolean);
+    const relevantRows = rows.filter(row=>names.some(name=>row.includes(name)));
+    const body = anchorText(source);
+    const spoken = anchorText(line?.text || '');
+    const from = spoken ? body.indexOf(spoken) : -1;
+    const before = from < 0 ? '' : body.slice(Math.max(0,from-140),from);
+    const nearText = [before,...relevantRows].join('\n');
+    const physicalInRoom = /(?:走进|走入|推门|站在(?:旁边|桌前|门口|她身边|他身边)|坐在(?:对面|旁边)|面对面|转身看|抬头看|递给|拍了拍)/u.test(relevantRows.join('\n'));
+    if(physicalInRoom) return false;
+    const remoteCue = /(?:项目群|群里|聊天窗|聊天记录|发来|发了|回复|打字|微信|消息|语音消息|语音条|六十秒语音|电话|通话|视频通话|打视频|连麦|听筒|免提|手机(?:里|上|屏幕))/u;
+    return Boolean(line?.phoneOnly || line?.offscreen === 'phone' || line?.offscreen === 'voice' ||
+        remoteCue.test(nearText) ||
+        (line?.voiceover && /消息|语音|电话|通话/u.test(line?.keepVoiceover || '')));
+}
 function phoneDialogue(segment,lines,assets = project.assets){
     const people = assets.filter(asset=>asset.kind === 'character' && segment.assets.includes(asset.id));
     const rows = segment.source.split(/\r?\n/u);
@@ -1170,14 +1195,28 @@ function phoneDialogue(segment,lines,assets = project.assets){
         const explicitCall = spoken && relevantRows.some(row=>anchorText(row).includes(spoken) &&
             /电话(?:中|那头|里|画外音)|听筒(?:里|中)?传来|免提(?:里|中)?传来/u.test(row));
         const phone = explicitCall || (line.phoneOnly ?? (phoneLabel || phoneSource));
-        if(!phone && !mail && !explicitVoice && !line.offscreen) return line;
+        const remote = isRemoteCommunicationLine(segment,line,asset);
+        const hasBoundImage = Boolean(asset && !usesTextReference(segment,asset) && !chenyuTextFallback(segment,asset.id) &&
+            (activeVersion(asset)?.url || refVersion(segment,asset)?.url));
+        // 核心电影一致规则：「出图必切镜出镜、纯画外不出图」。
+        // 1) 若远程/群消息/电话人物已绑定且采用参考图（非明确只闻其声/未点开/邮件发件人），则升级为异地独立切镜出镜说话（says: + remoteCutaway=true），不再走画外音。
+        if(remote && hasBoundImage && !explicitVoice && !phoneLabel && !mail){
+            return {...line,phoneOnly:false,voiceover:false,offscreen:undefined,remoteCutaway:true};
+        }
+        // 2) 若远程/群消息/电话人物未绑定到本段参考（例如用户移除其参考图或设为不用图），自动转为纯画外人声（不占图位、不报错）。
+        if(remote && !asset && !mail){
+            return {...line,voiceover:true,phoneOnly:Boolean(phone),offscreen:phone ? 'phone' : 'voice',remoteCutaway:false};
+        }
+        if(!phone && !mail && !explicitVoice && !line.offscreen){
+            return remote && asset ? {...line,remoteCutaway:true} : line;
+        }
         // 支持电话/视频通话双端对切出镜：明确 phoneOnly=false、视频通话、或描写了对端拿电话/动作/场景时，正常作为出镜角色（says:）。
         const explicitCutaway = line.phoneOnly === false && !explicitVoice && !phoneLabel && !mail;
         const onScreen = explicitCutaway || relevantRows.some(row=>/视频通话|打视频|连麦|分屏|画中画|切(?:到|向|回)|给到|屏幕上出现|出现在.*屏幕|露脸|走(?:进|入)|进门|推门|手机贴(?:在)?(?:右|左)?耳|拿着电话|举着手机|对着电话|电话另一端|坐在沙发/u.test(row) &&
             !/不出镜|不露面|只闻其声|不显示/u.test(row)) ||
             (!explicitVoice && !phoneLabel && !mail && line.voiceover === false && line.phoneOnly !== true &&
                 /视频通话|打视频|连麦|电话另一端|手机贴(?:在)?(?:右|左)?耳|对着电话/u.test(segment.source));
-        if(onScreen) return {...line,phoneOnly:false,voiceover:false,offscreen:undefined};
+        if(onScreen) return {...line,phoneOnly:false,voiceover:false,offscreen:undefined,...(remote ? {remoteCutaway:true} : {})};
         if((mail || line.offscreen === 'text') && !explicitVoice && !phone) return {...line,offscreen:'text'};
         return {...line,voiceover:true,phoneOnly:Boolean(phone),offscreen:phone ? 'phone' : 'voice'};
     });
@@ -2374,13 +2413,15 @@ async function runAnalysis(automatic = false,episodeIds = [],onEpisode,outlineOn
     try {
         await analyze(automatic,episodeIds,onEpisode,outlineOnly);
     } catch(error){
+        const episode = project.episodes.find(item=>item.id === error.planLocation?.episodeId);
+        if(episode){
+            updateEpisode(episode,{planFailure:{error:error.message,planLocation:error.planLocation}});
+        }
         if(automatic){
             message('');
             throw error;
         }
-        const episode = project.episodes.find(item=>item.id === error.planLocation?.episodeId);
         if(episode){
-            updateEpisode(episode,{planFailure:{error:error.message,planLocation:error.planLocation}});
             chooseEpisode(episode.id);
             scriptView = 'episode';
             renderPlan();
@@ -3308,16 +3349,118 @@ function renderImageService(){
     else if(route?.name) label = '本地 ComfyUI · '+route.name;
     set('imageServiceLabel',label);
 }
+const LIBRARY_ROLE_LABELS = {character:'人物',scene:'场景',prop:'道具',general:'通用'};
+let libraryPickerState = {tab:'all',query:'',gender:'',style:'',sort:'fav',tag:'',selectedKey:'',metaMode:'fill'};
+
+function inferLibraryAssetRole(item,cat){
+    const raw = String(item?.asset_role || '').trim().toLowerCase();
+    if(LIBRARY_ROLE_LABELS[raw]) return raw;
+    const cid = String(cat?.id || '').toLowerCase();
+    const cname = String(cat?.name || '');
+    if(cid === 'characters' || /角色|人物|人像|模特|主角/.test(cname)) return 'character';
+    if(cid === 'scenes' || /场景|背景|环境|空间/.test(cname)) return 'scene';
+    if(cid === 'props' || /道具|物品|物件|产品/.test(cname)) return 'prop';
+    return 'general';
+}
+function inferAgeGroupFromAsset(asset){
+    const text = [asset?.name,asset?.appearance,asset?.description].filter(Boolean).join(' ');
+    if(/儿童|小孩|幼童|小学生|[3-9]岁/u.test(text)) return '儿童';
+    if(/高中|初中|学生|少年|少女|1[0-9]岁|十八岁/u.test(text)) return '少年/学生';
+    if(/老人|老年|爷爷|奶奶|外公|外婆|[6-9]\d岁/u.test(text)) return '老年';
+    if(/中年|[45]\d岁|四十|五十|父亲|母亲|爸爸|妈妈|总|总监|主任/u.test(text)) return '中年';
+    if(/青年|[23]\d岁|二十|三十|年轻/u.test(text)) return '青年';
+    return '';
+}
+function suggestedLibraryTags(asset){
+    const tags = [];
+    if(project?.style) tags.push(project.style);
+    const role = LIBRARY_ROLE_LABELS[asset?.kind];
+    if(role) tags.push(role);
+    const appearance = clean(asset?.appearance || '',24);
+    if(appearance) tags.push(appearance);
+    const title = clean(project?.title || '',18);
+    if(title) tags.push(title);
+    return [...new Set(tags.filter(Boolean))].slice(0,6);
+}
+function findBestLibraryFolder(folders,kind){
+    const patterns = {
+        character:[/^characters$/i,/角色|人物|人像/u],
+        scene:[/^scenes$/i,/场景|背景/u],
+        prop:[/^props$/i,/道具|物品|物件/u],
+    }[kind] || [];
+    for(const pattern of patterns){
+        const hit = folders.find(f=>pattern.test(f.category) || pattern.test(f.categoryName));
+        if(hit) return hit;
+    }
+    return folders[0] || null;
+}
+function normalizeLibraryGender(value){
+    const text = String(value || '').trim();
+    if(/女/u.test(text)) return '女';
+    if(/男/u.test(text)) return '男';
+    return '';
+}
+function buildLibraryPayloadForAsset(asset,image,options = {}){
+    const episode = selectedEpisode();
+    const gender = normalizeLibraryGender(options.gender ?? (asset.kind === 'character' ? (characterGender(asset,episode) || '') : ''));
+    const ageGroup = options.ageGroup ?? (asset.kind === 'character' ? inferAgeGroupFromAsset(asset) : '');
+    const style = clean(options.style ?? project.style ?? '',40);
+    const tags = Array.isArray(options.tags) ? options.tags : String(options.tags || '').split(/[,，、;；\n]+/u).map(s=>s.trim()).filter(Boolean);
+    const drama_meta = {
+        ...(gender ? {gender} : {}),
+        ...(ageGroup ? {age_group:ageGroup} : {}),
+        ...(style ? {style} : {}),
+        ...(asset.characterName ? {character_name:asset.characterName} : {}),
+        ...(asset.englishName ? {english_name:asset.englishName} : {}),
+        ...(asset.appearance ? {appearance:asset.appearance} : {}),
+        ...(asset.description ? {description:asset.description} : {}),
+        ...(asset.prompt ? {prompt:asset.prompt} : {}),
+        ...(asset.voice ? {voice:asset.voice} : {}),
+        ...(asset.voiceAudio?.url ? {voice_audio:{url:asset.voiceAudio.url,name:asset.voiceAudio.name || '参考音频'}} : {}),
+        ...(storedAppearance(image) ? {visual_description:storedAppearance(image)} : {}),
+        ...(project?.title ? {source_project:project.title} : {}),
+    };
+    return {
+        library_id:options.library_id,
+        category_id:options.category_id,
+        name:clean(options.name || asset.name,100) || asset.name,
+        url:image.url,
+        asset_role:options.asset_role || (LIBRARY_ROLE_LABELS[asset.kind] ? asset.kind : 'general'),
+        favorite:Boolean(options.favorite),
+        tags,
+        drama_meta,
+        skip_classify:true,
+    };
+}
+function libraryImageFolders(data){
+    return (data.library?.libraries || data.libraries || []).flatMap(library=>(library.categories || [])
+        .filter(category=>category.type === 'image').map(category=>({
+            label:library.name+' / '+category.name,library:library.id,category:category.id,categoryName:category.name || '',
+        })));
+}
 async function saveImageToLibrary(){
-    const image = activeVersion(selectedAsset());
+    const asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
+    const image = activeVersion(asset);
     if(!scriptApproved() || !image) throw new Error('请先采用这项资产的参考图。');
     const data = await api('/api/asset-library');
-    const folders = (data.library?.libraries || data.libraries || []).flatMap(library=>(library.categories || [])
-        .filter(category=>category.type === 'image').map(category=>({
-            label:library.name+' / '+category.name,library:library.id,category:category.id,
-        })));
+    const folders = libraryImageFolders(data);
     if(!folders.length) throw new Error('素材库暂无图片分类。');
+    const best = findBestLibraryFolder(folders,asset.kind);
     $('libraryDestination').replaceChildren(...folders.map(folder=>choice(folder.label,JSON.stringify([folder.library,folder.category]))));
+    if(best) $('libraryDestination').value = JSON.stringify([best.library,best.category]);
+    if($('saveLibraryPreview')) $('saveLibraryPreview').src = image.url;
+    if($('saveLibraryName')) $('saveLibraryName').value = asset.name || '';
+    if($('saveLibraryRole')) $('saveLibraryRole').value = LIBRARY_ROLE_LABELS[asset.kind] ? asset.kind : 'general';
+    if($('saveLibraryGender')) $('saveLibraryGender').value = asset.kind === 'character' ? normalizeLibraryGender(characterGender(asset,selectedEpisode())) : '';
+    if($('saveLibraryAgeGroup')) $('saveLibraryAgeGroup').value = asset.kind === 'character' ? inferAgeGroupFromAsset(asset) : '';
+    if($('saveLibraryStyle')) $('saveLibraryStyle').value = project.style || '';
+    if($('saveLibraryTags')) $('saveLibraryTags').value = suggestedLibraryTags(asset).join('，');
+    if($('saveLibraryFavorite')) $('saveLibraryFavorite').checked = asset.kind === 'character';
+    if($('saveLibraryMetaHint')){
+        const carried = [asset.description && '资产设定',asset.englishName && '英文名',asset.voice && '固定声线',
+            asset.voiceAudio?.url && '参考音频',asset.prompt && '生图提示词',storedAppearance(image) && '识图外观'].filter(Boolean);
+        set('saveLibraryMetaHint',carried.length ? '将一并保存可复用资料：'+carried.join('、')+'。' : '将保存图片及分类标签，下次可直接按类型与标签筛选复用。');
+    }
     $('saveLibraryDialog').showModal();
 }
 async function commitImageToLibrary(){
@@ -3325,10 +3468,85 @@ async function commitImageToLibrary(){
     const image = activeVersion(asset);
     if(!scriptApproved() || !image) throw new Error('当前没有已采用的图片。');
     const [library_id,category_id] = JSON.parse(value('libraryDestination'));
-    await api('/api/asset-library/items',post({library_id,category_id,name:asset.name,url:image.url}));
+    const payload = buildLibraryPayloadForAsset(asset,image,{
+        library_id,category_id,
+        name:$('saveLibraryName') ? value('saveLibraryName') : asset.name,
+        asset_role:$('saveLibraryRole') ? value('saveLibraryRole') : asset.kind,
+        gender:$('saveLibraryGender') ? value('saveLibraryGender') : undefined,
+        ageGroup:$('saveLibraryAgeGroup') ? value('saveLibraryAgeGroup') : undefined,
+        style:$('saveLibraryStyle') ? value('saveLibraryStyle') : project.style,
+        tags:$('saveLibraryTags') ? value('saveLibraryTags') : [],
+        favorite:$('saveLibraryFavorite') ? $('saveLibraryFavorite').checked : false,
+    });
+    await api('/api/asset-library/items',post(payload));
     libraryImages = null;
     $('saveLibraryDialog').close();
-    message('当前采用的图片已存入素材库。');
+    message('「'+payload.name+'」及复用资料已存入素材库。');
+}
+async function openBatchSaveToLibrary(){
+    if(!scriptApproved()) throw new Error('请先确认本集剧本。');
+    if(assetDirty()) saveAssetDefinition();
+    const episode = selectedEpisode();
+    const scopeAssets = value('assetScope') === 'episode' && episode ? assetsNeeded(episode) : project.assets;
+    const ready = scopeAssets.filter(item=>localMedia(activeVersion(item)?.url));
+    if(!ready.length) throw new Error('当前范围内还没有已采用的参考图可收录。');
+    const list = $('batchLibList');
+    const updateCount = ()=>{
+        const checked = list.querySelectorAll('input[type=checkbox]:checked').length;
+        set('batchLibCount','已选 '+checked+' / '+ready.length+' 项');
+        $('batchLibSubmit').disabled = !checked;
+    };
+    list.replaceChildren(...ready.map(asset=>{
+        const image = activeVersion(asset);
+        const card = node('label',null,'batch-lib-card');
+        const box = node('input');
+        box.type = 'checkbox';
+        box.value = asset.id;
+        box.dataset.kind = asset.kind;
+        box.checked = asset.kind === 'character';
+        box.addEventListener('change',updateCount);
+        const img = node('img');
+        img.src = image.url;
+        img.alt = asset.name;
+        const head = node('div',null,'actions');
+        head.append(box,node('strong',asset.name));
+        card.append(img,head,node('small',(kindNames[asset.kind] || '资产')+(asset.voice ? ' · 含声线' : '')));
+        return card;
+    }));
+    if(!list.querySelector('input:checked')){
+        for(const box of list.querySelectorAll('input[type=checkbox]')) box.checked = true;
+    }
+    $('batchLibTags').value = [project.style,clean(project.title || '',18)].filter(Boolean).join('，');
+    $('batchLibFavorite').checked = true;
+    set('batchLibStatus','');
+    updateCount();
+    $('batchSaveLibraryDialog').showModal();
+}
+async function commitBatchSaveToLibrary(){
+    const selectedIds = [...$('batchLibList').querySelectorAll('input[type=checkbox]:checked')].map(el=>el.value);
+    if(!selectedIds.length) throw new Error('请至少勾选一项资产。');
+    const data = await api('/api/asset-library');
+    const folders = libraryImageFolders(data);
+    if(!folders.length) throw new Error('素材库暂无图片分类。');
+    const extraTags = String(value('batchLibTags') || '').split(/[,，、;；\n]+/u).map(s=>s.trim()).filter(Boolean);
+    const favorite = $('batchLibFavorite').checked;
+    const items = selectedIds.map(id=>{
+        const asset = project.assets.find(a=>a.id === id);
+        const image = activeVersion(asset);
+        if(!asset || !image) return null;
+        const best = findBestLibraryFolder(folders,asset.kind);
+        if(!best) return null;
+        return buildLibraryPayloadForAsset(asset,image,{
+            library_id:best.library,category_id:best.category,favorite,
+            tags:[...new Set([...suggestedLibraryTags(asset),...extraTags])],
+        });
+    }).filter(Boolean);
+    if(!items.length) throw new Error('没有可保存的资产图片。');
+    set('batchLibStatus','正在存入素材库…');
+    const res = await api('/api/asset-library/items/batch',post({items,skip_classify:true}));
+    libraryImages = null;
+    $('batchSaveLibraryDialog').close();
+    message('已批量存入 '+(res.items?.length || items.length)+' 项资产到素材库（含人物设定与声线资料）。');
 }
 function removeProjectAsset(){
     if(!scriptApproved()) throw new Error('请先确认本集剧本。');
@@ -3762,13 +3980,249 @@ async function identifyEpisodeAssets(){
     message('本集已识别的资产已保存。'+assetFailureSummary(failures),Boolean(failures.length));
 }
 function allLibraryImages(data){
-    return (data.libraries || []).flatMap(library => (library.categories || []).flatMap(cat => cat.items || []));
+    return (data.libraries || []).flatMap(library => (library.categories || [])
+        .filter(cat => (cat.type || 'image') === 'image')
+        .flatMap(cat => (cat.items || []).map(item => ({
+            ...item,
+            source:'library',
+            libraryId:library.id,
+            libraryName:library.name || '默认资产库',
+            categoryId:cat.id,
+            categoryName:cat.name || '分组',
+            asset_role:inferLibraryAssetRole(item,cat),
+            favorite:Boolean(item.favorite),
+            tags:Array.isArray(item.tags) ? item.tags : [],
+            use_count:Number(item.use_count || 0),
+            drama_meta:(item.drama_meta && typeof item.drama_meta === 'object') ? item.drama_meta : {},
+        }))));
 }
-async function pickImages(){
-    if(!libraryImages){
-        const [local,library] = await Promise.all([api('/api/local-assets'),api('/api/asset-library')]);
-        libraryImages = [...(local.items || []),...allLibraryImages(library.library || library)]
-            .filter(item => item.kind === 'image' && localMedia(item.url));
+async function loadLibraryImages(force = false){
+    if(force || !libraryImages){
+        const [local,library] = await Promise.all([
+            api('/api/local-assets').catch(()=>({items:[]})),
+            api('/api/asset-library').catch(()=>({library:{libraries:[]}})),
+        ]);
+        const fromLib = allLibraryImages(library.library || library)
+            .filter(item => item.kind === 'image' && localMedia(item.url))
+            .map(item => ({...item,pickerKey:'lib:'+(item.id || item.url)}));
+        const fromLocal = (local.items || [])
+            .filter(item => item.kind === 'image' && localMedia(item.url))
+            .map(item => ({
+                ...item,source:'local',asset_role:'general',favorite:false,tags:[],use_count:0,
+                drama_meta:{},categoryName:'本地上传',pickerKey:'local:'+(item.id || item.url),
+            }));
+        libraryImages = [...fromLib,...fromLocal];
+    }
+    return libraryImages;
+}
+function filteredLibraryPickerItems(){
+    const list = libraryImages || [];
+    const st = libraryPickerState;
+    const q = String(st.query || '').trim().toLowerCase();
+    const filtered = list.filter(item=>{
+        if(st.tab === 'favorites' && !item.favorite) return false;
+        else if(st.tab === 'local' && item.source !== 'local') return false;
+        else if(['character','scene','prop'].includes(st.tab) && (item.source !== 'library' || item.asset_role !== st.tab)) return false;
+        const meta = item.drama_meta || {};
+        if(st.gender && String(meta.gender || '') !== st.gender) return false;
+        if(st.style && String(meta.style || '') !== st.style) return false;
+        if(st.tag && !(item.tags || []).includes(st.tag)) return false;
+        if(q){
+            const hay = [item.name,item.categoryName,LIBRARY_ROLE_LABELS[item.asset_role],...(item.tags || []),
+                meta.character_name,meta.english_name,meta.gender,meta.age_group,meta.style,meta.appearance,
+                meta.description,meta.voice,meta.source_project,item.classification?.summary].filter(Boolean).join(' ').toLowerCase();
+            if(!hay.includes(q)) return false;
+        }
+        return true;
+    });
+    const byFav = (a,b)=>(b.favorite ? 1 : 0)-(a.favorite ? 1 : 0);
+    const byUse = (a,b)=>Number(b.use_count || 0)-Number(a.use_count || 0);
+    const byNew = (a,b)=>Number(b.created_at || 0)-Number(a.created_at || 0);
+    const byName = (a,b)=>String(a.name || '').localeCompare(String(b.name || ''),'zh-Hans-CN');
+    if(st.sort === 'use') filtered.sort((a,b)=>byUse(a,b) || byFav(a,b) || byNew(a,b));
+    else if(st.sort === 'new') filtered.sort(byNew);
+    else if(st.sort === 'name') filtered.sort(byName);
+    else filtered.sort((a,b)=>byFav(a,b) || byUse(a,b) || byNew(a,b));
+    return filtered;
+}
+function libraryItemHasReusableMeta(item){
+    const meta = item?.drama_meta || {};
+    return Boolean(meta.english_name || meta.voice || meta.voice_audio?.url || meta.description || meta.prompt || meta.visual_description);
+}
+function adoptLibraryPickerItem(item,metaMode = 'fill'){
+    if(!item || !localMedia(item.url) || !scriptApproved()) return;
+    let asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
+    if(!asset) return;
+    const versionId = addVersion(item.url,asset,'library');
+    asset = selectedAsset();
+    if(asset && versionId && asset.adopted !== versionId){
+        withAsset({...asset,adopted:versionId,referenceMode:'image',adoptedStyleOverride:project.style});
+        asset = selectedAsset();
+    }
+    const meta = item.drama_meta || {};
+    const version = asset?.versions?.find(v=>v.id === versionId);
+    if(version && meta.visual_description){
+        storeReferenceAppearance(asset.id,version,clean(meta.visual_description,600));
+        asset = selectedAsset();
+    }
+    if(metaMode !== 'none' && asset){
+        const overwrite = metaMode === 'overwrite';
+        const patch = {};
+        if(meta.description && (overwrite || !asset.description)) patch.description = clean(meta.description,2500);
+        if(meta.prompt && (overwrite || !asset.prompt)) patch.prompt = clean(meta.prompt,6000);
+        if(asset.kind === 'character'){
+            if(meta.english_name && (overwrite || !asset.englishName)) patch.englishName = clean(meta.english_name,100);
+            if(meta.voice && (overwrite || !asset.voice)) patch.voice = clean(meta.voice,1500);
+            if(meta.voice_audio?.url && localMedia(meta.voice_audio.url) && (overwrite || !asset.voiceAudio?.url)){
+                patch.voiceAudio = {url:meta.voice_audio.url,name:meta.voice_audio.name || '参考音频'};
+            }
+        }
+        if(Object.keys(patch).length){
+            withAsset({...asset,...patch,definitionRevision:(asset.definitionRevision || 0)+1});
+        }
+    }
+    if(item.source === 'library' && item.id){
+        api('/api/asset-library/items/'+encodeURIComponent(item.id)+'/use',{method:'POST'}).catch(()=>{});
+        item.use_count = Number(item.use_count || 0)+1;
+    }
+    if($('libraryPickerDialog')?.open) $('libraryPickerDialog').close();
+    renderAssets();
+    message(meta.visual_description ? '已采用素材库参考图，并同步复用角色外观与资料。' : '已采用素材库参考图（编排视频提示词时会自动识图对齐外观）。');
+}
+async function toggleLibraryPickerFavorite(item){
+    if(!item || item.source !== 'library' || !item.id) return;
+    const next = !item.favorite;
+    await api('/api/asset-library/items/'+encodeURIComponent(item.id),{
+        method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({favorite:next}),
+    });
+    item.favorite = next;
+    renderLibraryPicker();
+}
+function renderLibraryPicker(){
+    const all = libraryImages || [];
+    const st = libraryPickerState;
+    const currentAsset = selectedAsset();
+    set('libraryPickerTitle','从素材库挑选并复用'+(currentAsset ? ' · '+currentAsset.name : ''));
+    const counts = {
+        all:all.length,
+        favorites:all.filter(i=>i.favorite).length,
+        character:all.filter(i=>i.source === 'library' && i.asset_role === 'character').length,
+        scene:all.filter(i=>i.source === 'library' && i.asset_role === 'scene').length,
+        prop:all.filter(i=>i.source === 'library' && i.asset_role === 'prop').length,
+        local:all.filter(i=>i.source === 'local').length,
+    };
+    const tabs = [
+        ['character','人物 '+counts.character],
+        ['favorites','★ 收藏 '+counts.favorites],
+        ['scene','场景 '+counts.scene],
+        ['prop','道具 '+counts.prop],
+        ['all','全部 '+counts.all],
+        ['local','本地上传 '+counts.local],
+    ];
+    $('libraryPickerTabs').replaceChildren(...tabs.map(([id,label])=>{
+        const btn = button(label,()=>{ st.tab = id; st.tag = ''; renderLibraryPicker(); });
+        btn.setAttribute('aria-pressed',String(st.tab === id));
+        return btn;
+    }));
+    const styles = [...new Set(all.map(i=>i.drama_meta?.style).filter(Boolean))];
+    $('libraryPickerStyle').replaceChildren(choice('全部画风',''),...styles.map(s=>choice(s,s)));
+    $('libraryPickerStyle').value = styles.includes(st.style) ? st.style : '';
+    const tagCounts = new Map();
+    for(const item of all){
+        if(st.tab === 'character' && item.asset_role !== 'character') continue;
+        if(st.tab === 'scene' && item.asset_role !== 'scene') continue;
+        if(st.tab === 'prop' && item.asset_role !== 'prop') continue;
+        for(const t of item.tags || []) tagCounts.set(t,(tagCounts.get(t) || 0)+1);
+    }
+    const topTags = [...tagCounts.entries()].sort((a,b)=>b[1]-a[1]).slice(0,14);
+    $('libraryPickerTags').hidden = !topTags.length;
+    if(topTags.length){
+        $('libraryPickerTags').replaceChildren(node('small','标签筛选：'),...topTags.map(([tag,cnt])=>{
+            const btn = button(tag+' ('+cnt+')',()=>{ st.tag = st.tag === tag ? '' : tag; renderLibraryPicker(); });
+            btn.setAttribute('aria-pressed',String(st.tag === tag));
+            return btn;
+        }));
+    }
+    const items = filteredLibraryPickerItems();
+    set('libraryPickerSub','共 '+items.length+' 张匹配素材 · 双击图片或点击右侧「采用这张参考图」即可复用');
+    if(!items.some(i=>i.pickerKey === st.selectedKey)) st.selectedKey = items[0]?.pickerKey || '';
+    const selected = items.find(i=>i.pickerKey === st.selectedKey) || null;
+    if(!items.length){
+        $('libraryPickerGrid').replaceChildren(node('p','当前筛选条件下没有素材。可切换分类标签、清空关键词，或先在资产页点击「存入素材库」收录好图。','muted'));
+    } else {
+        $('libraryPickerGrid').replaceChildren(...items.map(item=>{
+            const card = node('div',null,'lib-card');
+            card.tabIndex = 0;
+            card.setAttribute('role','button');
+            card.setAttribute('aria-pressed',String(item.pickerKey === st.selectedKey));
+            card.addEventListener('click',()=>{ st.selectedKey = item.pickerKey; renderLibraryPicker(); });
+            card.addEventListener('dblclick',()=>adoptLibraryPickerItem(item,st.metaMode));
+            const thumb = node('div',null,'lib-card-thumb');
+            const img = node('img');
+            img.src = item.url; img.alt = item.name || '参考图'; img.loading = 'lazy';
+            thumb.append(img);
+            if(item.source === 'library'){
+                const fav = button(item.favorite ? '★' : '☆',event=>{ event.stopPropagation(); run(()=>toggleLibraryPickerFavorite(item)); },'lib-card-fav'+(item.favorite ? ' active' : ''));
+                fav.title = item.favorite ? '取消收藏' : '加入收藏精选';
+                card.append(fav);
+            }
+            const info = node('div',null,'lib-card-info');
+            const pills = node('div',null,'lib-card-pills');
+            pills.append(node('span',LIBRARY_ROLE_LABELS[item.asset_role] || '通用','lib-pill role-'+(item.asset_role || 'general')));
+            if(item.drama_meta?.gender) pills.append(node('span',item.drama_meta.gender,'lib-pill'));
+            if(item.drama_meta?.style) pills.append(node('span',item.drama_meta.style,'lib-pill'));
+            if(libraryItemHasReusableMeta(item)) pills.append(node('span','含资料','lib-pill meta-ok'));
+            if(item.use_count) pills.append(node('span','复用'+item.use_count,'lib-pill'));
+            info.append(node('strong',item.name || '参考图'),pills);
+            card.append(thumb,info);
+            return card;
+        }));
+    }
+    const detail = $('libraryPickerDetail');
+    if(!selected){
+        detail.replaceChildren(node('p','在左侧选择一张素材查看详情与复用资料。','muted'));
+        return;
+    }
+    const meta = selected.drama_meta || {};
+    const preview = node('img');
+    preview.src = selected.url; preview.alt = selected.name || '参考图';
+    const metaBox = node('div',null,'lib-picker-meta');
+    const summaryParts = [LIBRARY_ROLE_LABELS[selected.asset_role] || '通用',selected.categoryName,meta.gender,meta.age_group,meta.style].filter(Boolean);
+    metaBox.append(node('strong',selected.name || '参考图'),node('small',summaryParts.join(' · ')));
+    if(selected.tags?.length) metaBox.append(node('small','标签：'+selected.tags.join(' / ')));
+    if(meta.source_project) metaBox.append(node('small','来源项目：'+meta.source_project));
+    if(meta.voice) metaBox.append(node('small','固定声线：'+meta.voice));
+    if(meta.description) metaBox.append(node('small','角色/资产设定'),node('p',meta.description));
+    if(meta.visual_description) metaBox.append(node('small','已保存识图外观（复用免重复识图）'),node('p',meta.visual_description));
+    const hasMeta = libraryItemHasReusableMeta(selected);
+    const modeLabel = node('label','资料复用方式');
+    const modeSelect = node('select');
+    modeSelect.append(
+        choice('仅补全当前空白字段（推荐）','fill'),
+        choice('覆盖当前设定、声线与提示词','overwrite'),
+        choice('仅采用参考图，不改文字资料','none'),
+    );
+    modeSelect.value = hasMeta ? st.metaMode : 'none';
+    modeSelect.disabled = !hasMeta;
+    modeSelect.addEventListener('change',()=>{ st.metaMode = modeSelect.value; });
+    modeLabel.append(modeSelect);
+    const adoptBtn = button('采用这张参考图',()=>adoptLibraryPickerItem(selected,hasMeta ? modeSelect.value : 'none'),'primary');
+    detail.replaceChildren(preview,metaBox,modeLabel,adoptBtn);
+}
+async function pickImages(forceRefresh = false){
+    await loadLibraryImages(forceRefresh);
+    const asset = selectedAsset();
+    if($('libraryPickerDialog')){
+        libraryPickerState = {
+            tab:asset && ['character','scene','prop'].includes(asset.kind) ? asset.kind : 'all',
+            query:'',gender:'',style:'',sort:'fav',tag:'',selectedKey:'',metaMode:'fill',
+        };
+        $('libraryPickerSearch').value = '';
+        $('libraryPickerGender').value = '';
+        $('libraryPickerSort').value = 'fav';
+        renderLibraryPicker();
+        if(!$('libraryPickerDialog').open) $('libraryPickerDialog').showModal();
+        return;
     }
     $('libraryImages').replaceChildren(choice('选择图片',''),...libraryImages.map(item => choice(item.name || '参考图',item.url)));
     $('libraryLabel').hidden = false;
@@ -4266,32 +4720,87 @@ function segmentDialogue(segment){
     }
     return phoneDialogue(segment,lines);
 }
+function toFirstPersonVoiceover(text){
+    return String(text || '')
+        .replace(/["“”「」『』]/gu,'')
+        .replace(/对[她他]来说/gu,'对我来说')
+        .replace(/[她他]的/gu,'我的')
+        .replace(/^[她他](?:不是|早就|已经|忽然|突然|终于|一直|从来|再也|其实)/u,m=>'我'+m.slice(1))
+        .replace(/([，,；;——])(?:她|他)(?=不是|早就|已经|忽然|突然|觉得|明白|知道|清楚)/gu,'$1我')
+        // 精炼过长书面重复句式，保留原意与电影口播节奏，避免 14–15 秒段落因字数超载被尾帧截断。
+        .replace(/下班时间从([^，。；]+?)退到[^，。；]+?，再退到[^，。；]+?，最后退成/u,'下班从$1拖到')
+        .replace(/时间对我来说早就不是刻度，是/u,'时间不是刻度，是')
+        .replace(/^我不是不饿，是(饿过了头，胃反而安静)了?。?$/u,'$1。')
+        .replace(/那些亮着的窗子里，是不是也坐着一个/u,'那些亮着的窗里，是不是也有个')
+        .trim();
+}
 function sourceNarration(source){
-    // 除非原稿明确写出心声/内心独白，否则默认不把普通小说叙述自动强转画外音，留给镜头表演与视觉运镜。
+    // 只提取主角真正的内心想法、自嘲、主观比喻与镜头无法直接交代的跨时间心理独白；
+    // 纯客观景物与动作描写（如「林昭盯着时间」「窗外高架车流稀了」）保留给视觉镜头，不强加画外音。
     const items = [];
-    const add = (match,text,priority = 1)=>items.push({from:match.index,evidence:match[0],text,priority});
-    for(const match of source.matchAll(/[她他我](?:在)?(?:心里|心中|脑海里|脑子里)(?:想道?|默念|问自己|暗道|自语)|心想[：:，,]?([^。！？\r\n]{4,45})[。！？]/gu)){
-        const body = match[1] ? match[1] : '';
-        if(body && !items.some(item=>match[0].includes(item.evidence)) && !/[“”「」"]/.test(body)){
-            add(match,body+match[0].at(-1),2);
+    const overlaps = (start,end)=>items.some(item=>start < item.to && end > item.from);
+    const add = (from,to,evidence,text,priority = 1)=>{
+        const cleaned = String(text || '').replace(/\s+/gu,' ').trim();
+        if(!cleaned || countSpoken(cleaned) < 4 || overlaps(from,to)) return;
+        items.push({from,to,evidence,text:cleaned,priority});
+    };
+    // 1. 明确心理思考动词（含「她心里想」「她有时候会想，...」「想完又觉得自己可笑——...」）
+    for(const match of source.matchAll(/[她他我](?:在)?(?:心里|心中|脑海里|脑子里)(?:想道?|默念|问自己|暗道|自语)[：:，,]?([^。！？“”「」\r\n]{4,55}[。！？])/gu)){
+        add(match.index,match.index+match[0].length,match[0],toFirstPersonVoiceover(match[1]),3);
+    }
+    for(const match of source.matchAll(/心想[：:，,]?([^。！？“”「」\r\n]{4,55}[。！？])/gu)){
+        add(match.index,match.index+match[0].length,match[0],toFirstPersonVoiceover(match[1]),3);
+    }
+    for(const match of source.matchAll(/[她他我](?:有时候|偶尔|常常|总会|不禁|忍不住|突然|忽然|暗自)?会想[，,：:]([^。！？\r\n]{4,60}[。！？])/gu)){
+        add(match.index,match.index+match[0].length,match[0],toFirstPersonVoiceover(match[1]),3);
+    }
+    for(const match of source.matchAll(/想完(?:又|却)?(?:觉得|感到|笑)(?:自己)?[^。！？\r\n—\-]{0,12}(?:——|--|[，,：:])([^。！？\r\n]{4,50}[。！？])/gu)){
+        add(match.index,match.index+match[0].length,match[0],toFirstPersonVoiceover(match[1]),3);
+    }
+    // 2. 镜头无法直接交代的跨时间背景与主角主观比喻/内心状态独白
+    for(const match of source.matchAll(/(?:过去|这|最近|整整|已经)(?:[一二两三四五六七八九十百\d]+(?:个)?(?:月|年|天|周|星期|小时)|半年|一年)[，,]?[^。！？\r\n]{4,65}[。！？]/gu)){
+        if(/下班|加班|每天|一直|退到|拖到|改了|熬|没睡|从.*到/u.test(match[0])){
+            add(match.index,match.index+match[0].length,match[0],toFirstPersonVoiceover(match[0]),2);
         }
     }
-    for(const match of source.matchAll(/[她他我](?:在)?(?:心里|心中|脑海里|脑子里)(?:想道?|默念|问自己|暗道)[：:，,]?([^。！？“”「」\r\n]{4,45})[。！？]/gu)){
-        if(!items.some(item=>match[0].includes(item.evidence))) add(match,match[1]+match[0].at(-1),2);
+    for(const match of source.matchAll(/[^。！？\r\n]{0,18}对[她他我]来说[^。！？\r\n]{4,55}[。！？]/gu)){
+        add(match.index,match.index+match[0].length,match[0],toFirstPersonVoiceover(match[0]),2);
+    }
+    for(const match of source.matchAll(/[她他我]不是不[^。！？\r\n]{2,14}[，,]是[^。！？\r\n]{4,40}[。！？]/gu)){
+        add(match.index,match.index+match[0].length,match[0],toFirstPersonVoiceover(match[0]),2);
+    }
+    for(const match of source.matchAll(/每一次都是最后一次[。！？]/gu)){
+        add(match.index,match.index+match[0].length,match[0],match[0],1);
     }
     return items.sort((a,b)=>a.from-b.from);
 }
 function narrationForSegment(segment,people,dialogue,kind = project.kind){
-    if(kind !== '小说' || segment.authoredShots || people.length !== 1) return [];
+    if(segment.authoredShots) return [];
+    // 若原稿已通过显式标签登记了主角内心独白/画外音（如剧本显式 OS），不重复二次抽取。
+    const hasExplicitInnerVO = dialogue.some(line=>line.voiceover && !line.offscreen);
+    if(hasExplicitInnerVO) return [];
+    const remoteNames = new Set(dialogue.filter(line=>line.remoteCutaway || line.offscreen).map(line=>characterKey(line.speaker)));
+    const inScenePeople = people.filter(person=>!remoteNames.has(characterKey(person.characterName || person.name)) && !remoteNames.has(characterKey(person.name)));
+    // 即使同段绑定了异地切镜角色（如甲方项目总、结构专业负责人），只要主场景内有唯一主角，仍保留主角内心独白画外音。
+    if(inScenePeople.length !== 1) return [];
+    const protagonist = inScenePeople[0];
+    const cues = sourceNarration(segment.source);
+    if(!cues.length) return [];
+    if(kind !== '小说' && !cues.some(cue=>cue.priority >= 2)) return [];
     const words = dialogue.filter(line=>line.offscreen !== 'text').reduce((total,line)=>total+countSpoken(line.text),0);
     const fixedActions = Number.isFinite(segment.nonOverlappingSeconds) ? segment.nonOverlappingSeconds : 0;
-    let available = Math.floor(Math.min(48,(15-fixedActions)*3.5))-words;
-    const cues = sourceNarration(segment.source).sort((a,b)=>b.priority-a.priority || a.from-b.from);
-    return cues.flatMap(cue=>{
+    const targetSec = Math.max(10,Math.min(15,Number(segment.seconds) || 15));
+    // 控制总发声字数留出约 1.5–2 秒画面余韵，防止末尾台词被视频尾帧硬截断。
+    const safeTotal = Math.floor(Math.max(24,(targetSec-1.5)*4.0));
+    const baseBudget = Math.min(safeTotal,Math.floor(Math.min(58,Math.max(18,(targetSec-fixedActions)*4.5))))-words;
+    // 即使本段已有异地对白，仍为主角明确内心独白预留精炼口播空间（约 1–2 句短独白），兼顾主角心声与总时长安全。
+    let available = words > 0 ? Math.max(baseBudget,cues.some(cue=>cue.priority >= 3) ? 26 : 18) : Math.max(baseBudget,52);
+    const prioritized = [...cues].sort((a,b)=>b.priority-a.priority || a.from-b.from);
+    return prioritized.flatMap(cue=>{
         const size = countSpoken(cue.text);
         if(size > available || dialogue.some(line=>spokenContent(line.text) === spokenContent(cue.text))) return [];
         available -= size;
-        return [{speaker:people[0].characterName || people[0].name,text:cue.text,evidence:cue.evidence,from:cue.from,voiceover:true,narration:true}];
+        return [{speaker:protagonist.characterName || protagonist.name,text:cue.text,evidence:cue.evidence,from:cue.from,voiceover:true,narration:true}];
     }).sort((a,b)=>a.from-b.from);
 }
 function speechForSegment(segment,references,registered = segmentDialogue(segment)){
@@ -4314,8 +4823,8 @@ function speechForSegment(segment,references,registered = segmentDialogue(segmen
 function speechBasis(segment,registered = segmentDialogue(segment)){
     const people = project.assets.filter(asset=>asset.kind === 'character' && visualAssetIds(segment).includes(asset.id));
     const narration = narrationForSegment(segment,people,registered);
-    if(!narration.length && !registered.some(line=>line.voiceover)) return '';
-    return JSON.stringify(['english-voiceover',registered.map(line=>[line.speaker,line.text,Boolean(line.voiceover),line.offscreen || '']),
+    if(!narration.length && !registered.some(line=>line.voiceover || line.remoteCutaway)) return '';
+    return JSON.stringify(['english-voiceover-v3',registered.map(line=>[line.speaker,line.text,Boolean(line.voiceover),line.offscreen || '',Boolean(line.remoteCutaway)]),
         narration.map(line=>[line.speaker,line.text,line.evidence])]);
 }
 function speechNeedsRewrite(segment){
@@ -4332,7 +4841,16 @@ function sourceVisualFacts(source){
     const cups = /纸杯|咖啡杯/u.test(source) && /(?:数过[，,]([零一二两三四五六七八九十百\d]+)个[，,]纸杯|([零一二两三四五六七八九十百\d]+)(?:只|个)纸杯)/u.exec(source);
     if(cups) facts.push({key:'纸杯',quantity:cups[1] || cups[2],text:'桌角有'+(cups[1] || cups[2])+'个纸杯'});
     const clock = /(?:数字跳了一下，变成|屏幕右下角跳到)\s*(\d{1,2}:\d{2})/u.exec(source);
-    if(clock) facts.push({key:'屏幕时间',text:'屏幕时间跳到 '+clock[1]+'，需精确读清时用后期界面'});
+    if(clock) facts.push({key:'屏幕时间',text:'显示器屏幕右下角白色系统时间跳成 '+clock[1]+'（直接清晰拍进屏幕特写，严禁写成由后期合成）'});
+    const filename = /(?:文件名[^：:\r\n]*[：:]\s*\r?\n\s*([^\r\n]{4,60})|([^\s「」“”]{2,40}_v\d+[^\s「」“”]{0,40}))/u.exec(source);
+    const titleText = (filename?.[1] || filename?.[2] || '').trim();
+    if(titleText) facts.push({key:'屏幕标题',titleText,text:'显示器标题栏清晰呈现「'+titleText+'」（用大特写正对屏幕拍出，严禁回避或写成后期合成）'});
+    if(/窗外[\s\S]{0,60}(?:高架|车流|住宅楼|亮着[^\r\n。]{0,12}窗|城市[^\r\n。]{0,10}夜)/u.test(source)){
+        facts.push({key:'窗外夜景',text:'必须安排独立视线或主观远景镜头拍出窗外城市后半夜、高架稀疏车流与远处零星亮着暖黄小窗的住宅楼'});
+    }
+    if(/麻辣烫[\s\S]{0,40}(?:红油|白膏|凝成)/u.test(source)){
+        facts.push({key:'桌面道具',text:'桌面特写清晰拍出没动过的麻辣烫外卖盒与红油凝成的白色脂膏'});
+    }
     return facts;
 }
 function checkSourceVisualFacts(prompt,facts){
@@ -4358,10 +4876,22 @@ function legacyVoiceoverNeedsRewrite(segment){
 }
 function voiceoverNote(segment){
     if(legacyVoiceoverNeedsRewrite(segment)) return '原稿含心声或画外音，重写本段提示词时会重新登记。';
-    const lines = phoneDialogue(segment,segment.dialogue || []).filter(line=>line.voiceover);
+    const resolved = phoneDialogue(segment,segment.dialogue || []);
+    const people = project.assets.filter(asset=>asset.kind === 'character' && segment.assets.includes(asset.id));
+    const cutaways = [];
+    const voiceovers = [];
+    for(const line of resolved){
+        if(line.offscreen === 'text') continue;
+        const asset = findSpeakerAsset(line.speaker,people);
+        const hasImg = Boolean(asset && !usesTextReference(segment,asset) && !chenyuTextFallback(segment,asset.id) &&
+            (activeVersion(asset)?.url || refVersion(segment,asset)?.url));
+        if(line.remoteCutaway && hasImg) cutaways.push(line.speaker);
+        else if(line.voiceover || (line.remoteCutaway && !hasImg)) voiceovers.push(line.speaker);
+    }
+    const cutawayText = cutaways.length ? '异地切镜出镜 · '+[...new Set(cutaways)].join('、')+'（移除参考图或设不用图可改纯画外音）' : '';
+    const spoken = voiceovers.length ? '画外音 · '+[...new Set(voiceovers)].join('、') : '';
     const adapted = segment.narration || [];
-    const spoken = lines.length ? '原稿画外音 · '+[...new Set(lines.map(line=>line.speaker))].join('、') : '';
-    return [spoken,...adapted.map(line=>'改编画外音 · '+line.speaker+'「'+line.text+'」')].filter(Boolean).join('　');
+    return [cutawayText,spoken,...adapted.map(line=>'内心独白画外音 · '+line.speaker+'「'+line.text+'」')].filter(Boolean).join('　');
 }
 function spokenContent(text){
     return [...text.normalize('NFKC').matchAll(/[\p{L}\p{N}]|(?<=\d)\.(?=\d)|[+\-−](?=\d)/gu)].join('').replace(/−/gu,'-');
@@ -4376,8 +4906,18 @@ function dialogueForPrompt(dialogue,people,firstVoice = Math.max(0,...people.map
                 text:line.text,voiceover:true,offscreen:line.offscreen,voiceOnly:!person};
         }
         const person = findSpeakerAsset(line.speaker,people);
-        if(!person) throw new Error('说话人「'+line.speaker+'」缺少本段人物绑定。请在本段参考中添加该角色。');
-        return {speaker:person.name,subject:person.subject,text:line.text,voiceover:Boolean(line.voiceover)};
+        if(!person){
+            if(line.remoteCutaway){
+                if(!voiceSubjects.has(line.speaker)) voiceSubjects.set(line.speaker,firstVoice+voiceSubjects.size);
+                return {speaker:line.speaker,subject:voiceSubjects.get(line.speaker),text:line.text,voiceover:true,offscreen:'voice',voiceOnly:true};
+            }
+            throw new Error('说话人「'+line.speaker+'」缺少本段人物绑定。请在本段参考中添加该角色。');
+        }
+        if(line.remoteCutaway && person.mode !== 'image'){
+            return {speaker:person.name,subject:person.subject,text:line.text,voiceover:true,offscreen:'voice',voiceOnly:true};
+        }
+        const isCutaway = Boolean(line.remoteCutaway && person.mode === 'image');
+        return {speaker:person.name,subject:person.subject,text:line.text,voiceover:isCutaway ? false : Boolean(line.voiceover),...(isCutaway ? {remoteCutaway:true} : {})};
     });
 }
 const offScreenVoiceover = 'says in an off-screen voiceover:';
@@ -4451,6 +4991,7 @@ function checkShotSpeechCoverage(prompt){
 function referencePromptHeader(segment,references,dialogue){
     const mainScene = references.find(item=>item.id === segment.sceneId && item.kind === '场景') || references.find(item=>item.kind === '场景');
     const ambient = (segment.ambient || []).map(item=>item.description).filter(Boolean);
+    const cutawaySubjects = new Set((dialogue || []).filter(line=>line.remoteCutaway).map(line=>line.subject));
     const declarations = references.map(item=>{
         const label = item.kind === '人物' ? item.name+(item.englishName ? '（'+item.englishName+'）' : '') : item.kind+'「'+item.name+'」';
         // 视频提示词面向视频模型，不写入内部 UI 的「（版本 N）」标签；版本变更由识图反推后的真实外观承担。
@@ -4458,7 +4999,10 @@ function referencePromptHeader(segment,references,dialogue){
         const facts = item === mainScene ? sourceVisualFacts(segment.source) : [];
         const definition = facts.length ? item.definition.split(/[；。]/u)
             .filter(line=>!facts.some(fact=>line.includes(fact.key))).filter(Boolean).join('。') : item.definition;
-        const details = [definition,item === mainScene && ambient.join('。'),...facts.map(fact=>fact.text)].filter(Boolean);
+        const cutawayNote = cutawaySubjects.has(item.subject)
+            ? '异地远程沟通角色，仅通过独立单人切镜手持手机或对着设备开口说话出镜，与主场景人物处于不同空间、严禁同框穿帮'
+            : '';
+        const details = [definition,cutawayNote,item === mainScene && ambient.join('。'),...facts.map(fact=>fact.text)].filter(Boolean);
         if(item.picture && item.kind === '人物' && !definition) details.push('人物发型、服装、体态和配饰以这张参考图中可见的造型为准');
         return '<Subject'+item.subject+'>'+label+ref+'。'+details.map(line=>line.trim().replace(/。$/u,'')+'。').join('');
     });
@@ -4605,7 +5149,7 @@ function promptContextForSegment(episode,seg,references){
         directorFlags:{hasDualScene,hasFlashback,hasPhoneOrVideoCall},
     };
 }
-function videoShotQualityIssue(data,seg,references){
+function videoShotQualityIssue(data,seg,references,dialogue = []){
     const staging = shotPlanVisual(data?.staging || '').replace(/^人物站位[：:]\s*/u,'');
     const stagingHan = (staging.match(/\p{Script=Han}/gu) || []).length;
     if(stagingHan < 35){
@@ -4613,6 +5157,35 @@ function videoShotQualityIssue(data,seg,references){
     }
     const shots = (Array.isArray(data?.shots) ? data.shots : []).map(shot=>shotPlanVisual(shot?.visual || '')).filter(Boolean);
     if(!shots.length) return 'AI 未返回可用的镜头计划。';
+    const joinedAll = staging + '\n' + shots.join('\n');
+    const shotsJoined = shots.join('\n');
+    if(/(?:由界面素材后期合成|由后期合成|后期界面合成|用后期界面|具体数字由后期|具体文字由后期)/u.test(joinedAll)){
+        return '禁止在镜头描写中写「具体数字/文字由后期合成」等占位废话！请直接把原稿中的屏幕时间（如 3:48）、文件名标题、手机聊天气泡或纸面抬头清晰写进对应特写镜头画面中让视频直接呈现。';
+    }
+    const cutawaySpeakers = [...new Map((dialogue || []).filter(line=>line.remoteCutaway).map(line=>[line.subject,line])).values()];
+    if(cutawaySpeakers.length){
+        if(/(?:语音从手机扬声器传出|手机扬声器(?:里|中)?传出|听筒(?:里|中)?传出|继续从扬声器传出|第二条语音条自动播放)/u.test(joinedAll)){
+            return '本段已为异地角色（'+cutawaySpeakers.map(s=>s.speaker).join('、')+'）提交了人物参考图，禁止再写成「手机扬声器传出语音」的画外音形式！必须直接切镜拍该角色在异地独立画面中手持手机开口说话（嘴唇开合）。';
+        }
+        if(/(?:两人面对面|面对面站着|同处一室|站在(?:她|他|主角|<Subject\s*1>)身旁|走进主场景)/u.test(joinedAll)){
+            return '检测到穿帮风险：异地电话/群消息角色严禁出现在主场景或与主角同框面对面，请改为独立异地单人切镜手持手机说话，说完再切回主场景。';
+        }
+        for(const speaker of cutawaySpeakers){
+            const subjectTag = new RegExp('<Subject\\s*'+speaker.subject+'>|\\bS'+speaker.subject+'\\b|'+escapePattern(speaker.speaker),'iu');
+            const speakerShots = shots.filter(text=>subjectTag.test(text));
+            if(!speakerShots.length || !speakerShots.some(text=>/(?:切镜|切到|切向|闪切|切入|独立近景|独立单人|单人近景|异地|手持手机|拿着手机|举着手机|对着手机|手机贴|手持电话|对着电话|敲键盘|办公桌)/u.test(text))){
+                return '已提交人物参考图的异地角色「'+speaker.speaker+'」（<Subject '+speaker.subject+'>）必须拥有专属的独立异地单人切镜镜头（手持手机/对着手机说话），且与主场景彻底隔离，不能停留在主角画面里靠画外音代劳。';
+            }
+        }
+    }
+    const visualFacts = sourceVisualFacts(seg?.source || '');
+    if(visualFacts.some(f=>f.key === '窗外夜景') && !/(?:窗外|玻璃窗|高架|住宅楼|暖黄[^\r\n。]{0,8}窗|城市夜景)/u.test(shotsJoined)){
+        return '原稿明确写了窗外城市夜景与零星亮灯住宅楼，请安排专属镜头拍出窗外高架车流与远处亮灯的窗，不要遗漏关键情绪意象。';
+    }
+    const screenTitleFact = visualFacts.find(f=>f.key === '屏幕标题');
+    if(screenTitleFact && !shotsJoined.includes(screenTitleFact.titleText) && !/(?:标题栏|文件名|最终方案|_v\d+)/u.test(shotsJoined)){
+        return '原稿明确写了屏幕文件名「'+screenTitleFact.titleText+'」，请安排大特写镜头直接清晰拍出显示器标题栏文字。';
+    }
     const counts = shots.map(text=>(text.match(/\p{Script=Han}/gu) || []).length);
     const avg = counts.reduce((sum,n)=>sum+n,0)/counts.length;
     if(avg < 55 || counts.some(n=>n < 25)){
@@ -4663,26 +5236,30 @@ async function writePrompt(){
     message('正在深度编排'+progressTag+'视频提示词（承接上段末镜与视觉运镜）…');
     const rules = await loadWorkRules('video');
     const continuity = promptContextForSegment(episode,seg,references);
+    const cutawaySpeakers = [...new Map(dialogue.filter(line=>line.remoteCutaway).map(line=>[line.subject,{subject:line.subject,name:line.speaker}])).values()];
     const system = '你是短剧执行导演兼镜头策划。'+styleDirective()+
         '只返回 JSON，结构为 {"staging":"起始站位","shots":[{"visual":"景别机位运镜、画面动作微表演、光影景深和音效清单","speech":[1],"continues":0}]}。'+
         'staging 和 visual 用极富电影摄影感的中文自然语言充分展开（以质量为先，不要写干瘪提纲：staging 建议 120–260 字，每镜 visual 建议 90–200 字）。'+
         '按剧情顺序列 shots，每镜用 speech 指定本镜开始的发声 cue 编号，无发声的纯视觉镜头用空数组 []。每个 cue 按清单顺序安排一次。'+
         'continues 只填紧邻上一镜还在发声、此镜继续的 cue 编号，没有续音填 0。画布统一输出镜头编号、台词全文、说话人、声音标签、角色映射和固定尾部。\n'+rules+
         '\n【上下文与前后衔接】仔细阅读 continuity 中的本集梗概、上一段实际写出的末镜（previousSegment.lastShot）与站位，以及下一段预告（nextSegment）：[Shot 1] 必须精准承接上段末镜的手部位置、视线落点、道具状态与过渡类型（直接过渡、场景切、闪回入画或闪回回正）；最后一镜须留出通往下一段的自然动作或情绪落点。'+
-        '\n【音画叙事原则】彻底取消「约八成镜头有人声」的僵化要求，遵循「有话则说、无话则演」。除原稿明确的对白与明确心声/独白外，严禁强凑画外音；紧张、害羞、震惊、疲惫、犹豫等状态优先用纯视觉镜头、运镜路径和现场音效演出来。'+
+        '\n【电影级景别节奏与镜头数量】12–15 秒段落建议编排 5–7 镜（10–11 秒 4–5 镜），景别必须形成鲜明错落（如大远景/全景建空间孤岛 → 大特写直拍屏幕文字/时钟/关键道具 → 半侧近景拍微表情 → 特写拍细节物象 → 独立切镜拍异地人物 → 主观远景/中近景收尾），禁止连续多镜原地停在同一机位重复拍主角坐桌前！按原稿氛围强化明暗光影对比与冷暖层次（如深夜写字楼压暗成深灰蓝暗部、仅亮一盏冷白顶灯与冷蓝屏光，窗外高架暖橙车流与零星暖黄窗光形成对照），原稿提到的核心视觉意象（窗外夜景、纸杯、凝油麻辣烫、CAD图纸、屏幕标题等）须逐一落镜、绝不遗漏。'+
+        '\n【音画精准卡点与防截断】遵循「有话则说、无话则演」：已列入 dialogue 的主角内心独白/心理反思 cue 与对话 cue 必须精准挂在最对应的画面意象镜头上（说到时间拖晚配 3:48 屏幕特写、说到饿过头配凝油麻辣烫特写、说到亮灯窗户配回头看窗与窗外住宅楼远景、说到第十七版配标题栏大特写、异地角色开口即切到该角色独立近景）。开篇前 1–2 镜即进入核心情绪或第一句钩子人声，避免前 5–6 秒长时间哑巴空转却把所有台词堆到末尾两镜；最后一镜留出 1–2 秒动作与情绪余韵，防止末句台词被尾帧硬截断。绝不编造 dialogue 之外的新台词。'+
         '\n【视觉情绪与运镜表演】禁止只写「她很紧张/害羞/震惊」等抽象概括！必须拆成「有动机的运镜（如低角度特写从地面微颤/轻点的鞋尖或攥紧的指节缓缓上摇推至收紧的喉结与紧抿的唇；或近景切低垂轻颤的睫毛、将碎发别到耳后、发红的耳尖；或大特写贴近瞳孔与悬停发颤的指尖）+ 具体生理微表演 + 光影景深前景/背景层次 + 末尾具象的『音效：』清单（2–4个环境音与动作音）」。'+
-        '\n【电话/视频通话与闪回场景】当 references 绑定了通话双方（非 voiceOnly）时，可直接双端对切：各自手持手机贴耳或出现在视频通话画面中开口（背景虚化不抢空间）；当 references 绑定了主场景 + 闪回/转场场景（hasDualScene=true）或原文含闪回时，staging 同时交代双空间轴线，闪回镜头写清「画面切到<Subject K>…闪回，画面质感变暖变柔/浅景深」，闪回结束写清「切回现在，画面质感回正」。'+
+        '\n【出图必切镜出镜 & 异地防穿帮铁律】凡是已在 references 绑定人物参考图且标记在 remoteCutawaySpeakers 中的远程/群消息/电话角色，禁止当成画外音！必须采用「独立单人切镜（Cutaway）」让该角色在独立异地暗调空间（背景压暗虚化且色温与主场景明显区分）完成符合其身份的动作并开口说话（如西装高管在办公桌后皱眉握手机发语音、技术人员在电脑前卷袖敲键盘/看图纸对着手机说、总监靠椅背从容微笑举手机），嘴唇清晰开合完成对白（says:）；切镜结束后立即切回主场景拍主角看手机/听消息的反应。staging 和所有镜头必须写死「主场景内仅有主角一人，异地角色与主角空间完全隔离，严禁同框、严禁让远程角色出现在主场景内穿帮」！'+
+        '\n【闪回场景】当 references 绑定了主场景 + 闪回/转场场景（hasDualScene=true）或原文含闪回时，staging 同时交代双空间轴线，闪回镜头写清「画面切到<Subject K>…闪回，画面质感变暖变柔/浅景深」，闪回结束写清「切回现在，画面质感回正」。'+
         '\n主体与图号以 references 为准。references[].definition 是对当前采用参考图识图反推得到的真实可见外观；当用户替换了照片后，画面中人物的发型、衣着、配饰以及场景/道具的实际陈设必须严格以 references[].definition 为准，不得沿用换图前的旧外观描写。将当前陈设放入场景有关的镜头，不另起陈设或文字参考段。'+
-        '\nvoiceOnly 为整段画外角色，只通过 speech 和 continues 安排其声音。仅通过邮件出现的发件人不朗读邮件。心声、内心独白和画外音发声时，画内人物闭口、嘴唇不开合，用眼神、呼吸、动作传达情绪。'+
-        '\n剧情的时间、数量和动作以原稿为准，参考图与原稿冲突时按原稿写画面事实；原稿写明的屏幕文字、消息内容要作为剧情画面入镜（描述载体与人物反应），需要辨读的精确文字使用证据图后期合成。';
+        '\nvoiceOnly 为整段画外角色（未绑定人物图），只通过 speech 和 continues 安排其声音，绝不入画。仅通过邮件出现的发件人不朗读邮件。心声、内心独白和画外音发声时，画内人物闭口、嘴唇不开合，用眼神、呼吸、动作传达情绪。'+
+        '\n【剧情内载体文字直接入画】剧情的时间、数量和动作以原稿为准，参考图与原稿冲突时按原稿写画面事实；原稿写明的电脑标题栏文件名、CAD图纸与屏幕右下角时间（如 3:48）、手机聊天窗消息气泡、纸质单据抬头必须直接清晰写进对应特写镜头画面中让视频画面直接呈现！严禁写「具体数字/文字由后期合成」「需精确读清时用后期界面」等占位废话。尾部【禁止项】的「禁止可读文字」仅指画面外悬浮字幕、片头标题、角标与水印。';
     const visualFacts = sourceVisualFacts(seg.source);
     const input = JSON.stringify({episode:episode.title,title:seg.title,seconds:seg.seconds,style:project.style,
         ratio:project.ratio,source:seg.source,offscreen,previousEnd:clean(previous?.end,500) || undefined,start:seg.start,
         continuity,
+        ...(cutawaySpeakers.length ? {remoteCutawaySpeakers:cutawaySpeakers} : {}),
         finalFrameHold:seg.holdFinalFrame ? finalFrameDescription(seg) : undefined,
         dialogue:dialogue.map((line,index)=>({...line,cue:index+1})),adapted,visualFacts,references,ambient});
     const draft = await checkedModelResult(system,input,true,data=>{
-        const qualityIssue = videoShotQualityIssue(data,seg,references);
+        const qualityIssue = videoShotQualityIssue(data,seg,references,dialogue);
         if(qualityIssue) throw new Error(qualityIssue);
         const rawDraft = compileShotPlan(data,dialogue);
         const checked = draftShots(rawDraft,references,registeredDialogue,dialogue);
@@ -5005,6 +5582,7 @@ async function verifySegmentReferenceImages(segment){
     const refs = videoReferences(segment);
     const previous = lastPromptPictures(segment);
     for(const ref of uncaptionedReferenceImages(segment,refs)){
+        if(autoWorking && pauseBatch) return;
         const asset = project.assets.find(item=>item.id === ref.asset);
         const version = refVersion(segment,asset);
         if(!asset || !version) continue;
@@ -5267,7 +5845,14 @@ async function poll(task,kind,onProgress){
     }
     throw new Error('任务仍在运行，可以稍后再次查看进度。');
 }
-async function generateAssetReference(asset,episode,allowUncertainRetry = false){
+let assetPromptChain = Promise.resolve();
+function serializeAssetPrompt(action){
+    const runTask = assetPromptChain.catch(()=>{}).then(action);
+    assetPromptChain = runTask.catch(()=>{});
+    return runTask;
+}
+async function generateAssetReference(asset,episode,allowUncertainRetry = false,retried = false){
+    asset = project.assets.find(item=>item.id === asset.id) || asset;
     let task = asset.imageTask, url;
     let preparingPrompt = false;
     const update = (type,label)=>setAssetImageState(asset.id,type,label);
@@ -5286,7 +5871,11 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false)
                 update('active','编写提示词');
                 message('正在为「'+asset.name+'」编写参考图提示词…');
                 preparingPrompt = true;
-                asset = await ensureAssetPrompt(asset,episode);
+                asset = await serializeAssetPrompt(async()=>{
+                    const latest = project.assets.find(item=>item.id === asset.id) || asset;
+                    if(pauseBatch || !assetPromptNeedsRewrite(latest)) return latest;
+                    return ensureAssetPrompt(latest,episode);
+                });
                 preparingPrompt = false;
                 if(stage === 'assets') renderAssets();
             }
@@ -5319,7 +5908,8 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false)
                         target:{kind:'asset',targetId:asset.id,label:request.label}});
                 } catch(error){
                     if(error.status && error.status < 500 && ![408,429].includes(error.status)){
-                        asset = {...asset,imageRequest:null}; withAsset(asset);
+                        const fresh = project.assets.find(item=>item.id === asset.id) || asset;
+                        asset = {...fresh,imageRequest:null}; withAsset(asset);
                     }
                     throw error;
                 }
@@ -5327,7 +5917,8 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false)
             task = {...task,style:request.style,
                 ...(asset.storyEvidence ? {evidenceKey:evidenceKey(asset)} : {}),
                 identityChecked:asset.kind === 'character' && !identityIssue,identityIssue};
-            asset = withAsset({...asset,imageTask:task,imageRequest:null});
+            const freshBeforeTask = project.assets.find(item=>item.id === asset.id) || asset;
+            asset = withAsset({...freshBeforeTask,imageTask:task,imageRequest:null});
         }
         update('active','查询进度');
         const statuses = {queued:'排队中',running:'生成中',restorable:'取回图片',succeeded:'保存图片'};
@@ -5335,12 +5926,14 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false)
             const label = statuses[state?.status];
             if(label) update('active',label);
         });
-        const identityIssue = task.identityIssue || (!task.identityChecked && characterPromptIssue(asset,asset.prompt));
-        if(identityIssue) asset = {...asset,imageTask:{...task,identityIssue}};
+        const freshAfterPoll = project.assets.find(item=>item.id === asset.id) || asset;
+        const identityIssue = task.identityIssue || (!task.identityChecked && characterPromptIssue(freshAfterPoll,freshAfterPoll.prompt));
+        asset = identityIssue ? {...freshAfterPoll,imageTask:{...task,identityIssue}} : freshAfterPoll;
         addVersion(url,asset,'generated');
     } catch(error){
-        if(error.terminal && asset.imageTask) withAsset({...asset,imageTask:null});
-        if((task || asset.imageRequest) && !error.terminal) update('pending','可续查进度');
+        const freshErr = project.assets.find(item=>item.id === asset.id) || asset;
+        if(error.terminal && freshErr.imageTask) withAsset({...freshErr,imageTask:null});
+        if((task || freshErr.imageRequest) && !error.terminal) update('pending','可续查进度');
         else update('failed',preparingPrompt ? '图片提示词待处理' : '生成失败');
         throw error;
     }
@@ -5349,12 +5942,12 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false)
     update(identityIssue ? 'failed' : 'done',identityIssue ? '角色错配' : '已出图');
     await publishProduction();
     if(identityIssue){
-        if(!allowUncertainRetry && !pauseBatch) return generateAssetReference(saved,episode);
+        if(!allowUncertainRetry && !retried && !pauseBatch) return generateAssetReference(saved,episode,false,true);
         throw new Error(identityIssue+'原结果已保存到历史版本。');
     }
-    if(!allowUncertainRetry && task.style !== project.style && saved && !pendingImage(saved) &&
+    if(!allowUncertainRetry && !retried && task.style !== project.style && saved && !pendingImage(saved) &&
         !imageMatchesStyle(activeVersion(saved),saved) && !pauseBatch){
-        await generateAssetReference(saved,episode);
+        await generateAssetReference(saved,episode,false,true);
     }
 }
 async function generateImage(){
@@ -6078,6 +6671,25 @@ function checkFullAutoSetup(episodeIds){
     if(plan && !value('planner')){
         throw new Error('请先在剧本页选择文字模型。');
     }
+    const needsTextModel = plan || episodes.some(episode=>
+        episode.segments.some(segment=>segmentAssetRecognitionNeeded(segment) ||
+            (!segment.task && !segment.requestKey && fullAutoNeedsVideo(segment) && (!segment.prompt || promptChanged(segment)))) ||
+        confirmedImageQueue(episode).some(asset=>!asset.imageTask && !asset.imageRequest && assetPromptNeedsRewrite(asset)));
+    if(needsTextModel && !value('planner')){
+        throw new Error('请先在剧本页选择文字模型。');
+    }
+    const needsImageRoute = plan || episodes.some(episode=>
+        episode.segments.some(segmentAssetRecognitionNeeded) ||
+        confirmedImageQueue(episode).some(asset=>!asset.imageTask && !asset.imageRequest));
+    if(needsImageRoute && !effectiveConfig('image')){
+        throw new Error('请先在「资产」页配置图片生成线路。');
+    }
+    const needsVideoRoute = plan || episodes.some(episode=>
+        !episode.segments.length ||
+        episode.segments.some(segment=>!segment.task && !segment.requestKey && fullAutoNeedsVideo(segment)));
+    if(needsVideoRoute && !effectiveConfig('video')){
+        throw new Error('请先在「段落」页配置视频生成线路。');
+    }
 }
 function fitAutomaticTransition(segment){
     if(!usesChenyuVideo() || Array.isArray(segment.chenyuRefs) || segment.exception !== 'shot-group' ||
@@ -6162,7 +6774,7 @@ async function runFullAuto(episodeIds,concurrency){
                     progress(label+' · '+step,'assets');
                 }});
                 for(const {item,error,step} of recognition || []){
-                    issues.push({error,location:{...context(label+' · '+step),currentSegmentId:item.id,currentAssetId:''}});
+                    issues.push({error,location:{...context(label+' · '+step,'assets'),currentSegmentId:item.id,currentAssetId:''}});
                 }
                 if(!pauseBatch){
                     episodeWardrobe(selectedEpisode());
@@ -6192,10 +6804,26 @@ async function runFullAuto(episodeIds,concurrency){
             } catch(error){
                 issues.push({error,location:current});
             }
-            if(!pauseBatch || issues.length){
-                const next = issues.map(({error,location})=>fail(error,location));
-                failures = [...failures.filter(item=>item.currentEpisodeId &&
-                    (item.currentEpisodeId !== episode.id || pauseBatch && !next.some(issue=>issue.detail === item.detail))),...next];
+            const next = issues.map(({error,location})=>fail(error,location));
+            const latestEpisode = project.episodes.find(item=>item.id === episode.id);
+            const resolvedFailure = item=>{
+                if(!latestEpisode) return false;
+                if(item.currentSegmentId){
+                    const seg = latestEpisode.segments.find(s=>s.id === item.currentSegmentId);
+                    if(!seg) return true;
+                    if(item.phase === 'assets') return !segmentAssetRecognitionNeeded(seg);
+                    return !fullAutoNeedsVideo(seg);
+                }
+                if(item.currentAssetId){
+                    const ast = project.assets.find(a=>a.id === item.currentAssetId);
+                    return !ast || !confirmedImageQueue(latestEpisode).some(q=>q.id === ast.id);
+                }
+                return false;
+            };
+            const pruned = failures.filter(item=>item.currentEpisodeId &&
+                (item.currentEpisodeId !== episode.id || pauseBatch && !resolvedFailure(item) && !next.some(issue=>issue.detail === item.detail)));
+            if(!pauseBatch || issues.length || pruned.length !== failures.length){
+                failures = [...pruned,...next];
                 save('running');
             }
         }
@@ -6206,9 +6834,30 @@ async function runFullAuto(episodeIds,concurrency){
         else if(failures.length) save('failed',failures[0]);
         else {
             const completed = fullAutoEpisodes(episodeIds);
-            const count = completed.reduce((total,episode)=>total+episode.segments.length,0);
-            addAutoLog(activity,completed.length+' 集 · '+count+' 段成片已就绪');
-            save('done',context(completed.length+' 集 · '+count+' 段视频可交付'));
+            const unfinished = [];
+            for(const [epIdx,ep] of completed.entries()){
+                const epLabel = (epIdx+1)+'/'+completed.length+' 集 · '+ep.title;
+                if(!ep.segments.length){
+                    unfinished.push(fail(new Error('本集尚未完成拆段。'),{detail:epLabel+' · 拆段',phase:'split',stage:'script',currentEpisodeId:ep.id,currentSegmentId:'',currentAssetId:''}));
+                    continue;
+                }
+                for(const [segIdx,seg] of ep.segments.entries()){
+                    if(fullAutoNeedsVideo(seg)){
+                        unfinished.push(fail(new Error('本段尚未生成当前版本的可用成片，请核对参考素材或重试。'),{
+                            detail:epLabel+' · 第 '+(segIdx+1)+'/'+ep.segments.length+' 段 · '+seg.title+' · 生成视频',
+                            phase:'video',stage:'segments',currentEpisodeId:ep.id,currentSegmentId:seg.id,currentAssetId:'',
+                        }));
+                    }
+                }
+            }
+            if(unfinished.length){
+                failures = unfinished;
+                save('failed',failures[0]);
+            } else {
+                const count = completed.reduce((total,episode)=>total+episode.segments.length,0);
+                addAutoLog(activity,completed.length+' 集 · '+count+' 段成片已就绪');
+                save('done',context(completed.length+' 集 · '+count+' 段视频可交付'));
+            }
         }
     } catch(error){
         if(pauseBatch) save('paused');
@@ -6263,6 +6912,7 @@ async function runFullAutoVideos(label,concurrency,progress){
         };
         activeSegment = item.id;
         promptEditing = '';
+        segmentFilter = 'all';
         segmentView = 'strip';
         let segment = latest(item.id);
         at('核对本段','prompt');
@@ -6523,7 +7173,8 @@ function openFullAuto(){
         autoEpisodeSelection.clear();
         const known = new Set(project.episodes.map(episode=>episode.id));
         const previous = fullAutoScopeOutdated() ? [] : fullAutoEpisodeIds(project.autoProduction).filter(id=>known.has(id));
-        for(const id of previous.length ? previous : [activeEpisode]){
+        const fallbackId = known.has(activeEpisode) ? activeEpisode : project.episodes[0]?.id;
+        for(const id of previous.length ? previous : (fallbackId ? [fallbackId] : [])){
             if(known.has(id)) autoEpisodeSelection.add(id);
         }
     }
@@ -6799,7 +7450,7 @@ function openDelivery(episodeIds = null){
     if(selected.length){
         const items = namedMedia(selected);
         body.append(dialogAction('下载这些视频',()=>{
-            const entry = {kind:'videos',name:deliveryName(project.title+' · 段落视频')+'.zip',items};
+            const entry = {kind:'videos',name:items.length === 1 ? items[0].name : deliveryName(project.title+' · 段落视频')+'.zip',items};
             return downloadDelivery(entry,true);
         }));
         const canvasLabel = node('label','发送到普通画布');
@@ -6873,7 +7524,7 @@ async function archiveVideo(){
     }
     await api('/api/video-library/videos/' + encodeURIComponent(id),{
         method:'PATCH', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({title:(project.title + ' · ' + seg.title).slice(0,160),prompt:output.prompt.slice(0,100000),project_id:''})
+        body:JSON.stringify({title:(project.title + ' · ' + seg.title).slice(0,160),prompt:String(output.prompt || output.snapshot?.prompt || seg.prompt || '').slice(0,100000),project_id:''})
     });
     const latest = selectedSegment();
     withSegment({...latest,outputs:latest.outputs.map(item => item.id === output.id ? {...item,archiveReady:true} : item)});
@@ -7175,6 +7826,30 @@ function wire(){
     $('addAsset').addEventListener('click',openNewAsset);
     $('saveToLibrary').addEventListener('click',()=>run(saveImageToLibrary));
     $('saveLibraryForm').addEventListener('submit',event=>{ event.preventDefault(); run(commitImageToLibrary); });
+    if($('batchSaveToLibrary')) $('batchSaveToLibrary').addEventListener('click',()=>run(openBatchSaveToLibrary));
+    if($('batchSaveLibraryForm')) $('batchSaveLibraryForm').addEventListener('submit',event=>{ event.preventDefault(); run(commitBatchSaveToLibrary); });
+    if($('batchLibSelectChars')) $('batchLibSelectChars').addEventListener('click',()=>{
+        for(const box of $('batchLibList').querySelectorAll('input[type=checkbox]')) box.checked = box.dataset.kind === 'character';
+        const checked = $('batchLibList').querySelectorAll('input:checked').length;
+        set('batchLibCount','已选 '+checked+' / '+$('batchLibList').querySelectorAll('input[type=checkbox]').length+' 项');
+        $('batchLibSubmit').disabled = !checked;
+    });
+    if($('batchLibSelectAll')) $('batchLibSelectAll').addEventListener('click',()=>{
+        for(const box of $('batchLibList').querySelectorAll('input[type=checkbox]')) box.checked = true;
+        const total = $('batchLibList').querySelectorAll('input[type=checkbox]').length;
+        set('batchLibCount','已选 '+total+' / '+total+' 项');
+        $('batchLibSubmit').disabled = !total;
+    });
+    if($('batchLibSelectNone')) $('batchLibSelectNone').addEventListener('click',()=>{
+        for(const box of $('batchLibList').querySelectorAll('input[type=checkbox]')) box.checked = false;
+        set('batchLibCount','已选 0 / '+$('batchLibList').querySelectorAll('input[type=checkbox]').length+' 项');
+        $('batchLibSubmit').disabled = true;
+    });
+    if($('libraryPickerRefresh')) $('libraryPickerRefresh').addEventListener('click',()=>run(async()=>{ await loadLibraryImages(true); renderLibraryPicker(); }));
+    if($('libraryPickerSearch')) $('libraryPickerSearch').addEventListener('input',()=>{ libraryPickerState.query = value('libraryPickerSearch'); renderLibraryPicker(); });
+    if($('libraryPickerGender')) $('libraryPickerGender').addEventListener('change',()=>{ libraryPickerState.gender = value('libraryPickerGender'); renderLibraryPicker(); });
+    if($('libraryPickerStyle')) $('libraryPickerStyle').addEventListener('change',()=>{ libraryPickerState.style = value('libraryPickerStyle'); renderLibraryPicker(); });
+    if($('libraryPickerSort')) $('libraryPickerSort').addEventListener('change',()=>{ libraryPickerState.sort = value('libraryPickerSort'); renderLibraryPicker(); });
     $('removeAsset').addEventListener('click',()=>run(removeProjectAsset));
     $('configureImage').addEventListener('click',()=>{ $('workflowKind').value = 'image'; openConfig(); });
     $('newAssetForm').addEventListener('submit',event=>{ event.preventDefault(); run(addEpisodeAsset); });
@@ -7194,6 +7869,7 @@ function wire(){
         });
     }
     $('episode').addEventListener('change',()=>{
+        if(busy){ $('episode').value = activeEpisode; return; }
         const id = value('episode');
         if((stage === 'segments' && segmentDirty() || stage === 'assets' && assetDirty()) &&
             !confirm('切换分集前要放弃未保存的编辑吗？')){ $('episode').value = activeEpisode; return; }

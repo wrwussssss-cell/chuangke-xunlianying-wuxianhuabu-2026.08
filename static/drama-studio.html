@@ -63,6 +63,40 @@ dialog p{color:var(--muted)}:focus-visible{outline:2px solid var(--accent);outli
 audio{max-width:100%;width:100%}.detail-panel #removeVoice{justify-self:start}
 .ref-card .ref-mode{font-size:11px;color:var(--muted)}#useTextRef[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
 .ref-actions{display:flex;flex-wrap:wrap;gap:4px}.ref-actions button{padding:2px 5px;font-size:11px}
+#libraryPickerDialog{width:min(1080px,calc(100% - 24px));max-height:92vh}
+.lib-picker-layout{display:grid;gap:12px;grid-template-rows:auto auto minmax(0,1fr)}
+.lib-picker-filters{display:grid;gap:8px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--input)}
+.lib-picker-tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.lib-picker-tabs button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#271c0c}
+.lib-picker-controls{display:grid;grid-template-columns:minmax(180px,1.5fr) repeat(3,minmax(100px,.7fr));gap:8px}
+.lib-picker-tags{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.lib-picker-tags button{padding:2px 8px;font-size:12px;border-radius:999px}
+.lib-picker-tags button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#271c0c}
+.lib-picker-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,320px);gap:12px;min-height:360px;max-height:58vh}
+.lib-picker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:10px;overflow:auto;align-content:start;padding:2px}
+.lib-card{position:relative;display:grid;gap:6px;padding:0;overflow:hidden;text-align:left;background:#161e28;border:1px solid var(--line);border-radius:10px;align-content:start}
+.lib-card[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.lib-card-thumb{width:100%;aspect-ratio:16/10;background:#0c1017;overflow:hidden;display:grid;place-items:center}
+.lib-card-thumb img{width:100%;height:100%;object-fit:contain;display:block}
+.lib-card-fav{position:absolute;top:6px;right:6px;width:24px;height:24px;padding:0;border-radius:999px;background:#101620cc;color:var(--muted);display:grid;place-items:center;font-size:13px}
+.lib-card-fav.active{color:#f59e0b;border-color:#f59e0b}
+.lib-card-info{padding:0 8px 8px;display:grid;gap:4px;min-width:0}
+.lib-card-info strong{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lib-card-pills{display:flex;flex-wrap:wrap;gap:4px}
+.lib-pill{font-size:10px;padding:1px 6px;border-radius:999px;background:#233041;color:var(--muted)}
+.lib-pill.role-character{background:#1d3557;color:#93c5fd}
+.lib-pill.role-scene{background:#12382c;color:#6ee7b7}
+.lib-pill.role-prop{background:#422c10;color:#fcd34d}
+.lib-pill.meta-ok{background:#1b3b2f;color:#86efac}
+.lib-picker-detail{border:1px solid var(--line);border-radius:10px;background:#151d27;padding:10px;overflow:auto;display:grid;gap:9px;align-content:start}
+.lib-picker-detail img{width:100%;max-height:190px;object-fit:contain;background:#0b0f16;border-radius:8px}
+.lib-picker-meta{font-size:12px;color:var(--muted);display:grid;gap:5px}
+.lib-picker-meta p{margin:0;white-space:pre-wrap;max-height:84px;overflow:auto;background:#101620;padding:6px 8px;border-radius:6px;color:var(--text)}
+.batch-lib-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;max-height:44vh;overflow:auto}
+.batch-lib-card{display:grid;gap:5px;padding:7px;border:1px solid var(--line);border-radius:8px;background:#151d27;cursor:pointer}
+.batch-lib-card img{width:100%;aspect-ratio:16/10;object-fit:contain;background:#0b0f16;border-radius:6px}
+.batch-lib-card:has(input:checked){border-color:var(--accent)}
+@media(max-width:860px){.lib-picker-body{grid-template-columns:1fr;max-height:none}.lib-picker-controls{grid-template-columns:1fr 1fr}}
 .segment-toolbar button,.asset-filters button{padding:4px 8px;font-size:12px}.segment-toolbar:has(#segmentFilters:empty){display:none}
 .source-reading{background:#131b25;border:1px solid #354459;border-radius:6px;padding:8px;min-height:70px}
 .render-actions{border-top:1px solid var(--line);padding-top:8px}.render-actions input{width:85px}
@@ -295,7 +329,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <section id="assets" class="panel stack" hidden>
   <div class="bar"><div><h2>本集资产</h2><p id="assetProgress" class="muted"></p></div>
     <div id="assetEpisodeSelect"><label id="episodeField" class="episode-select"><span class="screen-reader">当前分集</span><select id="episode"></select></label></div>
-    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
+    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
   </div>
   <p id="assetBatchProgress" class="muted" role="status"></p>
   <p id="assetGate" class="gate" role="status" hidden></p>
@@ -428,10 +462,71 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   <button class="primary" type="submit">添加到所选段落</button>
 </form></dialog>
 <dialog id="saveLibraryDialog"><form id="saveLibraryForm" class="stack">
-  <div class="bar"><h2>存入素材库</h2><button data-close-dialog="saveLibraryDialog" type="button">关闭</button></div>
-  <label>图片分类<select id="libraryDestination"></select></label>
-  <button class="primary" type="submit">保存图片</button>
+  <div class="bar"><h2>存入素材库（含可复用资料）</h2><button data-close-dialog="saveLibraryDialog" type="button">关闭</button></div>
+  <div class="bar" style="align-items:start;gap:12px;flex-wrap:nowrap">
+    <img id="saveLibraryPreview" alt="" style="width:128px;aspect-ratio:16/10;object-fit:contain;background:#0c1017;border-radius:8px;flex:none">
+    <div class="stack" style="flex:1;min-width:0">
+      <label>素材名称<input id="saveLibraryName" maxlength="100" required></label>
+      <div class="config">
+        <label>图片分组<select id="libraryDestination"></select></label>
+        <label>资产归类<select id="saveLibraryRole"><option value="character">人物</option><option value="scene">场景</option><option value="prop">道具</option><option value="general">通用</option></select></label>
+      </div>
+    </div>
+  </div>
+  <div class="config">
+    <label>性别<select id="saveLibraryGender"><option value="">不限 / 未设</option><option value="女">女</option><option value="男">男</option></select></label>
+    <label>年龄段<select id="saveLibraryAgeGroup"><option value="">不限 / 未设</option><option value="儿童">儿童</option><option value="少年/学生">少年/学生</option><option value="青年">青年</option><option value="中年">中年</option><option value="老年">老年</option></select></label>
+    <label>画风<input id="saveLibraryStyle" maxlength="40" placeholder="真人写实 / 3D 漫剧"></label>
+  </div>
+  <label>标签（逗号分隔，方便下次筛选）<input id="saveLibraryTags" maxlength="200" placeholder="例如：现代职场，女主，干练"></label>
+  <label class="action-choice"><input id="saveLibraryFavorite" type="checkbox" checked> ★ 加入收藏精选（在素材库与选图弹窗中置顶）</label>
+  <small id="saveLibraryMetaHint" class="muted"></small>
+  <button class="primary" type="submit">存入素材库</button>
 </form></dialog>
+<dialog id="batchSaveLibraryDialog"><form id="batchSaveLibraryForm" class="stack">
+  <div class="bar"><h2>批量收录优质资产到素材库</h2><button data-close-dialog="batchSaveLibraryDialog" type="button">关闭</button></div>
+  <p class="muted">勾选想保留复用的资产（自动按「人物→角色、场景→场景、物品→道具」归类，并完整保存设定、声线、提示词与识图外观）。</p>
+  <div class="bar">
+    <div class="actions">
+      <button id="batchLibSelectChars" type="button">只选人物</button>
+      <button id="batchLibSelectAll" type="button">全选</button>
+      <button id="batchLibSelectNone" type="button">清空</button>
+    </div>
+    <small id="batchLibCount" class="muted"></small>
+  </div>
+  <div id="batchLibList" class="batch-lib-list"></div>
+  <div class="config">
+    <label>统一追加标签（可选）<input id="batchLibTags" maxlength="160" placeholder="例如：人生翻盘，现代职场"></label>
+    <label class="action-choice" style="align-self:end;padding-bottom:6px"><input id="batchLibFavorite" type="checkbox" checked> ★ 全部加入收藏精选</label>
+  </div>
+  <div class="bar"><small id="batchLibStatus" class="muted" role="status"></small><button id="batchLibSubmit" class="primary" type="submit">一键存入素材库</button></div>
+</form></dialog>
+<dialog id="libraryPickerDialog" aria-labelledby="libraryPickerTitle">
+  <div class="lib-picker-layout">
+    <div class="bar">
+      <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted"></small></div>
+      <div class="actions">
+        <button id="libraryPickerRefresh" type="button">刷新</button>
+        <a class="action" href="/static/asset-manager.html" target="_blank" rel="noopener">打开素材库管理 ↗</a>
+        <button data-close-dialog="libraryPickerDialog" type="button">关闭</button>
+      </div>
+    </div>
+    <div class="lib-picker-filters">
+      <div id="libraryPickerTabs" class="lib-picker-tabs" aria-label="按类型筛选"></div>
+      <div class="lib-picker-controls">
+        <input id="libraryPickerSearch" type="search" placeholder="搜索名称、标签、声线、设定、来源项目…">
+        <select id="libraryPickerGender" aria-label="性别筛选"><option value="">全部性别</option><option value="女">女性</option><option value="男">男性</option></select>
+        <select id="libraryPickerStyle" aria-label="画风筛选"><option value="">全部画风</option></select>
+        <select id="libraryPickerSort" aria-label="排序"><option value="fav">收藏优先</option><option value="use">复用最多</option><option value="new">最新收录</option><option value="name">名称排序</option></select>
+      </div>
+      <div id="libraryPickerTags" class="lib-picker-tags" hidden></div>
+    </div>
+    <div class="lib-picker-body">
+      <div id="libraryPickerGrid" class="lib-picker-grid"></div>
+      <aside id="libraryPickerDetail" class="lib-picker-detail"></aside>
+    </div>
+  </div>
+</dialog>
 <dialog id="expandedText"><div class="stack">
   <div class="bar"><h2 id="expandedTitle"></h2><button data-close-dialog="expandedText" type="button">关闭</button></div>
   <label class="screen-reader" for="expandedBody">内容</label><textarea id="expandedBody"></textarea>
@@ -445,6 +540,6 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
-<script src="/static/js/drama-b/bridge.js?v=2026.12.12.1"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.12.1"></script>
+<script src="/static/js/drama-b/bridge.js?v=2026.12.12.2"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.12.8"></script>
 </body></html>

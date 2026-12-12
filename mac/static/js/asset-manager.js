@@ -33,7 +33,13 @@ let avatarRegisterProvider = '';
 let avatarBusyId = '';
 let activeAssetLibraryId = '';
 let activeAssetCategoryId = '';
+let activeAssetSmartView = '';
 let activeAssetClassFilter = '';
+let assetFavoriteOnly = false;
+let assetGenderFilter = '';
+let assetStyleFilter = '';
+let assetTagFilter = '';
+let assetSort = 'fav_desc';
 let openAssetClassGroup = 'environment';
 let activeWorkflowLibraryId = '';
 let activeWorkflowCategoryId = '';
@@ -467,15 +473,83 @@ function activeAssetCategory(){
     const cats = assetCategories();
     return cats.find(cat => cat.id === activeAssetCategoryId) || cats[0] || null;
 }
+const ASSET_ROLE_LABELS = {character:'人物', scene:'场景', prop:'道具', general:'通用'};
+const ASSET_QUICK_TAGS = ['现代职场','高中生','古装','女主','男主','配角','反派','霸总','夜景','室内','证据道具'];
+const ASSET_STYLE_PRESETS = ['真人写实','3D 漫剧','二次元','国风','赛博朋克','电影胶片'];
+const ASSET_AGE_OPTIONS = ['','儿童','少年/学生','青年','中年','老年'];
+
+function assetRoleOf(item, cat=null){
+    const raw = String(item?.asset_role || '').trim().toLowerCase();
+    if(ASSET_ROLE_LABELS[raw]) return raw;
+    const cid = String(cat?.id || '').toLowerCase();
+    const cname = String(cat?.name || '');
+    if(cid === 'characters' || /角色|人物|人像|模特|主角/.test(cname)) return 'character';
+    if(cid === 'scenes' || /场景|背景|环境|空间/.test(cname)) return 'scene';
+    if(cid === 'props' || /道具|物品|物件|产品/.test(cname)) return 'prop';
+    return 'general';
+}
+function assetRoleLabel(role){
+    return ASSET_ROLE_LABELS[role] || '通用';
+}
+function assetItemLocation(id){
+    for(const lib of assetLibraries()){
+        for(const cat of (lib.categories || [])){
+            for(const item of (cat.items || [])){
+                if(item.id === id) return {library:lib, category:cat, item};
+            }
+        }
+    }
+    return null;
+}
+function allLibraryImageItems(lib=activeAssetLibrary()){
+    const result = [];
+    (lib?.categories || []).filter(cat => (cat.type || 'image') === 'image').forEach(cat => {
+        (cat.items || []).forEach(item => result.push({item, category:cat, library:lib}));
+    });
+    return result;
+}
+function allLibrariesFavoriteItems(){
+    const result = [];
+    assetLibraries().forEach(lib => {
+        (lib.categories || []).filter(cat => (cat.type || 'image') === 'image').forEach(cat => {
+            (cat.items || []).forEach(item => {
+                if(item.favorite) result.push({item, category:cat, library:lib});
+            });
+        });
+    });
+    return result;
+}
+function assetSmartViewCounts(){
+    const entries = allLibraryImageItems();
+    return {
+        favorites: allLibrariesFavoriteItems().length,
+        characters: entries.filter(({item, category}) => assetRoleOf(item, category) === 'character').length,
+        scenes: entries.filter(({item, category}) => assetRoleOf(item, category) === 'scene').length,
+        props: entries.filter(({item, category}) => assetRoleOf(item, category) === 'prop').length,
+        all: entries.length,
+    };
+}
+function assetSmartViewLabel(view){
+    return {
+        favorites:'收藏精选',
+        characters:'全部人物',
+        scenes:'全部场景',
+        props:'全部道具',
+        all:'全部图片资产',
+    }[view] || '';
+}
 function assetViewTitle(){
     const entry = activeAssetClassEntry();
     if(entry) return entry.tag || '智能分类';
+    if(activeAssetSmartView) return assetSmartViewLabel(activeAssetSmartView);
     return activeAssetCategory()?.name || '图片资产';
 }
 function assetViewSubtitle(items){
     const libName = activeAssetLibrary()?.name || '资产库';
     const entry = activeAssetClassEntry();
     if(entry) return `${libName} / 智能分类：${entry.label} / ${items.length} 个素材`;
+    if(activeAssetSmartView === 'favorites') return `全部资产库 / 收藏精选 / ${items.length} 个素材`;
+    if(activeAssetSmartView) return `${libName} / ${assetSmartViewLabel(activeAssetSmartView)} / ${items.length} 个素材`;
     return `${libName} / ${items.length} 个素材`;
 }
 function activeWorkflowCategory(){
@@ -922,17 +996,65 @@ async function openSharedFolder(folderId){
         setStatus(err.message || '读取共享文件夹失败');
     }
 }
+function assetItemSearchText(item, cat=null){
+    const meta = (item?.drama_meta && typeof item.drama_meta === 'object') ? item.drama_meta : {};
+    const tags = Array.isArray(item?.tags) ? item.tags.join(' ') : '';
+    return [
+        item?.name, item?.url, assetKindLabel(item), assetRoleLabel(assetRoleOf(item, cat)),
+        tags, meta.character_name, meta.english_name, meta.gender, meta.age_group, meta.style,
+        meta.appearance, meta.description, meta.voice, meta.prompt, meta.source_project, meta.notes,
+        assetClassificationSearchText(item),
+    ].filter(Boolean).join(' ').toLowerCase();
+}
+function assetScopeSourceEntries(){
+    if(activeAssetSmartView === 'favorites') return allLibrariesFavoriteItems();
+    if(activeAssetSmartView === 'characters') return allLibraryImageItems().filter(({item, category}) => assetRoleOf(item, category) === 'character');
+    if(activeAssetSmartView === 'scenes') return allLibraryImageItems().filter(({item, category}) => assetRoleOf(item, category) === 'scene');
+    if(activeAssetSmartView === 'props') return allLibraryImageItems().filter(({item, category}) => assetRoleOf(item, category) === 'prop');
+    if(activeAssetSmartView === 'all') return allLibraryImageItems();
+    if(activeAssetClassFilter){
+        const matched = new Set(assetItemsForClassFilter(activeAssetClassFilter).map(it => it.id));
+        return allLibraryImageItems().filter(({item}) => matched.has(item.id));
+    }
+    if(assetQuery.trim()) return allLibraryImageItems();
+    const cat = activeAssetCategory();
+    const lib = activeAssetLibrary();
+    return (cat?.items || []).map(item => ({item, category:cat, library:lib}));
+}
+function assetAvailableFilterOptions(entries){
+    const styles = new Set();
+    const tagCounts = new Map();
+    entries.forEach(({item}) => {
+        const st = String(item?.drama_meta?.style || '').trim();
+        if(st) styles.add(st);
+        (Array.isArray(item?.tags) ? item.tags : []).forEach(tag => {
+            tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+        });
+    });
+    const tags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN')).slice(0, 18);
+    return {styles:[...styles].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')), tags};
+}
 function currentAssetItems(){
     const query = assetQuery.trim().toLowerCase();
-    const source = activeAssetClassFilter
-        ? assetItemsForClassFilter(activeAssetClassFilter)
-        : query
-            ? assetCategories().flatMap(cat => cat.items || [])
-            : (activeAssetCategory()?.items || []);
-    return source.filter(item => {
-        if(!query) return true;
-        return [item.name, item.url, assetKindLabel(item), assetClassificationSearchText(item)].join(' ').toLowerCase().includes(query);
-    });
+    const entries = assetScopeSourceEntries();
+    const filtered = entries.filter(({item, category}) => {
+        if(assetFavoriteOnly && !item.favorite) return false;
+        const meta = item.drama_meta || {};
+        if(assetGenderFilter && String(meta.gender || '').trim() !== assetGenderFilter) return false;
+        if(assetStyleFilter && String(meta.style || '').trim() !== assetStyleFilter) return false;
+        if(assetTagFilter && !(Array.isArray(item.tags) && item.tags.includes(assetTagFilter))) return false;
+        if(query && !assetItemSearchText(item, category).includes(query)) return false;
+        return true;
+    }).map(entry => entry.item);
+    const byCreated = (a, b) => Number(b.created_at || 0) - Number(a.created_at || 0);
+    const byFav = (a, b) => (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
+    const byUse = (a, b) => Number(b.use_count || 0) - Number(a.use_count || 0);
+    const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN', {numeric:true, sensitivity:'base'});
+    if(assetSort === 'use_desc') filtered.sort((a, b) => byUse(a, b) || byFav(a, b) || byCreated(a, b));
+    else if(assetSort === 'created_desc') filtered.sort(byCreated);
+    else if(assetSort === 'name_asc') filtered.sort(byName);
+    else filtered.sort((a, b) => byFav(a, b) || byUse(a, b) || byCreated(a, b));
+    return filtered;
 }
 function currentWorkflowItems(){
     const query = workflowQuery.trim().toLowerCase();
@@ -1057,7 +1179,7 @@ function groupCanvasAssetItems(items){
     return groups;
 }
 function assetMoveTargets(){
-    const currentKey = `${activeAssetLibraryId}::${activeAssetCategoryId}`;
+    const currentKey = activeAssetSmartView ? '' : `${activeAssetLibraryId}::${activeAssetCategoryId}`;
     const targets = [];
     assetLibraries().forEach(lib => {
         (lib.categories || []).filter(cat => (cat.type || 'image') === 'image').forEach(cat => {
@@ -1168,6 +1290,7 @@ function toggleSelectionSet(set, id){
 }
 function managedSelectionTarget(target){
     if(activeTab === 'assets' && assetManageMode){
+        if(target.closest?.('[data-asset-fav]')) return null;
         const check = target.closest?.('[data-asset-check]');
         const card = target.closest?.('[data-asset-card]');
         const id = check?.dataset.assetCheck || card?.dataset.assetCard || '';
@@ -2244,25 +2367,79 @@ function renderLocalDetail(item){
         </div>
     `;
 }
+function renderAssetQuickViews(){
+    const counts = assetSmartViewCounts();
+    const views = [
+        {id:'favorites', label:'收藏精选', icon:'star', count:counts.favorites},
+        {id:'characters', label:'全部人物', icon:'user-round', count:counts.characters},
+        {id:'scenes', label:'全部场景', icon:'image', count:counts.scenes},
+        {id:'props', label:'全部道具', icon:'package', count:counts.props},
+        {id:'all', label:'全部图片', icon:'layout-grid', count:counts.all},
+    ];
+    return `<div class="nav-group asset-quick-views">
+        <div class="nav-group-title">快捷视图<span>跨分组查找</span></div>
+        <div class="nav-list">
+            ${views.map(v => `<button class="tree-row tree-parent ${activeAssetSmartView === v.id ? 'active' : ''}" type="button" data-asset-smart-view="${v.id}">
+                <span class="tree-row-icon"><i data-lucide="${v.icon}"></i></span>
+                <span class="tree-row-name">${v.label}</span>
+                <span class="tree-row-count">${v.count}</span>
+            </button>`).join('')}
+        </div>
+    </div>`;
+}
+function renderAssetFilterBar(entries){
+    const {styles, tags} = assetAvailableFilterOptions(entries);
+    const hasFilters = Boolean(assetFavoriteOnly || assetGenderFilter || assetStyleFilter || assetTagFilter);
+    const allStyles = [...new Set([...ASSET_STYLE_PRESETS, ...styles])];
+    return `<div class="asset-filter-bar">
+        <div class="asset-filter-row">
+            <button class="asset-chip-btn ${assetFavoriteOnly ? 'active' : ''}" type="button" data-asset-filter-fav><i data-lucide="star"></i><span>仅看收藏</span></button>
+            <select id="assetGenderFilter" class="manage-select asset-filter-select" title="按性别筛选">
+                <option value="" ${!assetGenderFilter ? 'selected' : ''}>全部性别</option>
+                <option value="女" ${assetGenderFilter === '女' ? 'selected' : ''}>女性</option>
+                <option value="男" ${assetGenderFilter === '男' ? 'selected' : ''}>男性</option>
+            </select>
+            <select id="assetStyleFilter" class="manage-select asset-filter-select" title="按画风筛选">
+                <option value="" ${!assetStyleFilter ? 'selected' : ''}>全部画风</option>
+                ${allStyles.map(st => `<option value="${escapeAttr(st)}" ${assetStyleFilter === st ? 'selected' : ''}>${escapeHtml(st)}</option>`).join('')}
+            </select>
+            <select id="assetSortSelect" class="manage-select asset-filter-select" title="排序方式">
+                <option value="fav_desc" ${assetSort === 'fav_desc' ? 'selected' : ''}>收藏优先</option>
+                <option value="use_desc" ${assetSort === 'use_desc' ? 'selected' : ''}>复用最多</option>
+                <option value="created_desc" ${assetSort === 'created_desc' ? 'selected' : ''}>最新添加</option>
+                <option value="name_asc" ${assetSort === 'name_asc' ? 'selected' : ''}>名称 A-Z</option>
+            </select>
+            ${hasFilters ? `<button class="asset-chip-btn" type="button" data-asset-filter-reset><i data-lucide="rotate-ccw"></i><span>重置筛选</span></button>` : ''}
+        </div>
+        ${tags.length ? `<div class="asset-tag-strip">
+            <span class="asset-tag-strip-label">标签</span>
+            ${tags.map(([tag, count]) => `<button class="asset-tag-chip ${assetTagFilter === tag ? 'active' : ''}" type="button" data-asset-tag-filter="${escapeAttr(tag)}">${escapeHtml(tag)} <small>${count}</small></button>`).join('')}
+        </div>` : ''}
+    </div>`;
+}
 function renderAssetManager(){
     normalizeAssetState();
     const libs = assetLibraries();
     const cats = assetCategories();
     const lib = activeAssetLibrary();
     const cat = activeAssetCategory();
+    const scopeEntries = assetScopeSourceEntries();
     const items = currentAssetItems();
     const detail = selectedAsset();
     const imageCount = selectedAssetImageItems().length;
+    const moveTargets = normalizeAssetMoveTarget();
     root.innerHTML = `
         <aside class="asset-panel asset-nav">
             <div class="panel-head">
-                <div class="panel-title"><strong>资产层级</strong><span>先选库，再选分组</span></div>
+                <div class="panel-title"><strong>资产层级</strong><span>人物/场景/道具分类管理</span></div>
                 <div class="panel-actions compact-actions">
                     ${assetTreeEdit?.placement === 'head' ? '' : '<button class="asset-icon-btn" type="button" data-asset-lib-new title="新建资产库"><i data-lucide="plus"></i></button>'}
                     ${renderHeadTreeInlineEdit(assetTreeEdit, 'assetTreeEditInput', 'data-asset-tree-edit-save', 'data-asset-tree-edit-cancel')}
                 </div>
             </div>
             <div class="nav-scroll">
+                ${renderAssetQuickViews()}
+                <div class="nav-group-title" style="margin-top:4px;">资产库与分组</div>
                 <div class="nav-tree">
                     ${libs.map(item => renderAssetTreeBranch(item)).join('')}
                 </div>
@@ -2275,24 +2452,31 @@ function renderAssetManager(){
                     <span>${assetViewSubtitle(items)}</span>
                 </div>
                 <div class="asset-tools">
-                    <label class="asset-search-wrap"><i data-lucide="search"></i><input id="assetSearch" class="asset-search" type="search" value="${escapeAttr(assetQuery)}" placeholder="搜索素材"></label>
+                    <label class="asset-search-wrap"><i data-lucide="search"></i><input id="assetSearch" class="asset-search" type="search" value="${escapeAttr(assetQuery)}" placeholder="搜索名称、标签、声线、设定…"></label>
                     <button class="asset-btn ${assetManageMode ? 'primary' : ''}" type="button" data-asset-manage><i data-lucide="list-checks"></i><span>${assetManageMode ? '完成管理' : '批量管理'}</span></button>
                 </div>
             </div>
+            ${renderAssetFilterBar(scopeEntries)}
             ${renderAssetClipboardBar()}
             ${renderLocalClipboardBar()}
             <div class="manage-tools">
                 <div class="manage-group manage-select-group">
-                    <span class="manage-group-title">管理</span>
-                    <span class="manage-summary">已选 ${selectedAssetIds.size} 个，其中 ${imageCount} 张图片</span>
+                    <span class="manage-group-title">批量操作</span>
+                    <span class="manage-summary">已选 ${selectedAssetIds.size} 个（${imageCount} 张图片）</span>
                     <div class="asset-tools">
                         <button class="asset-btn" type="button" data-asset-select-all ${items.length ? '' : 'disabled'}><i data-lucide="check-square"></i><span>全选</span></button>
                         <button class="asset-btn" type="button" data-asset-clear-selection ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="square"></i><span>清空</span></button>
+                        <button class="asset-btn" type="button" data-asset-batch-fav="1" ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="star"></i><span>收藏</span></button>
+                        <button class="asset-btn" type="button" data-asset-batch-role="character" ${selectedAssetIds.size ? '' : 'disabled'}><span>设为人物</span></button>
+                        <button class="asset-btn" type="button" data-asset-batch-role="scene" ${selectedAssetIds.size ? '' : 'disabled'}><span>设为场景</span></button>
+                        <button class="asset-btn" type="button" data-asset-batch-role="prop" ${selectedAssetIds.size ? '' : 'disabled'}><span>设为道具</span></button>
+                        <button class="asset-btn" type="button" data-asset-batch-tag ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="tag"></i><span>打标签</span></button>
+                        ${moveTargets.length ? `<select id="assetMoveTarget" class="manage-select" title="移动到分组">${moveTargets.map(t => `<option value="${escapeAttr(t.key)}" ${t.key === assetMoveTarget ? 'selected' : ''}>${escapeHtml(t.label)}</option>`).join('')}</select><button class="asset-btn" type="button" data-asset-move-selected ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="folder-input"></i><span>移动</span></button>` : ''}
                         <button class="asset-btn" type="button" data-asset-cut-selected ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="scissors"></i><span>剪切</span></button>
                         <button class="asset-btn" type="button" data-asset-copy-selected ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="copy"></i><span>复制</span></button>
-                        <button class="asset-btn" type="button" data-asset-download-selected ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="download"></i><span>下载所选</span></button>
-                        <button class="asset-btn" type="button" data-asset-copy-to-canvas ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="clipboard-paste"></i><span>复制到画布</span></button>
-                        <button class="asset-btn danger" type="button" data-asset-delete-selected ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="trash-2"></i><span>删除所选</span></button>
+                        <button class="asset-btn" type="button" data-asset-download-selected ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="download"></i><span>下载</span></button>
+                        <button class="asset-btn" type="button" data-asset-copy-to-canvas ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="clipboard-paste"></i><span>到画布</span></button>
+                        <button class="asset-btn danger" type="button" data-asset-delete-selected ${selectedAssetIds.size ? '' : 'disabled'}><i data-lucide="trash-2"></i><span>删除</span></button>
                     </div>
                 </div>
                 <div class="manage-group manage-ai-group">
@@ -2301,10 +2485,10 @@ function renderAssetManager(){
                 </div>
             </div>
             <div class="content-scroll">
-                <div class="asset-grid">
-                    ${activeAssetClassFilter ? '' : renderUploadCard(cat)}
+                <div class="asset-grid asset-grid-rich">
+                    ${activeAssetClassFilter || activeAssetSmartView ? '' : renderUploadCard(cat)}
                     ${items.map(item => renderAssetCard(item)).join('')}
-                    ${items.length ? '' : '<div class="empty-state">当前分组还没有素材，可以上传，或从智能画布输出保存到素材库。</div>'}
+                    ${items.length ? '' : '<div class="empty-state">当前条件下没有匹配的素材。可以清空筛选，或在短剧工作台中点击「存入素材库」收录优质人物与资产。</div>'}
                 </div>
             </div>
         </section>
@@ -2544,12 +2728,25 @@ function renderAssetTreeInlineEdit(kind){
     </div>`;
 }
 function renderAssetCard(item){
-    return `<article class="asset-card ${item.id === selectedAssetId ? 'active' : ''}" data-asset-card="${escapeAttr(item.id)}">
+    const loc = assetItemLocation(item.id);
+    const role = assetRoleOf(item, loc?.category);
+    const meta = item.drama_meta || {};
+    const badges = [
+        `<span class="asset-role-pill role-${escapeAttr(role)}">${escapeHtml(assetRoleLabel(role))}</span>`,
+        meta.gender ? `<span class="asset-sub-pill">${escapeHtml(meta.gender)}</span>` : '',
+        meta.style ? `<span class="asset-sub-pill">${escapeHtml(meta.style)}</span>` : '',
+        item.use_count ? `<span class="asset-sub-pill use-pill">复用 ${Number(item.use_count)}</span>` : '',
+    ].filter(Boolean).join('');
+    const tagLine = (Array.isArray(item.tags) ? item.tags : []).slice(0, 3)
+        .map(tag => `<span class="asset-card-tag">${escapeHtml(tag)}</span>`).join('');
+    return `<article class="asset-card asset-card-rich ${item.id === selectedAssetId ? 'active' : ''} ${item.favorite ? 'is-favorite' : ''}" data-asset-card="${escapeAttr(item.id)}">
         <input class="asset-card-check" type="checkbox" data-asset-check="${escapeAttr(item.id)}" ${selectedAssetIds.has(item.id) ? 'checked' : ''}>
-        <div class="asset-thumb">${assetThumb(item)}</div>
+        <button class="asset-card-fav ${item.favorite ? 'active' : ''}" type="button" data-asset-fav="${escapeAttr(item.id)}" title="${item.favorite ? '取消收藏' : '加入收藏精选'}"><i data-lucide="star"></i></button>
+        <div class="asset-thumb asset-thumb-wide">${assetThumb(item)}</div>
         <div class="asset-card-body">
             <div class="asset-card-name" title="${escapeAttr(item.name || '')}">${escapeHtml(item.name || 'asset')}</div>
-            <div class="asset-card-meta">${escapeHtml(assetKindLabel(item))} · ${escapeHtml(formatDate(item.created_at))}</div>
+            <div class="asset-card-badges">${badges}</div>
+            ${tagLine ? `<div class="asset-card-tags">${tagLine}</div>` : `<div class="asset-card-meta">${escapeHtml(loc?.category?.name || assetKindLabel(item))} · ${escapeHtml(formatDate(item.created_at))}</div>`}
         </div>
     </article>`;
 }
@@ -2626,51 +2823,112 @@ function renderAvatarSection(item){
 function renderAssetDetail(item){
     if(!item) return `<div class="panel-head"><div class="panel-title"><strong>素材预览</strong><span>选择一个素材查看详情</span></div></div><div class="detail-scroll"><div class="detail-empty"><i data-lucide="image"></i><span>暂无可预览素材</span></div></div>`;
     const isImage = assetKind(item) === 'image';
-    if(assetEditMode && item.id === selectedAssetId){
-        return `
-            <div class="panel-head">
-                <div class="panel-title"><strong>编辑素材</strong><span>当前分组内直接保存</span></div>
-                <div class="panel-actions">
-                    <button class="asset-btn primary" type="button" data-asset-edit-save="${escapeAttr(item.id)}"><i data-lucide="check"></i><span>保存</span></button>
-                    <button class="asset-icon-btn" type="button" data-asset-edit-cancel title="取消"><i data-lucide="x"></i></button>
-                </div>
-            </div>
-            <div class="detail-scroll">
-                <div class="detail-media"><button class="detail-media-frame detail-media-zoomable" type="button" data-asset-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item)}</button></div>
-                <div class="inline-edit-form">
-                    <label class="inline-edit-field"><span>素材名称</span><input id="assetEditName" type="text" value="${escapeAttr(item.name || '')}" placeholder="素材名称"></label>
-                    <div class="detail-meta-grid">
-                        <div class="detail-meta"><span>类型</span><strong>${escapeHtml(assetKindLabel(item))}</strong></div>
-                        <div class="detail-meta"><span>创建时间</span><strong>${escapeHtml(formatDate(item.created_at))}</strong></div>
-                    </div>
-                    <div class="detail-url">${escapeHtml(item.url || '')}</div>
-                </div>
-            </div>
-        `;
-    }
+    const loc = assetItemLocation(item.id);
+    const role = assetRoleOf(item, loc?.category);
+    const meta = (item.drama_meta && typeof item.drama_meta === 'object') ? item.drama_meta : {};
+    const tags = Array.isArray(item.tags) ? item.tags : [];
+    const currentCatKey = loc ? `${loc.library.id}::${loc.category.id}` : '';
+    const allFolderOptions = assetLibraries().flatMap(lib =>
+        (lib.categories || []).filter(cat => (cat.type || 'image') === 'image').map(cat => ({
+            key:`${lib.id}::${cat.id}`,
+            label:`${lib.name || '资产库'} / ${cat.name || '分组'}`
+        }))
+    );
     return `
         <div class="panel-head">
-            <div class="panel-title"><strong>素材预览</strong><span>${escapeHtml(assetKindLabel(item))}</span></div>
+            <div class="panel-title"><strong>素材档案</strong><span>${escapeHtml(assetRoleLabel(role))} · ${escapeHtml(loc?.category?.name || '分组')}</span></div>
             <div class="panel-actions">
+                <button class="asset-icon-btn ${item.favorite ? 'fav-active' : ''}" type="button" data-asset-fav="${escapeAttr(item.id)}" title="${item.favorite ? '取消收藏' : '加入收藏精选'}"><i data-lucide="star"></i></button>
                 <button class="asset-icon-btn" type="button" data-asset-download="${escapeAttr(item.id)}" title="下载素材"><i data-lucide="download"></i></button>
-                <button class="asset-icon-btn" type="button" data-asset-edit-start="${escapeAttr(item.id)}" title="编辑"><i data-lucide="pencil"></i></button>
                 <button class="asset-icon-btn danger ${pendingDeleteAssetId === item.id ? 'detail-confirm' : ''}" type="button" data-asset-delete="${escapeAttr(item.id)}" title="${pendingDeleteAssetId === item.id ? '再次点击确认删除' : '删除'}"><i data-lucide="trash-2"></i></button>
             </div>
         </div>
         <div class="detail-scroll">
-            <div class="detail-media"><button class="detail-media-frame detail-media-zoomable" type="button" data-asset-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item)}</button></div>
+            <div class="detail-media"><button class="detail-media-frame detail-media-zoomable detail-media-contain" type="button" data-asset-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item)}</button></div>
             <div class="detail-body">
-                <input class="detail-name-input" data-asset-inline-name="${escapeAttr(item.id)}" type="text" value="${escapeAttr(item.name || 'asset')}" title="直接修改名称">
+                <input id="assetMetaName" class="detail-name-input" data-asset-inline-name="${escapeAttr(item.id)}" type="text" value="${escapeAttr(item.name || 'asset')}" title="素材名称" placeholder="素材名称">
                 <div class="detail-meta-grid">
-                    <div class="detail-meta"><span>类型</span><strong>${escapeHtml(assetKindLabel(item))}</strong></div>
-                    <div class="detail-meta"><span>创建时间</span><strong>${escapeHtml(formatDate(item.created_at))}</strong></div>
-                    <div class="detail-meta"><span>资产库</span><strong>${escapeHtml(activeAssetLibrary()?.name || '资产库')}</strong></div>
-                    <div class="detail-meta"><span>分组</span><strong>${escapeHtml(activeAssetCategory()?.name || '分组')}</strong></div>
+                    <div class="detail-meta"><span>复用次数</span><strong>${Number(item.use_count || 0)} 次</strong></div>
+                    <div class="detail-meta"><span>收录时间</span><strong>${escapeHtml(formatDate(item.created_at))}</strong></div>
+                    ${meta.source_project ? `<div class="detail-meta" style="grid-column:1/-1;"><span>来源项目</span><strong>${escapeHtml(meta.source_project)}</strong></div>` : ''}
+                </div>
+                <div class="detail-profile-card">
+                    <div class="detail-caption-head">
+                        <strong>分类与复用资料</strong>
+                        <button class="asset-btn primary" type="button" data-asset-meta-save="${escapeAttr(item.id)}"><i data-lucide="save"></i><span>保存资料</span></button>
+                    </div>
+                    <div class="detail-form-grid">
+                        <label class="detail-field">
+                            <span>资产类型</span>
+                            <select id="assetMetaRole">
+                                <option value="character" ${role === 'character' ? 'selected' : ''}>人物</option>
+                                <option value="scene" ${role === 'scene' ? 'selected' : ''}>场景</option>
+                                <option value="prop" ${role === 'prop' ? 'selected' : ''}>道具</option>
+                                <option value="general" ${role === 'general' ? 'selected' : ''}>通用</option>
+                            </select>
+                        </label>
+                        <label class="detail-field">
+                            <span>所在分组</span>
+                            <select id="assetMetaFolder">
+                                ${allFolderOptions.map(opt => `<option value="${escapeAttr(opt.key)}" ${opt.key === currentCatKey ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`).join('')}
+                            </select>
+                        </label>
+                        <label class="detail-field">
+                            <span>画风</span>
+                            <input id="assetMetaStyle" type="text" list="assetStyleDatalist" value="${escapeAttr(meta.style || '')}" placeholder="如：真人写实、3D 漫剧">
+                            <datalist id="assetStyleDatalist">${ASSET_STYLE_PRESETS.map(s => `<option value="${escapeAttr(s)}"></option>`).join('')}</datalist>
+                        </label>
+                        <label class="detail-field">
+                            <span>性别</span>
+                            <select id="assetMetaGender">
+                                <option value="" ${!meta.gender ? 'selected' : ''}>不限 / 未设</option>
+                                <option value="女" ${meta.gender === '女' ? 'selected' : ''}>女</option>
+                                <option value="男" ${meta.gender === '男' ? 'selected' : ''}>男</option>
+                            </select>
+                        </label>
+                        <label class="detail-field">
+                            <span>年龄段</span>
+                            <select id="assetMetaAgeGroup">
+                                ${ASSET_AGE_OPTIONS.map(opt => `<option value="${escapeAttr(opt)}" ${(meta.age_group || '') === opt ? 'selected' : ''}>${escapeHtml(opt || '不限 / 未设')}</option>`).join('')}
+                            </select>
+                        </label>
+                        <label class="detail-field">
+                            <span>英文名</span>
+                            <input id="assetMetaEnglishName" type="text" value="${escapeAttr(meta.english_name || '')}" placeholder="如：Lin Zhao">
+                        </label>
+                        <label class="detail-field full">
+                            <span>造型/阶段标签</span>
+                            <input id="assetMetaAppearance" type="text" value="${escapeAttr(meta.appearance || '')}" placeholder="如：28岁职场建筑师 / 18岁高中校服">
+                        </label>
+                        <label class="detail-field full">
+                            <span>固定声线（短剧复用时自动带入）</span>
+                            <input id="assetMetaVoice" type="text" value="${escapeAttr(meta.voice || '')}" placeholder="如：清冷克制的年轻女声，语速偏稳">
+                        </label>
+                        <label class="detail-field full">
+                            <span>自定义标签（逗号分隔）</span>
+                            <input id="assetMetaTags" type="text" value="${escapeAttr(tags.join('，'))}" placeholder="现代职场，女主，干练">
+                        </label>
+                        <div class="detail-quick-tags full">
+                            ${ASSET_QUICK_TAGS.map(t => `<button class="asset-quick-tag-btn ${tags.includes(t) ? 'active' : ''}" type="button" data-asset-quick-tag="${escapeAttr(t)}">${escapeHtml(t)}</button>`).join('')}
+                        </div>
+                        <label class="detail-field full">
+                            <span>角色/资产设定说明</span>
+                            <textarea id="assetMetaDescription" rows="3" placeholder="外貌气质、性格设定或场景结构说明…">${escapeHtml(meta.description || '')}</textarea>
+                        </label>
+                        <label class="detail-field full">
+                            <span class="detail-field-label-row">生图提示词 <button class="asset-inline-link" type="button" data-asset-copy-field="assetMetaPrompt">复制</button></span>
+                            <textarea id="assetMetaPrompt" rows="3" placeholder="保留生图提示词，方便后续同风格微调再生…">${escapeHtml(meta.prompt || '')}</textarea>
+                        </label>
+                        <label class="detail-field full">
+                            <span class="detail-field-label-row">识图外观描述（短剧选图复用免重反推）<button class="asset-inline-link" type="button" data-asset-copy-field="assetMetaVisual">复制</button></span>
+                            <textarea id="assetMetaVisual" rows="3" placeholder="人物真实可见发型、服装、配饰或场景陈设描述…">${escapeHtml(meta.visual_description || '')}</textarea>
+                        </label>
+                    </div>
                 </div>
                 <div class="detail-url">${escapeHtml(item.url || '')}</div>
                 ${isImage ? `<div class="detail-caption-card">
-                    <div class="detail-caption-head"><strong>智能分类</strong></div>
-                    <div class="detail-classification-body">${renderClassificationChips(item, 32, {kind:'asset', libraryId:activeAssetLibraryId}) || '<span class="classification-empty">暂无智能分类，可以选中图片后点击“智能分类”。</span>'}</div>
+                    <div class="detail-caption-head"><strong>AI 智能分类标签</strong></div>
+                    <div class="detail-classification-body">${renderClassificationChips(item, 32, {kind:'asset', libraryId:activeAssetLibraryId}) || '<span class="classification-empty">暂无 AI 自动分类，可在批量管理中点击「智能分类」。</span>'}</div>
                 </div>` : ''}
                 ${renderAvatarSection(item)}
             </div>
@@ -3958,6 +4216,93 @@ async function handleClick(event){
     if(avatarRegister){ await registerAssetAvatar(avatarRegister.dataset.avatarRegister || '', avatarRegister.dataset.avatarProv || ''); return; }
     const avatarCheck = target.closest?.('[data-avatar-check]');
     if(avatarCheck){ await checkAssetAvatarStatus(avatarCheck.dataset.avatarCheck || '', false, avatarCheck.dataset.avatarProv || ''); return; }
+    const assetFavBtn = target.closest?.('[data-asset-fav]');
+    if(assetFavBtn){
+        event.stopPropagation();
+        await toggleAssetFavorite(assetFavBtn.dataset.assetFav || '');
+        return;
+    }
+    const assetSmartView = target.closest?.('[data-asset-smart-view]');
+    if(assetSmartView){
+        activeAssetSmartView = assetSmartView.dataset.assetSmartView || '';
+        activeAssetClassFilter = '';
+        assetTreeFocus = 'smart';
+        selectedAssetId = '';
+        selectedAssetIds.clear();
+        render();
+        return;
+    }
+    if(target.closest?.('[data-asset-filter-fav]')){
+        assetFavoriteOnly = !assetFavoriteOnly;
+        selectedAssetId = '';
+        render();
+        return;
+    }
+    if(target.closest?.('[data-asset-filter-reset]')){
+        assetFavoriteOnly = false;
+        assetGenderFilter = '';
+        assetStyleFilter = '';
+        assetTagFilter = '';
+        selectedAssetId = '';
+        render();
+        return;
+    }
+    const assetTagBtn = target.closest?.('[data-asset-tag-filter]');
+    if(assetTagBtn){
+        const tag = assetTagBtn.dataset.assetTagFilter || '';
+        assetTagFilter = assetTagFilter === tag ? '' : tag;
+        selectedAssetId = '';
+        render();
+        return;
+    }
+    const assetMetaSaveBtn = target.closest?.('[data-asset-meta-save]');
+    if(assetMetaSaveBtn){
+        await saveAssetMeta(assetMetaSaveBtn.dataset.assetMetaSave || '');
+        return;
+    }
+    const quickTagBtn = target.closest?.('[data-asset-quick-tag]');
+    if(quickTagBtn){
+        const tag = quickTagBtn.dataset.assetQuickTag || '';
+        const input = document.getElementById('assetMetaTags');
+        if(input && tag){
+            const list = String(input.value || '').split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean);
+            const idx = list.indexOf(tag);
+            if(idx >= 0) list.splice(idx, 1);
+            else list.push(tag);
+            input.value = list.join('，');
+            quickTagBtn.classList.toggle('active', idx < 0);
+        }
+        return;
+    }
+    const copyFieldBtn = target.closest?.('[data-asset-copy-field]');
+    if(copyFieldBtn){
+        const el = document.getElementById(copyFieldBtn.dataset.assetCopyField || '');
+        const ok = await copyTextToClipboard(el?.value || '');
+        setStatus(ok ? '已复制到剪贴板' : '暂无可复制的内容');
+        return;
+    }
+    const batchFavBtn = target.closest?.('[data-asset-batch-fav]');
+    if(batchFavBtn){
+        await batchUpdateAssetMeta({favorite: batchFavBtn.dataset.assetBatchFav === '1'});
+        return;
+    }
+    const batchRoleBtn = target.closest?.('[data-asset-batch-role]');
+    if(batchRoleBtn){
+        await batchUpdateAssetMeta({asset_role: batchRoleBtn.dataset.assetBatchRole || 'general'});
+        return;
+    }
+    if(target.closest?.('[data-asset-batch-tag]')){
+        const raw = window.prompt('输入要追加的标签（多个标签用逗号分隔）：', '');
+        if(raw && raw.trim()){
+            const tags = raw.split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean);
+            if(tags.length) await batchUpdateAssetMeta({add_tags: tags});
+        }
+        return;
+    }
+    if(target.closest?.('[data-asset-move-selected]')){
+        await moveSelectedAssets();
+        return;
+    }
     if(target.closest?.('[data-asset-classify-selected]')){ await runAssetClassifySelected(); return; }
     if(target.closest?.('[data-asset-download-selected]')){ await downloadSelectedAssets(); return; }
     if(target.closest?.('[data-asset-copy-to-canvas]')){ copySelectedAssetsToCanvas(); return; }
@@ -4004,7 +4349,7 @@ async function handleClick(event){
         await deleteAssetCategory(); return;
     }
     const assetLib = target.closest?.('[data-asset-lib]');
-    if(assetLib){ activeAssetLibraryId = assetLib.dataset.assetLib || ''; assetTreeFocus = 'library'; activeAssetClassFilter = ''; activeAssetCategoryId = assetCategories()[0]?.id || ''; selectedAssetId = ''; selectedAssetIds.clear(); render(); return; }
+    if(assetLib){ activeAssetLibraryId = assetLib.dataset.assetLib || ''; activeAssetSmartView = ''; assetTreeFocus = 'library'; activeAssetClassFilter = ''; activeAssetCategoryId = assetCategories()[0]?.id || ''; selectedAssetId = ''; selectedAssetIds.clear(); render(); return; }
     const assetClassRoot = target.closest?.('[data-asset-class-root]');
     if(assetClassRoot){
         activeAssetLibraryId = assetClassRoot.dataset.assetClassRoot || activeAssetLibraryId;
@@ -4021,6 +4366,7 @@ async function handleClick(event){
     const assetClass = target.closest?.('[data-asset-class-filter]');
     if(assetClass){
         activeAssetLibraryId = assetClass.dataset.assetClassLib || activeAssetLibraryId;
+        activeAssetSmartView = '';
         const nextFilter = assetClass.dataset.assetClassFilter || '';
         activeAssetClassFilter = activeAssetClassFilter === nextFilter ? '' : nextFilter;
         if(activeAssetClassFilter) {
@@ -4034,7 +4380,7 @@ async function handleClick(event){
         return;
     }
     const assetCat = target.closest?.('[data-asset-cat]');
-    if(assetCat){ activeAssetLibraryId = assetCat.dataset.assetCatLib || activeAssetLibraryId; activeAssetCategoryId = assetCat.dataset.assetCat || ''; activeAssetClassFilter = ''; assetTreeFocus = 'category'; selectedAssetId = ''; selectedAssetIds.clear(); render(); return; }
+    if(assetCat){ activeAssetLibraryId = assetCat.dataset.assetCatLib || activeAssetLibraryId; activeAssetCategoryId = assetCat.dataset.assetCat || ''; activeAssetSmartView = ''; activeAssetClassFilter = ''; assetTreeFocus = 'category'; selectedAssetId = ''; selectedAssetIds.clear(); render(); return; }
     const assetCheck = target.closest?.('[data-asset-check]');
     if(assetCheck){
         event.preventDefault();
@@ -4529,6 +4875,67 @@ async function saveAssetEdit(id){
     assetEditMode = false;
     render();
     setStatus('素材已保存');
+}
+async function toggleAssetFavorite(id){
+    const item = findAssetItem(id);
+    if(!item) return;
+    const nextFav = !item.favorite;
+    const data = await apiJson(`/api/asset-library/items/${encodeURIComponent(id)}`, {
+        method:'PATCH',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({favorite: nextFav})
+    });
+    assetLibrary = data.library || assetLibrary;
+    render();
+    setStatus(nextFav ? `已收藏「${item.name || '素材'}」` : `已取消收藏「${item.name || '素材'}」`);
+}
+async function saveAssetMeta(id){
+    const item = findAssetItem(id);
+    if(!item) return;
+    const name = String(document.getElementById('assetMetaName')?.value || '').trim();
+    if(!name){ setStatus('素材名称不能为空'); return; }
+    const role = document.getElementById('assetMetaRole')?.value || 'general';
+    const folderVal = document.getElementById('assetMetaFolder')?.value || '';
+    const [targetLibraryId, targetCategoryId] = folderVal ? folderVal.split('::') : ['', ''];
+    const tags = String(document.getElementById('assetMetaTags')?.value || '')
+        .split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean);
+    const drama_meta = {
+        style: document.getElementById('assetMetaStyle')?.value || '',
+        gender: document.getElementById('assetMetaGender')?.value || '',
+        age_group: document.getElementById('assetMetaAgeGroup')?.value || '',
+        english_name: document.getElementById('assetMetaEnglishName')?.value || '',
+        appearance: document.getElementById('assetMetaAppearance')?.value || '',
+        voice: document.getElementById('assetMetaVoice')?.value || '',
+        description: document.getElementById('assetMetaDescription')?.value || '',
+        prompt: document.getElementById('assetMetaPrompt')?.value || '',
+        visual_description: document.getElementById('assetMetaVisual')?.value || '',
+    };
+    const payload = {name, asset_role:role, tags, drama_meta};
+    if(targetCategoryId){
+        payload.category_id = targetCategoryId;
+        if(targetLibraryId) payload.target_library_id = targetLibraryId;
+    }
+    const data = await apiJson(`/api/asset-library/items/${encodeURIComponent(id)}`, {
+        method:'PATCH',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(payload)
+    });
+    assetLibrary = data.library || assetLibrary;
+    selectedAssetId = id;
+    render();
+    setStatus('素材档案与复用资料已保存');
+}
+async function batchUpdateAssetMeta(patch){
+    const ids = [...selectedAssetIds];
+    if(!ids.length) return;
+    const data = await apiJson('/api/asset-library/items/meta-batch', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ids, ...patch})
+    });
+    assetLibrary = data.library || assetLibrary;
+    render();
+    setStatus(`已批量更新 ${data.updated || 0} 个素材`);
 }
 async function saveAssetInlineName(id, name){
     const item = findAssetItem(id);
@@ -5091,6 +5498,20 @@ root.addEventListener('change', event => {
     if(event.target?.id === 'assetMoveTarget'){
         assetMoveTarget = event.target.value || '';
         pendingBatchDelete = '';
+        render();
+    }
+    if(event.target?.id === 'assetGenderFilter'){
+        assetGenderFilter = event.target.value || '';
+        selectedAssetId = '';
+        render();
+    }
+    if(event.target?.id === 'assetStyleFilter'){
+        assetStyleFilter = event.target.value || '';
+        selectedAssetId = '';
+        render();
+    }
+    if(event.target?.id === 'assetSortSelect'){
+        assetSort = event.target.value || 'fav_desc';
         render();
     }
     if(event.target?.id === 'localCaptionProvider'){

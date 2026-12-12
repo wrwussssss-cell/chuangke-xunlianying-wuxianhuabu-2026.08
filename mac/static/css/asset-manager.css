@@ -501,3 +501,61 @@ body.theme-dark .asset-card.active { border-color:rgba(248,250,252,.86); box-sha
     .skill-manager { grid-template-columns:minmax(0, 1fr); grid-template-rows:minmax(150px, 30%) minmax(0, 1fr); gap:8px; }
     .skill-manager .panel-head { flex-wrap:wrap; padding:8px; }
 }
+
+/* === Upgraded Reusable Asset Library (Characters / Scenes / Props) === */
+.asset-quick-views { padding-bottom:8px; border-bottom:1px solid rgba(148,163,184,.16); }
+.asset-filter-bar { flex:0 0 auto; padding:8px 12px; border-bottom:1px solid rgba(148,163,184,.16); background:rgba(148,163,184,.04); display:flex; flex-direction:column; gap:7px; }
+.asset-filter-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.asset-chip-btn { height:27px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--muted); display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:800; }
+.asset-chip-btn svg { width:12px; height:12px; }
+.asset-chip-btn:hover { border-color:var(--line-2); color:var(--text); background:var(--soft); }
+.asset-chip-btn.active { background:#f59e0b; border-color:#f59e0b; color:#111827; }
+.asset-chip-btn.active svg { fill:currentColor; }
+.asset-filter-select { height:27px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); padding:0 8px; font-size:11px; font-weight:750; }
+.asset-tag-strip { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+.asset-tag-strip-label { font-size:10px; font-weight:900; color:var(--faint); margin-right:2px; }
+.asset-tag-chip { height:22px; padding:0 8px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--muted); display:inline-flex; align-items:center; gap:4px; font-size:10px; font-weight:800; }
+.asset-tag-chip small { opacity:.7; font-size:9px; }
+.asset-tag-chip:hover { border-color:var(--line-2); color:var(--text); }
+.asset-tag-chip.active { background:var(--strong); border-color:var(--strong); color:var(--strong-text); }
+.asset-grid-rich { grid-template-columns:repeat(auto-fill, minmax(186px, 1fr)); gap:12px; }
+.asset-card-rich .asset-thumb-wide { aspect-ratio:16 / 10; background:linear-gradient(180deg, rgba(15,23,42,.08), rgba(15,23,42,.03)); }
+.theme-dark .asset-card-rich .asset-thumb-wide { background:#0b0e14; }
+.asset-card-rich .asset-thumb-wide img { object-fit:contain; }
+.asset-card-fav { position:absolute; right:7px; top:7px; z-index:4; width:26px; height:26px; border-radius:999px; border:1px solid rgba(148,163,184,.3); background:rgba(255,255,255,.88); color:var(--muted); display:inline-flex; align-items:center; justify-content:center; opacity:.78; transition:opacity .14s ease, transform .14s ease, color .14s ease; }
+.theme-dark .asset-card-fav { background:rgba(15,23,42,.78); color:#94a3b8; }
+.asset-card:hover .asset-card-fav, .asset-card-fav.active { opacity:1; }
+.asset-card-fav:hover { transform:scale(1.06); color:#f59e0b; border-color:#f59e0b; }
+.asset-card-fav.active { color:#f59e0b; border-color:rgba(245,158,11,.6); }
+.asset-card-fav.active svg { fill:#f59e0b; }
+.asset-card-fav svg { width:13px; height:13px; }
+.asset-card-rich.is-favorite { border-color:rgba(245,158,11,.42); }
+.asset-icon-btn.fav-active { color:#f59e0b; border-color:rgba(245,158,11,.55); }
+.asset-icon-btn.fav-active svg { fill:#f59e0b; }
+.asset-card-badges { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+.asset-role-pill { height:18px; padding:0 6px; border-radius:999px; font-size:9.5px; font-weight:900; display:inline-flex; align-items:center; }
+.asset-role-pill.role-character { background:rgba(59,130,246,.14); color:#2563eb; }
+.theme-dark .asset-role-pill.role-character { background:rgba(59,130,246,.22); color:#93c5fd; }
+.asset-role-pill.role-scene { background:rgba(16,185,129,.14); color:#059669; }
+.theme-dark .asset-role-pill.role-scene { background:rgba(16,185,129,.22); color:#6ee7b7; }
+.asset-role-pill.role-prop { background:rgba(245,158,11,.15); color:#b45309; }
+.theme-dark .asset-role-pill.role-prop { background:rgba(245,158,11,.22); color:#fcd34d; }
+.asset-role-pill.role-general { background:var(--soft-2); color:var(--muted); }
+.asset-sub-pill { height:18px; padding:0 6px; border-radius:999px; background:var(--soft); color:var(--muted); font-size:9.5px; font-weight:750; display:inline-flex; align-items:center; max-width:92px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.asset-sub-pill.use-pill { background:rgba(16,185,129,.12); color:var(--ok); }
+.asset-card-tags { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+.asset-card-tag { height:17px; padding:0 6px; border-radius:6px; background:var(--soft-2); color:var(--muted); font-size:9.5px; font-weight:750; display:inline-flex; align-items:center; }
+.detail-media-contain img { object-fit:contain !important; background:#0b0e14; }
+.detail-profile-card { border:1px solid var(--line); border-radius:12px; background:var(--card); padding:10px; display:flex; flex-direction:column; gap:9px; }
+.detail-form-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; }
+.detail-field { display:flex; flex-direction:column; gap:4px; min-width:0; }
+.detail-field.full { grid-column:1 / -1; }
+.detail-field > span { font-size:10px; font-weight:850; color:var(--muted); }
+.detail-field-label-row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.detail-field input, .detail-field select, .detail-field textarea { width:100%; min-width:0; border-radius:8px; border:1px solid var(--line); background:var(--soft); color:var(--text); padding:6px 8px; font-size:11px; font-weight:700; outline:none; }
+.detail-field input:focus, .detail-field select:focus, .detail-field textarea:focus { border-color:var(--line-2); background:var(--card); }
+.detail-field textarea { resize:vertical; line-height:1.45; font-weight:550; }
+.detail-quick-tags { display:flex; flex-wrap:wrap; gap:4px; }
+.asset-quick-tag-btn { height:21px; padding:0 7px; border-radius:999px; border:1px solid var(--line); background:var(--soft); color:var(--muted); font-size:10px; font-weight:750; }
+.asset-quick-tag-btn:hover { border-color:var(--line-2); color:var(--text); }
+.asset-quick-tag-btn.active { background:var(--strong); border-color:var(--strong); color:var(--strong-text); }

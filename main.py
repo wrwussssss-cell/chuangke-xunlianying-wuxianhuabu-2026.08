@@ -3601,11 +3601,17 @@ class AssetLibraryAddRequest(BaseModel):
     url: str = ""
     name: str = ""
     library_id: str = ""
+    asset_role: str = ""
+    favorite: Optional[bool] = None
+    tags: Optional[List[str]] = None
+    drama_meta: Optional[Dict[str, Any]] = None
+    skip_classify: bool = False
 
 class AssetLibraryBatchAddRequest(BaseModel):
     category_id: str = ""
     library_id: str = ""
     items: List[AssetLibraryAddRequest] = []
+    skip_classify: bool = False
 
 class SharedFolderRegister(BaseModel):
     path: str = ""
@@ -3618,8 +3624,24 @@ class SharedFolderImport(BaseModel):
     paths: List[str] = []
 
 class AssetLibraryRenameRequest(BaseModel):
-    name: str = ""
+    name: Optional[str] = None
     library_id: str = ""
+    category_id: Optional[str] = None
+    target_library_id: Optional[str] = None
+    asset_role: Optional[str] = None
+    favorite: Optional[bool] = None
+    tags: Optional[List[str]] = None
+    drama_meta: Optional[Dict[str, Any]] = None
+
+class AssetLibraryBatchMetaRequest(BaseModel):
+    ids: List[str] = []
+    library_id: str = ""
+    asset_role: Optional[str] = None
+    favorite: Optional[bool] = None
+    add_tags: Optional[List[str]] = None
+    remove_tags: Optional[List[str]] = None
+    style: Optional[str] = None
+    gender: Optional[str] = None
 
 class AssetLibraryBatchDeleteRequest(BaseModel):
     ids: List[str] = []
@@ -8148,10 +8170,110 @@ def import_local_image_file(path):
         raise HTTPException(status_code=500, detail="导入本地图片失败")
     return {"url": output_url_for(filename, "input"), "name": os.path.basename(path) or filename, "kind": "image"}
 
+ASSET_ROLE_VALUES = {"character", "scene", "prop", "general"}
+
+def infer_asset_role(cat=None, item=None) -> str:
+    raw = str((item or {}).get("asset_role") or "").strip().lower()
+    if raw in ASSET_ROLE_VALUES:
+        return raw
+    if isinstance(cat, dict):
+        cid = str(cat.get("id") or "").strip().lower()
+        cname = str(cat.get("name") or "").strip()
+        if cid in {"characters", "character"} or any(k in cname for k in ("角色", "人物", "人像", "模特", "主角")):
+            return "character"
+        if cid in {"scenes", "scene"} or any(k in cname for k in ("场景", "背景", "环境", "空间")):
+            return "scene"
+        if cid in {"props", "prop"} or any(k in cname for k in ("道具", "物品", "物件", "产品")):
+            return "prop"
+    return "general"
+
+def sanitize_asset_tags(tags) -> List[str]:
+    if isinstance(tags, str):
+        raw_list = re.split(r"[,，、;；\n]+", tags)
+    elif isinstance(tags, list):
+        raw_list = tags
+    else:
+        return []
+    result = []
+    seen = set()
+    for entry in raw_list:
+        text = str(entry or "").strip()[:30]
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+        if len(result) >= 24:
+            break
+    return result
+
+def sanitize_drama_meta(meta, existing=None) -> Dict[str, Any]:
+    base = dict(existing) if isinstance(existing, dict) else {}
+    if not isinstance(meta, dict):
+        return base
+    text_limits = {
+        "gender": 16,
+        "age_group": 24,
+        "style": 40,
+        "character_name": 80,
+        "english_name": 80,
+        "appearance": 240,
+        "description": 2500,
+        "prompt": 6000,
+        "voice": 1500,
+        "visual_description": 2500,
+        "source_project": 120,
+        "notes": 1000,
+    }
+    for key, limit in text_limits.items():
+        if key in meta:
+            val = str(meta.get(key) or "").strip()[:limit]
+            if key == "gender" and val:
+                if "女" in val:
+                    val = "女"
+                elif "男" in val:
+                    val = "男"
+            if val:
+                base[key] = val
+            else:
+                base.pop(key, None)
+    if "voice_audio" in meta:
+        va = meta.get("voice_audio")
+        if isinstance(va, dict) and str(va.get("url") or "").strip():
+            base["voice_audio"] = {
+                "url": str(va.get("url") or "").strip()[:400],
+                "name": str(va.get("name") or "参考音频").strip()[:120],
+            }
+        else:
+            base.pop("voice_audio", None)
+    return base
+
+def normalize_asset_library_item(item, cat=None):
+    if not isinstance(item, dict):
+        return
+    migrate_asset_item_registrations(item)
+    if (cat or {}).get("type") == "workflow" or item.get("kind") == "workflow":
+        return
+    item["asset_role"] = infer_asset_role(cat, item)
+    item["favorite"] = bool(item.get("favorite", False))
+    item["tags"] = sanitize_asset_tags(item.get("tags"))
+    try:
+        item["use_count"] = max(0, int(item.get("use_count") or 0))
+    except (TypeError, ValueError):
+        item["use_count"] = 0
+    try:
+        item["last_used_at"] = max(0, int(item.get("last_used_at") or 0))
+    except (TypeError, ValueError):
+        item["last_used_at"] = 0
+    item["drama_meta"] = sanitize_drama_meta(item.get("drama_meta") or {})
+
 def default_asset_library():
     categories = [
-        {"id": "characters", "name": "角色", "type": "image", "items": []},
-        {"id": "scenes", "name": "场景", "type": "image", "items": []},
+        {"id": "characters", "name": "角色", "type": "image", "dir": "角色", "items": []},
+        {"id": "scenes", "name": "场景", "type": "image", "dir": "场景", "items": []},
+        {"id": "props", "name": "道具", "type": "image", "dir": "道具", "items": []},
         {"id": "workflows", "name": "工作流", "type": "workflow", "items": []},
     ]
     return {
@@ -8177,11 +8299,15 @@ def normalize_asset_library(lib):
         library["id"] = re.sub(r"[^A-Za-z0-9_-]+", "_", str(library.get("id") or f"lib_{uuid.uuid4().hex[:8]}"))[:40]
         library["name"] = sanitize_asset_name(library.get("name") or "资产库", "资产库")
         cats = library.get("categories") if isinstance(library.get("categories"), list) else []
-        if library.get("id") == "default" and not any(c.get("type") == "workflow" for c in cats):
-            cats.append({"id": "workflows", "name": "工作流", "type": "workflow", "items": []})
+        if library.get("id") == "default":
+            if not any(c.get("type") == "image" and (c.get("id") == "props" or "道具" in str(c.get("name") or "") or "物品" in str(c.get("name") or "")) for c in cats):
+                insert_at = next((idx + 1 for idx, c in enumerate(cats) if c.get("id") == "scenes"), len(cats))
+                cats.insert(insert_at, {"id": "props", "name": "道具", "type": "image", "dir": "道具", "items": []})
+            if not any(c.get("type") == "workflow" for c in cats):
+                cats.append({"id": "workflows", "name": "工作流", "type": "workflow", "items": []})
         for cat in cats:
             for item in (cat.get("items") or []):
-                migrate_asset_item_registrations(item)
+                normalize_asset_library_item(item, cat)
         library["categories"] = cats
     active = str(lib.get("active_library_id") or libraries[0].get("id") or "default")
     if not any(item.get("id") == active for item in libraries):
@@ -18623,7 +18749,8 @@ def download_local_production_assets(payload: CanvasAssetDownloadRequest):
         url = str(item.get("url") or "")
         path = output_file_from_url(url)
         if not path or not os.path.isfile(path):
-            raise HTTPException(status_code=404, detail="交付中的本地媒体已不可用")
+            missing_label = str(item.get("name") or url or "未知文件").strip()
+            raise HTTPException(status_code=404, detail=f"交付中的本地媒体已不可用：{missing_label}")
         name = sanitize_export_filename(str(item.get("name") or ""), os.path.basename(path))
         stem, extension = os.path.splitext(name)
         candidate = name
@@ -19197,7 +19324,22 @@ async def add_asset_library_item(payload: AssetLibraryAddRequest):
     if not src:
         raise HTTPException(status_code=400, detail="只支持保存本地 /assets 或 /output 媒体")
     _, item = make_asset_library_item(src, payload.name or os.path.basename(src), subdir=cat.get("dir") or "")
-    if item.get("kind") == "image":
+    if payload.asset_role and str(payload.asset_role).strip().lower() in ASSET_ROLE_VALUES:
+        item["asset_role"] = str(payload.asset_role).strip().lower()
+    if payload.favorite is not None:
+        item["favorite"] = bool(payload.favorite)
+    if payload.tags is not None:
+        item["tags"] = sanitize_asset_tags(payload.tags)
+    if payload.drama_meta is not None:
+        item["drama_meta"] = sanitize_drama_meta(payload.drama_meta)
+    normalize_asset_library_item(item, cat)
+    should_classify = (
+        item.get("kind") == "image"
+        and not payload.skip_classify
+        and not payload.drama_meta
+        and not payload.tags
+    )
+    if should_classify:
         classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or src)
         if classification:
             item["classification"] = classification
@@ -19209,19 +19351,38 @@ async def add_asset_library_item(payload: AssetLibraryAddRequest):
 async def batch_add_asset_library_items(payload: AssetLibraryBatchAddRequest):
     added = []
     lib = load_asset_library()
-    cat = find_asset_category_in_library(lib, payload.category_id, payload.library_id)
-    if not cat:
+    default_cat = find_asset_category_in_library(lib, payload.category_id, payload.library_id) if payload.category_id else None
+    if payload.category_id and not default_cat:
         raise HTTPException(status_code=404, detail="分类不存在")
-    if cat.get("type") != "image":
+    if default_cat and default_cat.get("type") != "image":
         raise HTTPException(status_code=400, detail="该分类暂不支持添加媒体")
     for entry in (payload.items or [])[:200]:
-        entry.category_id = payload.category_id
-        entry.library_id = payload.library_id
+        target_lib_id = entry.library_id or payload.library_id
+        target_cat_id = entry.category_id or payload.category_id
+        cat = find_asset_category_in_library(lib, target_cat_id, target_lib_id) if target_cat_id else default_cat
+        if not cat or cat.get("type") != "image":
+            continue
         src = output_file_from_url(entry.url)
         if not src:
             continue
         _, item = make_asset_library_item(src, entry.name or os.path.basename(src), subdir=cat.get("dir") or "")
-        if item.get("kind") == "image":
+        if entry.asset_role and str(entry.asset_role).strip().lower() in ASSET_ROLE_VALUES:
+            item["asset_role"] = str(entry.asset_role).strip().lower()
+        if entry.favorite is not None:
+            item["favorite"] = bool(entry.favorite)
+        if entry.tags is not None:
+            item["tags"] = sanitize_asset_tags(entry.tags)
+        if entry.drama_meta is not None:
+            item["drama_meta"] = sanitize_drama_meta(entry.drama_meta)
+        normalize_asset_library_item(item, cat)
+        should_classify = (
+            item.get("kind") == "image"
+            and not payload.skip_classify
+            and not entry.skip_classify
+            and not entry.drama_meta
+            and not entry.tags
+        )
+        if should_classify:
             classification = await classify_asset_image_best_effort(output_file_from_url(item.get("url") or "") or src)
             if classification:
                 item["classification"] = classification
@@ -19396,14 +19557,96 @@ async def caption_image_with_provider(abs_path, prompt, provider_id, model, ms_m
 @app.patch("/api/asset-library/items/{item_id}")
 async def rename_asset_library_item(item_id: str, payload: AssetLibraryRenameRequest):
     lib = load_asset_library()
+    found_lib = None
+    found_cat = None
+    found_item = None
     for library in lib.get("libraries", []):
         for cat in library.get("categories", []):
             for item in cat.get("items", []):
                 if item.get("id") == item_id:
-                    item["name"] = sanitize_asset_name(payload.name, item.get("name") or "asset")
-                    save_asset_library(lib)
-                    return {"library": lib, "item": item}
-    raise HTTPException(status_code=404, detail="资产不存在")
+                    found_lib, found_cat, found_item = library, cat, item
+                    break
+            if found_item:
+                break
+        if found_item:
+            break
+    if not found_item:
+        raise HTTPException(status_code=404, detail="资产不存在")
+    if payload.name is not None and str(payload.name).strip():
+        found_item["name"] = sanitize_asset_name(payload.name, found_item.get("name") or "asset")
+    if payload.asset_role is not None:
+        role = str(payload.asset_role).strip().lower()
+        if role in ASSET_ROLE_VALUES:
+            found_item["asset_role"] = role
+    if payload.favorite is not None:
+        found_item["favorite"] = bool(payload.favorite)
+    if payload.tags is not None:
+        found_item["tags"] = sanitize_asset_tags(payload.tags)
+    if payload.drama_meta is not None:
+        found_item["drama_meta"] = sanitize_drama_meta(payload.drama_meta, found_item.get("drama_meta"))
+    target_cat = found_cat
+    if payload.category_id and (payload.category_id != found_cat.get("id") or (payload.target_library_id and payload.target_library_id != found_lib.get("id"))):
+        dest_cat = find_asset_category_in_library(lib, payload.category_id, payload.target_library_id or payload.library_id or found_lib.get("id"))
+        if not dest_cat:
+            raise HTTPException(status_code=404, detail="目标分组不存在")
+        if (dest_cat.get("type") or "image") != (found_cat.get("type") or "image"):
+            raise HTTPException(status_code=400, detail="目标分组类型不匹配")
+        found_cat["items"] = [it for it in found_cat.get("items", []) if it.get("id") != item_id]
+        dest_cat.setdefault("items", []).append(found_item)
+        target_cat = dest_cat
+    normalize_asset_library_item(found_item, target_cat)
+    save_asset_library(lib)
+    return {"library": lib, "item": found_item}
+
+@app.post("/api/asset-library/items/{item_id}/use")
+async def record_asset_library_item_use(item_id: str):
+    lib = load_asset_library()
+    item = find_asset_item_in_library(lib, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="资产不存在")
+    item["use_count"] = max(0, int(item.get("use_count") or 0)) + 1
+    item["last_used_at"] = now_ms()
+    save_asset_library(lib)
+    return {"ok": True, "item": item}
+
+@app.post("/api/asset-library/items/meta-batch")
+async def batch_update_asset_library_meta(payload: AssetLibraryBatchMetaRequest):
+    ids = {str(item) for item in (payload.ids or []) if str(item)}
+    if not ids:
+        raise HTTPException(status_code=400, detail="没有选择资产")
+    lib = load_asset_library()
+    updated = 0
+    role = str(payload.asset_role).strip().lower() if payload.asset_role is not None else None
+    add_tags = sanitize_asset_tags(payload.add_tags) if payload.add_tags else []
+    remove_keys = {t.casefold() for t in sanitize_asset_tags(payload.remove_tags)} if payload.remove_tags else set()
+    for library in lib.get("libraries", []):
+        if payload.library_id and library.get("id") != payload.library_id:
+            continue
+        for cat in library.get("categories", []):
+            if (cat.get("type") or "image") != "image":
+                continue
+            for item in cat.get("items", []):
+                if item.get("id") not in ids:
+                    continue
+                if role in ASSET_ROLE_VALUES:
+                    item["asset_role"] = role
+                if payload.favorite is not None:
+                    item["favorite"] = bool(payload.favorite)
+                if add_tags or remove_keys:
+                    cur = sanitize_asset_tags(item.get("tags"))
+                    cur = [t for t in cur if t.casefold() not in remove_keys]
+                    item["tags"] = sanitize_asset_tags(cur + add_tags)
+                meta_patch = {}
+                if payload.style is not None:
+                    meta_patch["style"] = payload.style
+                if payload.gender is not None:
+                    meta_patch["gender"] = payload.gender
+                if meta_patch:
+                    item["drama_meta"] = sanitize_drama_meta(meta_patch, item.get("drama_meta"))
+                normalize_asset_library_item(item, cat)
+                updated += 1
+    save_asset_library(lib)
+    return {"library": lib, "updated": updated}
 
 def find_asset_item_in_library(lib, item_id, library_id=""):
     for library in lib.get("libraries", []):
