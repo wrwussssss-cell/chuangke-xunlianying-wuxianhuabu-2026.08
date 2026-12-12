@@ -457,7 +457,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
         <button class="auto-task-link" id="autoTaskHistory" type="button">打开项目任务记录</button>
       </div>
     </div>
-    <footer class="bar auto-dialog-footer"><small id="autoScopeProgress"></small><div class="actions"><label id="autoConcurrencyField">并发任务数<select id="autoConcurrency"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label><button id="autoSelectAll" type="button">全选</button><button id="autoDialogInspect" type="button" hidden>查看中断位置</button><button id="autoDialogPause" type="button" hidden>当前步骤后暂停</button><button id="autoDialogStop" type="button" hidden>结束本次</button><button id="autoDialogNew" type="button" hidden>新建全自动</button><button id="autoDialogDelivery" class="primary" type="button" hidden>交付成片</button><button id="autoDialogStart" class="primary" type="button">开始全自动</button></div></footer>
+    <footer class="bar auto-dialog-footer"><small id="autoScopeProgress"></small><div class="actions"><label id="autoConcurrencyField"><span id="autoConcurrencyLabel">并发任务数</span><select id="autoConcurrency"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label><label id="autoVideoConcurrencyField" hidden>视频并发<select id="autoVideoConcurrency"><option value="3">3 路</option><option value="5">5 路</option><option value="10">10 路</option></select></label><button id="autoSelectAll" type="button">全选</button><button id="autoDialogInspect" type="button" hidden>查看中断位置</button><button id="autoDialogPause" type="button" hidden>当前步骤后暂停</button><button id="autoDialogStop" type="button" hidden>结束本次</button><button id="autoDialogNew" type="button" hidden>新建全自动</button><button id="autoDialogDelivery" class="primary" type="button" hidden>交付成片</button><button id="autoDialogStart" class="primary" type="button">开始全自动</button></div></footer>
   </div>
 </dialog>
 <dialog id="assetReviewDialog" aria-labelledby="assetReviewHeading">
@@ -557,9 +557,9 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div class="config"><label>用途<select id="workflowKind"><option value="image">资产图</option><option value="storyboard">分镜图</option><option value="video">段落视频</option></select></label>
 <label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
 <div id="comfyGeneration" class="stack"><label>已导入工作流<select id="workflowName"></select></label><div id="fieldMappings" class="stack"></div></div>
-<div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label></div>
+<div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label><label id="apiVideoConcurrencyField" hidden>视频并发数<select id="apiVideoConcurrency"><option value="3">3 路</option><option value="5">5 路</option><option value="10">10 路</option></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
 <script src="/static/js/drama-b/bridge.js?v=2026.12.12.3"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.12.12"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.13.1"></script>
 </body></html>

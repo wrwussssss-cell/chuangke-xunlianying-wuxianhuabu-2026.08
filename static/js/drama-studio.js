@@ -18,7 +18,22 @@ let autoSelectionOutline = '';
 let autoActivity = null, autoSetup = false, autoProblemsOnly = false, autoClock = null, autoEstimate = '';
 let planning = null;
 const PLAN_REQUEST_TIMEOUT = 150000;
-const CHENYU_CONCURRENCY = 5;
+const VIDEO_LIMITS = [3,5,10];
+function videoLimit(providerId,count = config.videoLimits?.[providerId]){
+    return VIDEO_LIMITS.includes(Number(count)) ? Number(count) : providerId === 'chenyu' ? 5 : 3;
+}
+function apiVideoProvider(){
+    const route = effectiveConfig('video');
+    return route?.providerKind === 'api' ? route.providerId : '';
+}
+function videoConcurrency(localLimit = 1){
+    const provider = apiVideoProvider();
+    return provider ? videoLimit(provider) : localLimit;
+}
+// Scheduling preferences stay outside the route fingerprint used to recover existing jobs.
+function withVideoLimit(settings,provider,count){
+    return {...settings,videoLimits:{...settings.videoLimits,[provider]:videoLimit(provider,count)}};
+}
 const CHENYU_REFERENCE_LIMIT = 8;
 let assetKind = 'all', segmentFilter = 'all', expandedControl = null;
 let promptEditing = '', segmentView = 'strip', scriptView = 'original';
@@ -5756,6 +5771,7 @@ function generationModels(provider){
 function renderModelList(preferred){
     const provider = providerList.find(item=>item.id === value('generationProvider'));
     const models = generationModels(provider);
+    if(provider && value('workflowKind') === 'video') $('apiVideoConcurrency').value = String(videoLimit(provider.id));
     $('generationModel').replaceChildren(...models.map(model=>choice(provider.model_names?.[model] || model,model)));
     if(models.includes(preferred)) $('generationModel').value = preferred;
     $('saveConfig').disabled = !models.length;
@@ -5777,6 +5793,7 @@ function renderGenerationRoute(){
     $('externalGeneration').hidden = !external;
     $('comfyGeneration').hidden = external;
     $('gptImageControls').hidden = !gpt;
+    $('apiVideoConcurrencyField').hidden = mode !== 'api' || value('workflowKind') !== 'video';
     if(!external){
         renderWorkflowList();
         return;
@@ -5832,7 +5849,9 @@ async function loadWorkflowFields(){
     } catch(error){ if(request === configRequest) set('configStatus',error.message); }
 }
 function finishGenerationConfig(kind,mapping){
-    const updated = {...config,[kind]:mapping};
+    const settings = kind === 'video' && mapping.providerKind === 'api'
+        ? withVideoLimit(config,mapping.providerId,value('apiVideoConcurrency')) : config;
+    const updated = {...settings,[kind]:mapping};
     store(prefix+'workflows',updated);
     config = updated;
     $('workflows').close();
@@ -6652,11 +6671,12 @@ function generateVideo(targetSeg = null,targetEpId = ''){
     const key = videoWorkKey(project.id,episodeId,segment.id);
     const existing = videoWorks.get(key);
     if(existing) return existing.promise;
-    if(usesChenyuVideo() && [...videoWorks.values()].filter(work=>work.chenyu).length >= CHENYU_CONCURRENCY){
-        return Promise.reject(new Error('晨羽已有 '+CHENYU_CONCURRENCY+' 个视频任务处理中。'));
+    const provider = apiVideoProvider();
+    if(provider && activeProviderVideos(provider).length >= videoConcurrency()){
+        return Promise.reject(new Error('该平台已达到 '+videoConcurrency()+' 路视频并发上限，请等待一段完成。'));
     }
     const work = {projectId:project.id,episodeId,segmentId:segment.id,started:Date.now(),
-        chenyu:usesChenyuVideo(),requestKey:segment.requestKey || '',taskId:segment.task?.id || '',phase:segment.task || segment.requestKey ? 'checking' : 'submitting'};
+        provider,requestKey:segment.requestKey || '',taskId:segment.task?.id || '',phase:segment.task || segment.requestKey ? 'checking' : 'submitting'};
     videoWorks.set(key,work);
     work.promise = executeVideoWork(work,segment).finally(()=>{
         videoWorks.delete(key);
@@ -6682,6 +6702,23 @@ async function startBackgroundVideo(){
         }
     });
 }
+function activeProviderVideos(provider){
+    return [...videoWorks.values()].filter(work=>work.provider === provider);
+}
+function runVideoBatch(items,start,{localLimit=1,stopOnError=false}={}){
+    const provider = apiVideoProvider();
+    const limit = videoConcurrency(localLimit);
+    return runGenerationBatch(items,limit,async (item,index)=>{
+        // Background single-segment tasks also use slots. Wait before changing the editor.
+        while(provider){
+            const running = activeProviderVideos(provider);
+            if(running.length < limit) break;
+            await Promise.race(running.map(work=>work.promise.catch(()=>{})));
+            if(pauseBatch) return null;
+        }
+        return start(item,index);
+    },stopOnError);
+}
 async function produceEpisode(){
     requireAssets();
     const episode = selectedEpisode();
@@ -6700,7 +6737,7 @@ async function produceEpisode(){
     $('pauseBatch').disabled = false;
     try {
         segmentFilter = 'all';
-        const result = await runGenerationBatch(pending,usesChenyuVideo() ? CHENYU_CONCURRENCY : 1,async (entry,index)=>{
+        const result = await runVideoBatch(pending,async (entry,index)=>{
             activeSegment = entry.id;
             renderSegments();
             if(!entry.task && !entry.requestKey && (!entry.prompt || promptChanged(entry))){
@@ -6732,7 +6769,7 @@ async function batch(kind){
     $('pauseBatch').hidden = false;
     $('pauseBatch').disabled = false;
     try {
-        const result = await runGenerationBatch(ids,kind === 'video' && chenyu ? CHENYU_CONCURRENCY : 1,async (id,index)=>{
+        const dispatch = async (id,index)=>{
             activeSegment = id; promptEditing = '';
             renderSegments();
             message('正在处理第 ' + (index+1) + '/' + ids.length + ' 段…');
@@ -6741,7 +6778,8 @@ async function batch(kind){
             if(!segment.task && !segment.requestKey && (referenceRewriteNeeded(segment) ||
                 phonePromptNeedsRewrite(segment) || promptStyleNeedsRewrite(segment) || speechNeedsRewrite(segment))) await writePrompt();
             return pauseBatch ? null : {completion:generateVideo()};
-        });
+        };
+        const result = kind === 'video' ? await runVideoBatch(ids,dispatch) : await runGenerationBatch(ids,1,dispatch);
         const errors = result.failures.map(({item,error})=>episode.segments.find(segment=>segment.id === item).title+' · '+error.message);
         message((pauseBatch ? '批次已暂停。' : '本集批次结束。') + '完成 ' + result.completed + '/' + ids.length + ' 段。' +
             (errors.length ? '\n' + errors.join('\n') : ''),Boolean(errors.length));
@@ -7313,7 +7351,7 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
         currentAssetId:stage === 'assets' ? activeAsset : ''});
     let current = context('准备制作');
     const save = (status,location = current)=>commit({...project,autoProduction:{
-        episodeIds,concurrency,status,...location,failures,updated:Date.now(),usage:{...activity.usage},log:[...activity.log],
+        episodeIds,concurrency,videoConcurrency:videoConcurrency(concurrency),status,...location,failures,updated:Date.now(),usage:{...activity.usage},log:[...activity.log],
         elapsedMs:activity.elapsedMs+Date.now()-activity.started,videoSamples:[...activity.videoSamples]}});
     const progress = (detail,phase)=>{
         current = context(detail,phase);
@@ -7558,13 +7596,13 @@ async function runFullAutoVideos(episodeId,label,concurrency,progress){
         at('生成视频','video');
         return {completion:renderVideo()};
     };
-    const result = await runGenerationBatch(queue,concurrency,dispatch);
+    const result = await runVideoBatch(queue,dispatch,{localLimit:concurrency});
     const rejected = new Set(result.failures.map(({item})=>item.id));
     // 旧订单可取回成片，但可能早于本段改图或改词。取回后再按当前版本补做。
     const stale = queue.filter(item=>(item.task || item.requestKey) && !rejected.has(item.id) && segmentAssetsReady(autoEp(),latest(item.id)) &&
         fullAutoNeedsVideo(latest(item.id)) && !latest(item.id).task && !latest(item.id).requestKey);
     if(stale.length && !pauseBatch){
-        const retry = await runGenerationBatch(stale,concurrency,dispatch);
+        const retry = await runVideoBatch(stale,dispatch,{localLimit:concurrency});
         result.failures.push(...retry.failures);
         for(const {item} of retry.failures) rejected.add(item.id);
     }
@@ -7612,7 +7650,7 @@ function renderAutoClock(record = project.autoProduction, stats = null){
         autoEstimate = '';
         const samples = active?.videoSamples || [];
         if(stats.length && samples.length >= 2 && stats.every(item=>item.total && item.prompts === item.total && item.assetsOK)){
-            const slots = stats.reduce((sum,item)=>sum+Math.ceil((item.total-item.videos)/record.concurrency),0);
+            const slots = stats.reduce((sum,item)=>sum+Math.ceil((item.total-item.videos)/(record.videoConcurrency || record.concurrency)),0);
             if(slots > 0){
                 const low = Math.max(1,Math.floor(slots*Math.min(...samples)/60000));
                 const high = Math.max(low,Math.ceil(slots*Math.max(...samples)/60000));
@@ -7747,6 +7785,8 @@ function renderFullAutoDialog(){
     $('autoDialogNew').hidden = !monitoring || record?.status !== 'done';
     $('autoDialogStart').hidden = autoWorking || monitoring && !pending;
     $('autoConcurrencyField').hidden = autoWorking || monitoring && !pending;
+    $('autoVideoConcurrencyField').hidden = !apiVideoProvider() || $('autoConcurrencyField').hidden;
+    set('autoConcurrencyLabel',apiVideoProvider() ? '生图并发' : '并发任务数');
     $('autoSelectAll').hidden = monitoring;
     set('autoDialogStart',pending ? record.status === 'failed' ? '重试未完成项' : '从保存点继续' : '开始全自动');
     if(monitoring){
@@ -7808,7 +7848,8 @@ function openFullAuto(){
     $('autoDialogError').hidden = true;
     autoSetup = false;
     autoProblemsOnly = false;
-    $('autoConcurrency').value = String(generationConcurrency(project.autoProduction?.concurrency ?? (usesChenyuVideo() ? CHENYU_CONCURRENCY : 3)));
+    $('autoConcurrency').value = String(generationConcurrency(project.autoProduction?.concurrency ?? (usesChenyuVideo() ? 5 : 3)));
+    $('autoVideoConcurrency').value = String(videoConcurrency());
     $('fullAutoDialog').showModal();
     renderFullAutoDialog();
     $('autoProgressScroll').scrollTop = 0;
@@ -7822,6 +7863,12 @@ async function startFullAutoFromDialog(){
     try {
         checkFullAutoSetup(episodeIds);
         const concurrency = generationConcurrency(value('autoConcurrency'));
+        const provider = apiVideoProvider();
+        if(provider){
+            const settings = withVideoLimit(config,provider,value('autoVideoConcurrency'));
+            store(prefix+'workflows',settings);
+            config = settings;
+        }
         await run(()=>runFullAuto(episodeIds,concurrency));
     } catch(error){
         set('autoDialogError',error.message);
@@ -7857,28 +7904,34 @@ async function runProductionQueue(id){
     $('pauseBatch').hidden = false; $('pauseBatch').disabled = false;
     storeRun({status:'running',error:''});
     try {
-        for(const [index,item] of record.items.entries()){
-            if(pauseBatch) break;
-            if(item.status === 'done') continue;
+        const pending = record.items.map((item,index)=>({item,index})).filter(({item})=>item.status !== 'done');
+        const result = await runVideoBatch(pending,async ({item,index})=>{
             const episode = project.episodes.find(ep=>ep.id === item.episodeId);
             const segment = episode.segments.find(seg=>seg.id === item.segmentId);
-            try {
-                const currentBasis = segmentBasis(segment);
-                if(item.basis !== currentBasis) throw new Error('本段原文、参数或参考发生变化，请停用该队列后重新选择。');
-                storeItem(index,{status:'running',error:''});
-                if(segment.task || segment.requestKey || videoNeedsWork(segment)){
-                    activeEpisode = episode.id; activeSegment = segment.id; promptEditing = ''; segmentFilter = 'all';
-                    renderEpisodeBar(); renderSegments();
-                    if(!segment.task && !segment.requestKey && (!segment.prompt || promptChanged(segment))) await writePrompt();
-                    if(pauseBatch){ storeItem(index,{status:'pending'}); break; }
-                    await generateVideo();
-                }
-                storeItem(index,{status:'done'});
-            } catch(error){
+            const failed = error=>{
                 storeItem(index,{status:'failed',error:error.message});
-                storeRun({status:'failed',error:episode.title+' · '+segment.title+' · '+error.message});
-                throw new Error(record.error);
-            }
+                throw new Error(episode.title+' · '+segment.title+' · '+error.message);
+            };
+            try {
+                if(item.basis !== segmentBasis(segment)) throw new Error('本段原文、参数或参考发生变化，请停用该队列后重新选择。');
+                storeItem(index,{status:'running',error:''});
+                if(!segment.task && !segment.requestKey && !videoNeedsWork(segment)){
+                    storeItem(index,{status:'done'});
+                    return null;
+                }
+                activeEpisode = episode.id; activeSegment = segment.id; promptEditing = ''; segmentFilter = 'all';
+                renderEpisodeBar(); renderSegments();
+                if(!segment.task && !segment.requestKey && (!segment.prompt || promptChanged(segment))) await writePrompt();
+                if(pauseBatch){ storeItem(index,{status:'pending'}); return null; }
+                const completion = generateVideo(selectedSegment(),episode.id)
+                    .then(()=>storeItem(index,{status:'done'}),failed);
+                return {completion};
+            } catch(error){ failed(error); }
+        },{stopOnError:true});
+        if(result.failures.length){
+            const error = result.failures[0].error;
+            storeRun({status:'failed',error:error.message});
+            throw error;
         }
         const total = record.items.filter(item=>item.status === 'done').length;
         storeRun({status:total === record.items.length ? 'done' : 'paused'});
