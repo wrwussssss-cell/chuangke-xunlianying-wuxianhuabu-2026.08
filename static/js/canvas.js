@@ -11757,7 +11757,7 @@ async function runVideoNode(nodeId, opts={}){
     const refs = imageRefsOnly(mediaRefs);
     const videoRefs = videoRefsOnly(mediaRefs);
     const audioRefs = audioRefsOnly(mediaRefs);
-    if(chenyu && (refs.length > 5 || videoRefs.length || audioRefs.length || manualUrl)){
+    if(chenyu && (refs.length > 8 || videoRefs.length || audioRefs.length || manualUrl)){
         const error = tr('canvas.chenyuInputContract');
         if(opts.cascade) throw new Error(error);
         alert(error);

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>H3 视频提示词</title>
+  <script src="/static/js/theme.js?v=2026.12.12.1"></script>
+  <link rel="stylesheet" href="/static/css/h3-prompt-writer.css?v=2026.12.12.1">
+  <script defer src="/static/js/h3-prompt-writer.js?v=2026.12.12.1"></script>
+</head>
+<body>
+  <main class="studio">
+    <header class="page-head">
+      <div><div class="eyebrow">MINIMAX H3</div><h1>视频提示词</h1>
+      <p>从一句构想开始，编排镜头，生成可直接发送到画布的提示词。</p></div>
+      <div class="actions"><button id="manage-projects" type="button" hidden>← 项目管理</button><a class="button" target="_blank" rel="noopener" href="/static/video-library.html?v=2026.12.12.1">视频归档 <span aria-hidden="true">↗</span></a></div>
+    </header>
+
+    <section id="project-home">
+      <form id="quick-start" class="panel start-panel">
+        <label for="idea">你想拍什么？</label>
+        <textarea id="idea" rows="3" maxlength="6000" placeholder="例如，拍一条 30 秒的香水广告。水珠沿瓶身滑落，花瓣在逆光里飘起，最后定格在瓶身。"></textarea>
+        <div class="quick-controls">
+          <label>创作类型<select id="quick-purpose"></select></label>
+          <label>总时长（秒）<input id="quick-time" type="number" min="1" max="180" required value="15"></label>
+          <label>画幅<select id="quick-ratio"></select></label>
+          <button type="submit" class="primary" id="start">开始创作 →</button>
+        </div>
+      </form>
+      <section class="panel project-home" aria-labelledby="projects-title">
+      <header class="sequence-head">
+        <div><h2 id="projects-title">项目管理</h2><p id="project-count" class="hint"></p></div>
+        <div class="actions"><input id="project-search" type="search" placeholder="搜索项目名称或构想" aria-label="搜索项目"><button id="new-h3-project" class="primary" type="button" disabled>＋ 新建项目</button></div>
+      </header>
+      <p id="project-status" class="status" role="status">正在读取项目…</p>
+      <div id="project-list" class="project-grid"></div>
+      </section>
+    </section>
+
+    <section id="project-editor" hidden aria-labelledby="project-title-label">
+      <header class="panel project-context">
+        <label id="project-title-label">项目名称<input id="project-title" maxlength="100" autocomplete="off"></label>
+        <div class="actions"><button id="retry-archive" type="button" hidden>重试存档</button><button id="project-runs" type="button">生成记录</button></div>
+      </header>
+      <div class="desk">
+      <section class="panel brief-panel" aria-labelledby="brief-title">
+        <h2 id="brief-title">创作构想</h2>
+        <label class="visually-hidden" for="brief">输入想拍的内容</label>
+        <textarea id="brief" rows="8" maxlength="6000" placeholder="说说你想拍什么。可加入时间、人物动作、原句对白和镜头要求。" disabled></textarea>
+        <div class="brief-foot"><button class="subtle" id="example" type="button" disabled>填入示例</button><button class="subtle" id="expand" type="button">AI 扩写</button><span id="brief-count">0 / 6000</span></div>
+
+        <div class="settings output-settings">
+          <label>总时长（秒）<input id="total-duration" type="number" min="1" max="180" step="1" list="duration-presets" disabled></label>
+          <datalist id="duration-presets"><option value="8"><option value="15"><option value="30"><option value="45"><option value="60"></datalist>
+          <label>视频段数<select id="clip-count"><option value="">自动规划</option></select></label>
+          <label>创作类型<select id="purpose" disabled></select></label>
+          <label>画幅<select id="ratio" disabled><option>9:16</option><option>16:9</option><option>1:1</option><option>4:3</option><option>3:4</option><option>21:9</option></select></label>
+        </div>
+        <p class="hint timing-note">每段视频最多 15 秒，可包含多个镜头。</p>
+        <section class="api-choice" aria-labelledby="api-title">
+          <div class="api-head"><h3 id="api-title">文字生成 API</h3><a href="/static/api-settings.html?v=2026.12.12.1" target="_blank" rel="noopener">管理 API ↗</a></div>
+          <div class="settings">
+            <label>API 平台<select id="provider" disabled></select></label>
+            <label>文字模型<select id="model" disabled></select></label>
+          </div>
+          <p id="model-note" class="hint" role="status" hidden></p>
+        </section>
+        <div class="settings output-settings">
+          <label>视觉风格<input id="style" maxlength="120" list="style-options" placeholder="跟随构想"><datalist id="style-options"><option>真人写实</option><option>电影胶片</option><option>3D 动画</option><option>二维手绘</option><option>极简棚拍</option></datalist></label>
+
+        </div>
+        <div class="reference-head"><h3>参考图 <span class="hint">可选</span></h3><button id="upload" type="button" disabled>上传图片</button></div>
+        <input id="files" type="file" accept=".png,.jpg,.jpeg,.webp,.gif" multiple hidden>
+        <div id="vision-panel" hidden>
+          <label>识图模型<select id="vision"></select></label>
+          <button id="describe" type="button">识别参考图</button>
+        </div>
+        <div id="refs" class="references"></div>
+        <details class="shared-instructions">
+          <summary>全局写作要求</summary>
+          <label class="visually-hidden" for="instructions">全局写作要求</label>
+          <textarea id="instructions" rows="3" maxlength="1800" placeholder="例如：全程固定机位，保留原句对白，不配音乐。" disabled></textarea>
+        </details>
+      </section>
+
+      <section class="panel sequence-panel" aria-labelledby="sequence-title">
+        <header class="sequence-head">
+          <div><h2 id="sequence-title">分段提示词</h2><p class="hint" id="sequence-count"></p></div>
+          <div class="actions"><button id="add" type="button" disabled>＋ 加一段</button><button id="copy-all" type="button" disabled>复制全部</button><button id="export" type="button" disabled>导出 TXT</button></div>
+        </header>
+        <nav class="timeline" id="timeline" aria-label="提示词时间线"></nav>
+        <div class="sequence-controls">
+          <button id="plan" type="button">AI 规划分镜</button>
+          <button id="generate" class="primary" type="button" disabled>生成提示词</button>
+          <button id="stop" type="button" hidden>当前段完成后停止</button>
+          <button id="send-all" type="button">全部发送到画布</button>
+          <span id="save-status" class="hint" role="status"></span>
+        </div>
+        <p id="status" class="status" role="status" aria-live="polite"></p>
+        <a id="open-canvas" class="button" target="_blank" rel="noopener" hidden>打开已创建的画布 ↗</a>
+        <div class="plan-empty" id="plan-empty" hidden>
+          <h3>先看分镜，或直接生成</h3>
+          <p>「AI 规划分镜」会列出每段时长、动作和结束画面，方便逐段调整。「一键生成提示词」会接着写完全部段落。</p>
+        </div>
+        <div class="segments" id="segments"></div>
+      </section>
+      </div>
+    </section>
+  </main>
+  <dialog id="expanded-dialog">
+    <form method="dialog"><h2>扩写建议</h2><textarea id="expanded-text" rows="10" maxlength="6000"></textarea>
+      <div class="actions"><button value="cancel">保留原文</button><button value="apply" class="primary">采用扩写</button></div>
+    </form>
+  </dialog>
+  <dialog id="new-project-dialog">
+    <form id="new-project-form">
+      <h2>新建 H3 项目</h2>
+      <label>项目名称<input id="new-project-title" maxlength="100" required placeholder="例如：夏日咖啡广告"></label>
+      <p id="new-project-status" class="status" role="status"></p>
+      <div class="actions"><button id="new-project-cancel" type="button">取消</button><button id="new-project-submit" class="primary" type="submit">创建项目</button></div>
+    </form>
+  </dialog>
+  <dialog id="runs-dialog" class="run-dialog" aria-labelledby="runs-title">
+    <div class="sequence-head"><div><h2 id="runs-title">生成记录</h2><p id="run-status" class="hint" role="status"></p></div><button id="close-runs" type="button">关闭</button></div>
+    <div id="run-list" class="run-list"></div>
+    <section id="run-preview" hidden>
+      <h3 id="run-preview-title"></h3>
+      <p id="run-meta" class="hint"></p>
+      <textarea id="run-text" rows="11" readonly aria-label="存档提示词"></textarea>
+      <div class="actions"><button id="copy-run" type="button">复制存档提示词</button><button id="duplicate-run" type="button">另存为新项目</button></div>
+    </section>
+  </dialog>
+  <dialog id="revise-dialog">
+    <form id="revise-form">
+      <h2 id="revise-title">修改本段</h2>
+      <label for="revise-text">修改意见</label>
+      <textarea id="revise-text" maxlength="1000" rows="4" required placeholder="例如：把最后的推镜改为固定机位，其余动作和对白保留。"></textarea>
+      <div class="actions"><button id="revise-cancel" type="button">取消</button><button type="submit" class="primary">改写本段</button></div>
+    </form>
+  </dialog>
+  <template id="segment-template">
+    <article class="segment">
+      <header class="segment-head"><div class="segment-id"></div><input class="shot-title" maxlength="60" aria-label="分镜标题"><span class="segment-range"></span>
+        <label class="duration">时长 <input type="number" min="1" max="15" step="1"><span>秒</span></label>
+        <button class="remove" type="button">移除</button></header>
+      <label class="direction">动作、镜头与对白<textarea rows="3" maxlength="1000" placeholder="例如，镜头沿瓶身下移，跟随水珠滑向瓶底。"></textarea></label>
+      <label>结束画面<input class="end-state" maxlength="450" placeholder="下一段将从这里衔接"></label>
+      <div class="shot-refs hint"></div>
+      <label class="prompt-label">H3 提示词<textarea rows="10" maxlength="18000" placeholder="生成后可在这里直接编辑。"></textarea></label>
+      <p class="segment-warning" hidden></p>
+      <div class="actions segment-actions"><button class="generate-one" type="button">生成本段</button><button class="revise" type="button">对话改写</button><button class="copy" type="button">复制本段</button><button type="button" class="send">发送本段到画布</button></div>
+    </article>
+  </template>
+</body>
+</html>

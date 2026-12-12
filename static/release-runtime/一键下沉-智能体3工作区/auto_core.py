@@ -145,6 +145,7 @@ class GenerationEngine:
         self.index: Dict[str, str] = self.store.read("job_index", {})
         self.routes: Dict[str, Dict[str, Any]] = self.store.read("routes", {})
         self._mock_tasks: set = set()
+        self._real_poll_tasks: Dict[str, asyncio.Task] = {}
 
     # ---------- 持久化 ----------
     def save_jobs(self) -> None:
@@ -218,7 +219,7 @@ class GenerationEngine:
                      "credentialConfigured": True if provider_kind == "comfyui" else self._credential_configured(provider_id),
                      "costStatus": "local" if provider_kind == "comfyui" else "unknown"})
         if is_chenyu_video(purpose, caps):
-            caps.update(maxReferenceImages=5, durationSec=None, supportsAudio=False)
+            caps.update(minReferenceImages=0, maxReferenceImages=8, durationSec=None, supportsAudio=False)
         # 参考版工作包：双参考图模型不支持时必须在预检阶段就能拦住
         if provider_kind == "api" and model_id and re.search(r"(single|one[-_]?ref|no[-_]?ref)", model_id, re.I):
             caps["maxReferenceImages"] = 0
@@ -534,7 +535,7 @@ class GenerationEngine:
                 live["updatedAt"] = now_ms()
                 self.save_jobs()
             if poll_url:
-                asyncio.create_task(self._poll_real(job_id, poll_url))
+                self._start_real_poll(job_id, poll_url)
             else:
                 # 视频接口同步返回，直接按回执落盘
                 result = receipt.get("result") or {}
@@ -710,6 +711,7 @@ class GenerationEngine:
         kind = original_route.get("providerKind") or job["route"]["providerKind"]
         purpose = job["purpose"]
         provider_id = str(original_route.get("providerId") or "")
+        chenyu = is_chenyu_video(purpose, original_route)
         jimeng = re.search(r"jimeng|即梦|dreamina", provider_id, re.I) is not None
         async with canvas_client(timeout=25) as client:
             body: Dict[str, Any] = {}
@@ -720,7 +722,7 @@ class GenerationEngine:
                 body = self._json_or_empty(r)
                 state = str(body.get("status") or "")
                 result = body.get("result") or {}
-            elif is_chenyu_video(purpose, original_route):
+            elif chenyu:
                 r = await client.get(f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{ext}")
                 body = self._json_or_empty(r)
                 if r.status_code >= 400:
@@ -760,6 +762,9 @@ class GenerationEngine:
             accessible_media = [m for m in media if m.get("accessible")]
         with LOCK:
             live = self.jobs[job_id]
+            if chenyu and state in ("queued", "running") and live["status"] in TERMINAL:
+                return deep(live)
+            self._record_progress(live, body)
             if state in ("failed", "error"):
                 live["status"] = "failed"
                 live["error"] = {"code": "UPSTREAM_FAILED",
@@ -774,6 +779,9 @@ class GenerationEngine:
                 live["resultMedia"] = accessible_media
                 live["retrieved"] = True
                 live["error"] = None
+            elif chenyu and state in ("queued", "running"):
+                live["status"] = "running"
+                live["recoveryNote"] = "原任务仍在生成，已恢复进度查询。"
             else:
                 live["status"] = "restorable"
                 live["recoveryNote"] = ("原任务已完成，但媒体地址不可访问，暂不标成功。" if state == "succeeded"
@@ -788,9 +796,12 @@ class GenerationEngine:
             live.setdefault("timeline", []).append({"at": now_ms(), "status": live["status"],
                                                     "note": "按原线路与回执查询真实状态"})
             self.save_jobs()
+            if chenyu and state in ("queued", "running"):
+                self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{ext}")
         message = ("已按原线路取回，媒体可访问。" if live["status"] == "succeeded" else
                    live.get("recoveryNote") or "原任务尚未完成，未提交新任务。")
-        return {"jobId": job_id, "status": live["status"], "resultMedia": deep(live.get("resultMedia") or []),
+        return {"jobId": job_id, "status": live["status"], "progress": deep(live.get("progress")),
+                "error": deep(live.get("error")), "resultMedia": deep(live.get("resultMedia") or []),
                 "originalRoute": deep(original_route), "externalJobId": ext, "queryResult": state,
                 "mediaChecks": checks, "message": message}
 
@@ -903,6 +914,25 @@ class GenerationEngine:
                                 "modelId": route.get("modelId"), "receivedAt": now_ms(),
                                 "request": payload, "result": body})
 
+    @staticmethod
+    def _record_progress(job, body):
+        progress = body.get("progress")
+        if isinstance(progress, dict) and progress:
+            job["progress"] = {**(job.get("progress") or {}), **progress}
+
+    def _start_real_poll(self, job_id: str, url: str) -> None:
+        current = self._real_poll_tasks.get(job_id)
+        if current and not current.done():
+            return
+        task = asyncio.create_task(self._poll_real(job_id, url))
+        self._real_poll_tasks[job_id] = task
+
+        def clear(finished):
+            if self._real_poll_tasks.get(job_id) is finished:
+                self._real_poll_tasks.pop(job_id, None)
+
+        task.add_done_callback(clear)
+
     async def _poll_real(self, job_id: str, url: str) -> None:
         import httpx
         for _ in range(450):
@@ -926,6 +956,7 @@ class GenerationEngine:
                 live = self.jobs.get(job_id)
                 if not live or live["status"] in TERMINAL:
                     return
+                self._record_progress(live, body)
                 if state == "succeeded":
                     if media:
                         live["resultMedia"] = media

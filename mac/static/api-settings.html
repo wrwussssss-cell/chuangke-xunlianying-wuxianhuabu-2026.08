@@ -16,12 +16,12 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.10.19.1.1793752526"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.10.19.1.1793752526"></script>
-    <script src="/static/js/theme.js?v=2026.10.19.1.1793752526"></script>
-    <script src="/static/js/i18n.js?v=2026.10.19.1.1793752526"></script>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.10.19.1.1793752526">
-    <link rel="stylesheet" href="/static/css/api-settings.css?v=2026.10.19.1.1793755520">
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.11.22.3.1795279629"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.11.22.3.1795279631"></script>
+    <script src="/static/js/theme.js?v=2026.11.22.3.1795279612"></script>
+    <script src="/static/js/i18n.js?v=2026.11.22.3.1796101310"></script>
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.11.22.3.1795279585">
+    <link rel="stylesheet" href="/static/css/api-settings.css?v=2026.11.22.3.1796101310">
 </head>
 <body>
     <div class="page">
@@ -279,7 +279,8 @@
                                         <option value="gemini" data-i18n="api.protocolGemini">Gemini 协议</option>
                                         <option value="kie">Kie.ai</option>
                                         <option value="volcengine">方舟/Ark 任务协议</option>
-                                        <option value="runninghub">RunningHub OpenAPI</option>
+                                        <option value="chenyu">晨羽工作流</option>
+                                    <option value="runninghub">RunningHub OpenAPI</option>
                                         <option value="jimeng">即梦 CLI</option>
                                         <option value="codex">OpenAI Codex CLI</option>
                                         <option value="gemini-cli">Antigravity CLI</option>
@@ -396,6 +397,23 @@
                         </section>
                 </div>
             </main>
+                <main id="trainingCampContent" class="content" hidden>
+                    <div class="content-head">
+                        <div>
+                            <div class="editor-title" data-i18n="api.trainingCampName">训练营内部端口</div>
+                            <div class="editor-sub" data-i18n="api.recommendTrainingCampSummary">T8 训练营共享额度，按月限量。支持 1K 文生图和图生图。</div>
+                        </div>
+                        <span class="recommend-badge" data-i18n="api.trainingCampFixed">T8 · 固定线路</span>
+                    </div>
+                    <section class="block">
+                        <div class="block-head">
+                            <div>
+                                <div id="trainingCampStatus" class="block-title" role="status"></div>
+                                <div class="block-desc" data-i18n="api.trainingCampManaged">内置地址和 Key，由训练营统一管理。</div>
+                            </div>
+                        </div>
+                    </section>
+                </main>
                 <main id="recommendContent" class="content recommend-content" hidden>
                     <div class="content-head">
                         <div>
@@ -578,6 +596,6 @@
         </div>
     </div>
 
-    <script src="/static/js/api-settings.js?v=2026.10.19.1.1793755520"></script>
+    <script src="/static/js/api-settings.js?v=2026.11.22.3.1796101310"></script>
 </body>
 </html>

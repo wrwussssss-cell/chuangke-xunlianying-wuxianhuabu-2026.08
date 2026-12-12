@@ -1,5 +1,5 @@
 (function(){
-    const VERSION = '2026.07.04.rec-ui.1';
+    const VERSION = '2026.12.01.training-camp-t8';
     const scripts = [
         '/static/js/i18n-core.js',
         '/static/js/i18n/common.js',

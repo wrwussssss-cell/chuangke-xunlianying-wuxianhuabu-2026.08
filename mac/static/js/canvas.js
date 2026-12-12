@@ -733,7 +733,7 @@ function sanitizeImageNodeProviderModel(node){
 }
 function videoApiProviders(){
     const providers = (apiProviders.length ? apiProviders : defaultApiProviders())
-        .filter(p => p.id !== 'modelscope' && p.enabled !== false && (p.video_models || []).length);
+        .filter(p => p.id !== 'modelscope' && p.enabled !== false && ((p.video_models || []).length || Object.keys(p.t8_video_catalog || {}).length));
     return providers.length ? providers : defaultApiProviders();
 }
 function resolveVideoProviderId(id){
@@ -742,12 +742,15 @@ function resolveVideoProviderId(id){
 }
 function videoProviderOptions(selectedId){
     const selected = resolveVideoProviderId(selectedId);
-    return videoApiProviders().map(provider => `<option value="${escapeHtml(provider.id)}" ${provider.id === selected ? 'selected' : ''}>${escapeHtml(provider.name || provider.id)}</option>`).join('');
+    return videoApiProviders().map(provider => `<option value="${escapeHtml(provider.id)}" ${provider.id === selected ? 'selected' : ''}>${escapeHtml(provider.id === 't8' ? tr('canvas.t8Video') : provider.name || provider.id)}</option>`).join('');
 }
 function providerVideoModels(providerId){
     // 不走 providerById（会 fallback 到第一个 provider，造成串台），直接查精确匹配
     const provider = apiProviders.find(p => p.id === providerId);
-    return uniqueModels(provider?.video_models || []);
+    return uniqueModels([...Object.keys(provider?.t8_video_catalog || {}), ...(provider?.video_models || [])]);
+}
+function isChenyuH3Workflow(providerId, model){
+    return providerId === 'chenyu' && model === 'wf_0a3b216ca3f3d0874eac';
 }
 function sanitizeVideoNodeProviderModel(node){
     if(!node || node.type !== 'video') return;
@@ -763,6 +766,50 @@ function videoModelOptions(selectedModel, providerId){
     }
     const selected = selectedModel || models[0];
     return uniqueModels([selected, ...models]).filter(Boolean).map(model => `<option value="${escapeHtml(model)}" ${model === selected ? 'selected' : ''}>${escapeHtml(model)}</option>`).join('');
+}
+const T8_MODE_LABELS = {t2v:'canvas.t8Text', i2v:'canvas.t8Frames', multi:'canvas.t8References'};
+function t8VideoCatalog(providerId){
+    return apiProviders.find(provider => provider.id === providerId)?.t8_video_catalog || {};
+}
+function t8VideoFamily(model){
+    return model.replace(/-(t2v|i2v|multi)$/, '');
+}
+function t8VideoModelLabel(family){
+    if(family === 'MiniMax-H3') return 'MiniMax H3';
+    return family.replace(/^seedance-/, 'Seedance ').replace(/-(\w+)/g, (_, part) => {
+        if(part === 'global') return ' · ' + tr('canvas.t8Global');
+        return ' ' + part[0].toUpperCase() + part.slice(1);
+    });
+}
+function t8VideoMode(node){
+    if(node.model === 'MiniMax-H3') return Object.hasOwn(T8_MODE_LABELS, node.t8H3Mode) ? node.t8H3Mode : 't2v';
+    return node.model.match(/-(t2v|i2v|multi)$/)?.[1] || 't2v';
+}
+function t8VideoControls(node, providerId=node.apiProvider){
+    const model = t8VideoCatalog(providerId)[node.model];
+    if(!model) return null;
+    const mode = t8VideoMode(node);
+    return node.model === 'MiniMax-H3' ? model[mode] || model.t2v : model;
+}
+function sanitizeT8VideoSettings(node, settings){
+    const duration = Number(node.duration || 5);
+    node.duration = duration === -1 && settings.auto_duration ? -1
+        : Math.min(settings.max_duration, Math.max(4, Number.isFinite(duration) && duration !== -1 ? Math.round(duration) : 5));
+    if(!settings.ratios.includes(node.aspectRatio)) node.aspectRatio = settings.ratios[0];
+    if(!settings.resolutions.includes(node.resolution)) node.resolution = settings.resolutions[0];
+}
+function t8VideoFamilyOptions(node){
+    const catalog = t8VideoCatalog(node.apiProvider);
+    const families = uniqueModels(providerVideoModels(node.apiProvider).map(model => catalog[model] ? t8VideoFamily(model) : model));
+    const selected = catalog[node.model] ? t8VideoFamily(node.model) : node.model;
+    return families.map(family => {
+        const label = catalog[family] || family.startsWith('seedance-') && catalog[family + '-t2v']
+            ? t8VideoModelLabel(family) : family;
+        return `<option value="${escapeHtml(family)}" ${family === selected ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+    }).join('');
+}
+function t8SelectOptions(values, selected){
+    return values.map(value => `<option value="${escapeHtml(value)}" ${value === selected ? 'selected' : ''}>${escapeHtml(value === 'adaptive' ? tr('canvas.t8Adaptive') : value)}</option>`).join('');
 }
 function allImageModels(providerId){
     const providerModels = providerImageModels(providerId || managedProviderId);
@@ -2523,10 +2570,6 @@ function addPromptNode(point){
     const p = point || defaultPoint(0, 0);
     return addNode({id:uid('prompt'), type:'prompt', x:p.x, y:p.y, text:''});
 }
-function addNoteNode(point){
-    const p = point || defaultPoint(40, 0);
-    return addNode({id:uid('note'), type:'note', x:p.x, y:p.y, text:''});
-}
 function addLoopNode(point){
     const p = point || defaultPoint(40, 0);
     return addNode({
@@ -3622,7 +3665,6 @@ function createLinkedNode(type){
 function createNodeByType(type, point){
     if(type === 'image') return addImageNode(point);
     if(type === 'prompt') return addPromptNode(point);
-    if(type === 'note') return addNoteNode(point);
     if(type === 'loop') return addLoopNode(point);
     if(type === 'group') return addGroupNode(point);
     if(type === 'llm') return addLLMNode(point);
@@ -3641,7 +3683,6 @@ function menuAdd(type){
     closeCreateMenu();
     if(type === 'image') addImageNode(menuPoint);
     if(type === 'prompt') addPromptNode(menuPoint);
-    if(type === 'note') addNoteNode(menuPoint);
     if(type === 'loop') addLoopNode(menuPoint);
     if(type === 'llm') addLLMNode(menuPoint);
     if(type === 'generator') addGeneratorNode(menuPoint);
@@ -3832,7 +3873,7 @@ function applyManualVideoUrlToCanvasRef(node, ref, manualUrl){
     node.manualVideoUrls = [manualUrl];
     if(ref?.url) node.tempShLinks = [...(node.tempShLinks || []), {source:ref.url, url:manualUrl, manual:true}];
 }
-async function setCanvasManualVideoUrl(nodeId){
+async function setCanvasManualVideoUrl(nodeId, videoOnly=false){
     const node = nodes.find(n => n.id === nodeId);
     if(!node) return '';
     const refs = orderedSources(node, generatorSources(node)).flatMap(src => src.refs || [])
@@ -3840,7 +3881,9 @@ async function setCanvasManualVideoUrl(nodeId){
     const firstLocal = refs.find(ref => ref?.url && !isRemoteVideoReferenceUrl(ref.url));
     const firstAny = firstLocal || refs[0] || null;
     const current = manualVideoUrlForNode(node) || currentCanvasMediaLinks(node)[0] || (firstAny ? tempShUploadedUrlForNode(node, firstAny.url) : '');
-    const value = prompt('输入媒体网址 / 火山素材 URI', isRemoteVideoReferenceUrl(current) ? current : '');
+    const validUrl = videoOnly ? url => /^https?:\/\//i.test(url) : isRemoteVideoReferenceUrl;
+    const initial = videoOnly ? manualVideoUrlForNode(node) : current;
+    const value = prompt(videoOnly ? tr('canvas.t8EnterVideoUrl') : '输入媒体网址 / 火山素材 URI', validUrl(initial) ? initial : '');
     if(value === null) return '';
     const url = String(value || '').trim();
     if(!url){
@@ -3850,11 +3893,11 @@ async function setCanvasManualVideoUrl(nodeId){
         showErrorModal('已清除手动网址。', '输入网址');
         return '';
     }
-    if(!isRemoteVideoReferenceUrl(url)){
-        showErrorModal('请输入 http/https 媒体网址或 asset:// 火山素材 URI', '输入网址');
+    if(!validUrl(url)){
+        showErrorModal(videoOnly ? tr('canvas.t8EnterVideoUrl') : '请输入 http/https 媒体网址或 asset:// 火山素材 URI', '输入网址');
         return '';
     }
-    applyManualVideoUrlToCanvasRef(node, firstAny, url);
+    applyManualVideoUrlToCanvasRef(node, videoOnly ? null : firstAny, url);
     refreshNodes([node.id, firstAny?.nodeId].filter(Boolean));
     scheduleSave();
     showErrorModal('已设置视频网址。', '输入网址');
@@ -6172,7 +6215,7 @@ function renderNode(node){
         if(node.type === 'output') openOutputNodeMenu(node.id, e.clientX, e.clientY);
         else openGeneratorNodeMenu(node.id, e.clientX, e.clientY);
     };
-    const title = node.type === 'image' ? 'Image' : node.type === 'prompt' ? 'Prompt' : node.type === 'note' ? 'Note 注释' : node.type === 'loop' ? tr('canvas.loopNode') : node.type === 'promptGroup' ? 'Prompts' : node.type === 'group' ? 'Group' : node.type === 'output' ? 'Output' : node.type === 'llm' ? 'LLM' : node.type === 'comfy' ? 'ComfyUI' : node.type === 'ltxDirector' ? tr('canvas.ltxDirector') : node.type === 'rh' ? 'RunningHub' : node.type === 'minimax' ? 'MiniMax H3' : node.type === 'midjourney' ? 'Midjourney' : node.type === 'msgen' ? tr('canvas.modelscopeGenerate') : node.type === 'video' ? tr('canvas.videoGenerateNode') : tr('canvas.apiGenerate');
+    const title = node.type === 'image' ? 'Image' : node.type === 'prompt' ? 'Prompt' : node.type === 'loop' ? tr('canvas.loopNode') : node.type === 'promptGroup' ? 'Prompts' : node.type === 'group' ? 'Group' : node.type === 'output' ? 'Output' : node.type === 'llm' ? 'LLM' : node.type === 'comfy' ? 'ComfyUI' : node.type === 'ltxDirector' ? tr('canvas.ltxDirector') : node.type === 'rh' ? 'RunningHub' : node.type === 'minimax' ? 'MiniMax H3' : node.type === 'midjourney' ? 'Midjourney' : node.type === 'msgen' ? tr('canvas.modelscopeGenerate') : node.type === 'video' ? tr('canvas.videoGenerateNode') : tr('canvas.apiGenerate');
     const displayTitle = node.type === 'image' && node.url ? nodeTitleForMedia(node) : title;
     // 失败徽章只在一键运行模式中显示，单节点失败已通过 alert 提示
     const showStatus = ['generator','midjourney','msgen','comfy','ltxDirector','llm','video','rh','minimax'].includes(node.type) && node.runStatus
@@ -6289,15 +6332,6 @@ function renderNode(node){
             refreshPromptCounter(body, node.text);
             scheduleSave();
             scheduleGeneratorInputSync();
-        };
-    }
-    if(node.type === 'note') {
-        body.innerHTML = `<div class="note-editor"><div class="note-hint">可在这里记录角色、镜头、修改意见或其他备注</div><textarea class="note-text" placeholder="写下你的注释…">${escapeHtml(node.text || '')}</textarea></div>`;
-        const textarea = body.querySelector('.note-text');
-        bindScrollableText(textarea);
-        textarea.oninput = e => {
-            node.text = e.target.value;
-            scheduleSave();
         };
     }
     if(node.type === 'loop') body.appendChild(renderLoopBody(node));
@@ -6544,7 +6578,6 @@ function refreshOutputNodeContent(node){
 function defaultNodeSize(type){
     if(type === 'image') return {w:260, h:336};
     if(type === 'prompt') return {w:310, h:0};
-    if(type === 'note') return {w:300, h:220};
     if(type === 'loop') return {w:336, h:0};
     if(type === 'llm') return {w:420, h:590};
     if(type === 'generator') return {w:380, h:0};
@@ -8744,30 +8777,55 @@ function renderVideoBody(node){
     const promptInputs = ordered.filter(src => src.prompt && !src.refs?.length);
     sanitizeVideoNodeProviderModel(node);
     node.model = node.model || 'veo3-fast';
+    const t8 = t8VideoControls(node);
+    const t8Mode = t8 ? t8VideoMode(node) : '';
+    const t8H3 = t8 && node.model === 'MiniMax-H3';
+    const t8Multi = t8Mode === 'multi';
+    const manualUrl = manualVideoUrlForNode(node);
+    if(t8) sanitizeT8VideoSettings(node, t8);
+    const t8Hint = !t8 ? '' : t8Mode === 'multi'
+        ? trf('canvas.t8ReferenceHint', {images:t8.limits[0], videos:t8.limits[1], audios:t8.limits[2]})
+        : tr(t8Mode === 'i2v' ? 'canvas.t8FrameHint' : 'canvas.t8TextHint');
     wrap.innerHTML = `
+        <p class="video-input-contract text-[11px] text-slate-500 mb-2" role="status" hidden>${escapeHtml(t8 ? t8Hint : tr('canvas.chenyuInputContract'))}</p>
         <div class="prompt-list mb-3"></div>
-        <div class="video-input-head">
+        <div class="video-input-head" ${t8Mode === 't2v' && !mediaInputs.length && !manualUrl ? 'style="display:none"' : ''}>
             <div class="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Media</div>
-            <div class="video-input-actions">
+            <div class="video-input-actions" ${t8 && !t8Multi ? 'style="display:none"' : ''}>
                 <button type="button" class="tool-btn" data-video-manual-url title="手动输入视频 URL"><i data-lucide="link" class="w-4 h-4"></i><span>输入网址</span></button>
-                <button type="button" class="tool-btn" data-video-temp-sh ${node.tempShUploading ? 'disabled' : ''} title="上传当前输入视频到云端直链"><i data-lucide="upload-cloud" class="w-4 h-4"></i><span>${node.tempShUploading ? '上传中...' : '上传云端'}</span></button>
+                ${!t8 ? `<button type="button" class="tool-btn" data-video-temp-sh ${node.tempShUploading ? 'disabled' : ''} title="上传当前输入视频到云端直链"><i data-lucide="upload-cloud" class="w-4 h-4"></i><span>${node.tempShUploading ? '上传中...' : '上传云端'}</span></button>` : '' }
             </div>
         </div>
-        <div class="input-list video-img-list"></div>
+        <div class="input-list video-img-list" ${t8Mode === 't2v' && !mediaInputs.length ? 'style="display:none"' : ''}></div>
+        ${t8 && manualUrl ? `<div class="video-input-actions mb-2">
+            <span class="text-[11px]">${escapeHtml(tr('canvas.t8VideoUrl'))}</span>
+            <button type="button" class="tool-btn" data-t8-remove-url>${escapeHtml(tr('canvas.clear'))}</button>
+        </div>` : ''}
         <div class="gen-settings">
             <div class="gen-settings-row">
                 <select class="select-lite video-provider" style="flex:1">${videoProviderOptions(node.apiProvider)}</select>
-                <select class="select-lite video-model" style="flex:2">${videoModelOptions(node.model, node.apiProvider)}</select>
+                <select class="select-lite video-model" style="flex:2">${node.apiProvider === 't8' ? t8VideoFamilyOptions(node) : videoModelOptions(node.model, node.apiProvider)}</select>
             </div>
+            ${t8 ? `<div class="gen-settings-row">
+                <label class="field" style="flex:1">
+                    <div class="setting-title">${escapeHtml(tr('canvas.t8Mode'))}</div>
+                    <select class="select-lite video-t8-mode">
+                        ${Object.entries(T8_MODE_LABELS).map(([mode, label]) => `<option value="${mode}" ${mode === t8Mode ? 'selected' : ''}>${escapeHtml(tr(label))}</option>`).join('')}
+                    </select>
+                </label>
+            </div>` : ''}
             <div class="gen-settings-row">
                 <label class="field" style="flex:1">
                     <div class="setting-title">${tr('canvas.videoDuration')}</div>
-                    <input class="setting-input video-duration" type="number" min="1" max="60" step="1" value="${Number(node.duration || 5)}">
+                    ${t8 ? `<select class="select-lite video-duration compact-select">
+                        ${t8.auto_duration ? `<option value="-1">${escapeHtml(tr('canvas.t8Adaptive'))}</option>` : ''}
+                        ${Array.from({length:t8.max_duration - 3}, (_, i) => `<option value="${i + 4}">${i + 4}</option>`).join('')}
+                    </select>` : `<input class="setting-input video-duration" type="number" min="1" max="60" step="1" value="${Number(node.duration || 5)}">`}
                 </label>
                 <label class="field" style="flex:1">
                     <div class="setting-title">${tr('canvas.videoAspect')}</div>
                     <select class="select-lite video-aspect compact-select">
-                        <option value="16:9">16:9</option>
+                        ${t8 ? t8SelectOptions(t8.ratios, node.aspectRatio) : `<option value="16:9">16:9</option>
                         <option value="9:16">9:16</option>
                         <option value="1:1">1:1</option>
                         <option value="4:3">4:3</option>
@@ -8775,21 +8833,23 @@ function renderVideoBody(node){
                         <option value="21:9">21:9</option>
                         <option value="9:21">9:21</option>
                         <option value="keep_ratio">keep</option>
-                        <option value="adaptive">adapt</option>
+                        <option value="adaptive">adapt</option>`}
                     </select>
                 </label>
                 <label class="field" style="flex:1">
                     <div class="setting-title">${tr('canvas.videoResolution')}</div>
                     <select class="select-lite video-resolution compact-select">
-                        <option value="">Auto</option>
+                        ${t8 ? t8SelectOptions(t8.resolutions, node.resolution) : `<option value="">Auto</option>
                         <option value="480p">480p</option>
                         <option value="720p">720p</option>
                         <option value="1080p">1080p</option>
-                        <option value="780P">780P</option>
+                        <option value="780P">780P</option>`}
                     </select>
                 </label>
             </div>
-            <div class="gen-settings-row" style="flex-wrap:wrap">
+            ${t8 ? (t8H3 ? '' : `<div class="gen-settings-row">
+                <button type="button" class="setting-check ${node.t8GenerateAudio !== false ? 'active' : ''}" data-video-toggle="t8GenerateAudio"><span class="check-dot"></span>${tr('canvas.videoGenerateAudio')}</button>
+            </div>`) : `<div class="gen-settings-row" style="flex-wrap:wrap">
                 <button type="button" class="setting-check ${node.enhancePrompt ? 'active' : ''}" data-video-toggle="enhancePrompt"><span class="check-dot"></span>${tr('canvas.videoEnhancePrompt')}</button>
                 <button type="button" class="setting-check ${node.enableUpsample ? 'active' : ''}" data-video-toggle="enableUpsample"><span class="check-dot"></span>${tr('canvas.videoUpsample')}</button>
                 <button type="button" class="setting-check ${node.watermark ? 'active' : ''}" data-video-toggle="watermark"><span class="check-dot"></span>${tr('canvas.videoWatermark')}</button>
@@ -8797,7 +8857,7 @@ function renderVideoBody(node){
                 <button type="button" class="setting-check ${node.generateAudio ? 'active' : ''}" data-video-toggle="generateAudio"><span class="check-dot"></span>${tr('canvas.videoGenerateAudio')}</button>
                 <button type="button" class="setting-check ${node.multimodal ? 'active' : ''}" data-video-toggle="multimodal"><span class="check-dot"></span>${tr('canvas.videoMultimodal')}</button>
                 <button type="button" class="setting-check ${node.useFrameRoles ? 'active' : ''}" data-video-toggle="useFrameRoles"><span class="check-dot"></span>${tr('canvas.videoFirstLastFrames')}</button>
-            </div>
+            </div>`}
         </div>
         <div class="gen-run-row">
             <button class="gen-btn ${node.running ? 'running' : ''}" ${node.running ? 'disabled' : ''}><i data-lucide="clapperboard" class="w-4 h-4"></i>${node.running ? tr('canvas.generating') : tr('canvas.videoGenerate')}</button>
@@ -8810,25 +8870,55 @@ function renderVideoBody(node){
     const durationSelect = wrap.querySelector('.video-duration');
     const aspectSelect = wrap.querySelector('.video-aspect');
     const resolutionSelect = wrap.querySelector('.video-resolution');
+    const inputContract = wrap.querySelector('.video-input-contract');
+    const list = wrap.querySelector('.video-img-list');
+    const updateInputContract = () => {
+        inputContract.hidden = !t8 && !isChenyuH3Workflow(node.apiProvider, node.model);
+        renderVideoImageInputs(list, node, mediaInputs);
+    };
     providerSelect.value = node.apiProvider;
     durationSelect.value = String(node.duration || 5);
     aspectSelect.value = node.aspectRatio || '16:9';
     resolutionSelect.value = node.resolution || '';
-    [providerSelect, modelSelect, durationSelect, aspectSelect, resolutionSelect].forEach(input => {
+    const modeSelect = wrap.querySelector('.video-t8-mode');
+    [providerSelect, modelSelect, durationSelect, aspectSelect, resolutionSelect, modeSelect].filter(Boolean).forEach(input => {
         input.onmousedown = e => e.stopPropagation();
         input.onclick = e => e.stopPropagation();
     });
+    const saveVideoControls = () => { render(); scheduleSave(); };
     providerSelect.onchange = e => {
         e.stopPropagation();
+        const previousProvider = node.apiProvider;
         node.apiProvider = e.target.value;
         const models = providerVideoModels(node.apiProvider);
         if(!models.includes(node.model)) node.model = models[0] || node.model;
-        modelSelect.innerHTML = videoModelOptions(node.model, node.apiProvider);
-        scheduleSave();
+        if(previousProvider === 't8' && node.apiProvider !== 't8'){
+            if(node.duration === -1) node.duration = 5;
+            if(['768p', '2k', '4k', 'native1080p', 'native4k'].includes(node.resolution)) node.resolution = '';
+            if(['2:3', '3:2'].includes(node.aspectRatio)) node.aspectRatio = '16:9';
+        }
+        saveVideoControls();
     };
-    modelSelect.onchange = e => { e.stopPropagation(); node.model = e.target.value; scheduleSave(); };
-    durationSelect.oninput = e => { e.stopPropagation(); node.duration = Math.max(1, Math.min(60, Number(e.target.value || 5))); scheduleSave(); };
-    durationSelect.onblur = e => { e.target.value = String(Math.max(1, Math.min(60, Number(node.duration || 5)))); };
+    modelSelect.onchange = e => {
+        e.stopPropagation();
+        const choice = e.target.value;
+        const candidate = choice + '-' + (t8Mode || 't2v');
+        node.model = t8VideoCatalog(node.apiProvider)[candidate] ? candidate : choice;
+        saveVideoControls();
+    };
+    if(modeSelect){
+        modeSelect.onchange = e => {
+            if(t8H3) node.t8H3Mode = e.target.value;
+            else node.model = t8VideoFamily(node.model) + '-' + e.target.value;
+            saveVideoControls();
+        };
+    }
+    if(t8){
+        durationSelect.onchange = e => { node.duration = Number(e.target.value); scheduleSave(); };
+    } else {
+        durationSelect.oninput = e => { e.stopPropagation(); node.duration = Math.max(1, Math.min(60, Number(e.target.value || 5))); scheduleSave(); };
+        durationSelect.onblur = e => { e.target.value = String(Math.max(1, Math.min(60, Number(node.duration || 5)))); };
+    }
     aspectSelect.onchange = e => { e.stopPropagation(); node.aspectRatio = e.target.value; scheduleSave(); };
     resolutionSelect.onchange = e => { e.stopPropagation(); node.resolution = e.target.value; scheduleSave(); };
     wrap.querySelectorAll('[data-video-toggle]').forEach(btn => {
@@ -8836,7 +8926,7 @@ function renderVideoBody(node){
         btn.onclick = e => {
             e.stopPropagation();
             const field = btn.dataset.videoToggle;
-            node[field] = !node[field];
+            node[field] = field === 't8GenerateAudio' ? node[field] === false : !node[field];
             if(field === 'multimodal' && node.multimodal) node.useFrameRoles = false;
             if(field === 'useFrameRoles' && node.useFrameRoles) node.multimodal = false;
             render();
@@ -8859,14 +8949,22 @@ function renderVideoBody(node){
         btn.onclick = async e => {
             e.stopPropagation();
             try {
-                await setCanvasManualVideoUrl(node.id);
+                await setCanvasManualVideoUrl(node.id, Boolean(t8));
             } catch(err) {
                 showErrorModal(err.message || '设置视频网址失败', '输入网址');
             }
         };
     });
-    const list = wrap.querySelector('.video-img-list');
-    renderVideoImageInputs(list, node, mediaInputs);
+    const removeUrl = wrap.querySelector('[data-t8-remove-url]');
+    if(removeUrl){
+        removeUrl.onmousedown = e => e.stopPropagation();
+        removeUrl.onclick = e => {
+            e.stopPropagation();
+            clearManualVideoUrlForNode(node);
+            saveVideoControls();
+        };
+    }
+    updateInputContract();
     renderPromptPreview(wrap.querySelector('.prompt-list'), promptInputs);
     wrap.querySelector('.gen-btn').onclick = e => { e.stopPropagation(); runCanvasGenerate(node.id); };
     bindCascadeButtons(wrap, node.id);
@@ -9476,6 +9574,10 @@ function renderImageInputList(list, node, imageInputs, emptyText=null){
 }
 function renderVideoImageInputs(list, node, imageInputs){
     if(!list) return;
+    const t8 = t8VideoControls(node);
+    const useFrameRoles = t8 ? t8VideoMode(node) === 'i2v'
+        : node.useFrameRoles && !isChenyuH3Workflow(node.apiProvider, node.model);
+    const counts = {image:0, video:0, audio:0};
     list.innerHTML = imageInputs.length ? '' : `<div class="text-[11px] text-gray-300 py-2">${tr('canvas.groupEmpty')}</div>`;
     imageInputs.forEach((src, i) => {
         const item = document.createElement('div');
@@ -9483,7 +9585,15 @@ function renderVideoImageInputs(list, node, imageInputs){
         item.draggable = true;
         item.dataset.sourceId = src.id;
         const kind = mediaKindForRef(src.refs?.[0] || {url:src.preview || ''});
-        const frameLabel = kind === 'image' && node.useFrameRoles && i === 0 ? tr('canvas.videoRoleFirstFrame') : kind === 'image' && node.useFrameRoles && i === 1 ? tr('canvas.videoRoleLastFrame') : '';
+        const number = t8 ? (counts[kind] || 0) + 1 : i + 1;
+        if(t8) (src.refs || []).forEach(ref => {
+            const refKind = mediaKindForRef(ref);
+            if(ref.url && refKind in counts) counts[refKind]++;
+        });
+        const endNumber = t8 ? Math.max(counts[kind] || 0, number) : number;
+        const frameLabels = [tr('canvas.videoRoleFirstFrame'), tr('canvas.videoRoleLastFrame')];
+        const frameLabel = kind === 'image' && useFrameRoles
+            ? frameLabels.slice(number - 1, endNumber).join(' / ') : '';
         const previewHtml = kind === 'video'
             ? canvasVideoPreviewHtml(src.preview || src.refs?.[0]?.url || '', 256)
             : kind === 'audio'
@@ -9491,7 +9601,8 @@ function renderVideoImageInputs(list, node, imageInputs){
             : src.preview && !isMissingAssetUrl(src.preview)
             ? canvasPreviewImgHtml(src.preview, 256)
             : (src.preview ? missingAssetHtml(src.preview, true) : '<i data-lucide="image" class="w-6 h-6 text-slate-400"></i>');
-        const typeLabel = kind === 'audio' ? `音频${i + 1}` : kind === 'video' ? `视频${i + 1}` : `图${i + 1}`;
+        const indexLabel = endNumber === number ? number : `${number}–${endNumber}`;
+        const typeLabel = (kind === 'audio' ? '音频' : kind === 'video' ? '视频' : '图') + indexLabel;
         item.innerHTML = `
             <div class="video-input-thumb">
                 <span class="input-index">${i + 1}</span>
@@ -11633,15 +11744,49 @@ async function runVideoNode(nodeId, opts={}){
     if(!node || (node.running && !opts.cascade)) return;
     const cascadeTargetId = cascadeTargetIdFromOptions(opts);
     const sources = orderedSources(node, generatorSources(node));
+    const providerId = resolveVideoProviderId(node.apiProvider || 'comfly');
+    const chenyu = isChenyuH3Workflow(providerId, node.model);
+    const t8 = t8VideoControls(node, providerId);
+    const t8Mode = t8 ? t8VideoMode(node) : '';
+    const manualUrl = manualVideoUrlForNode(node);
+    if(t8) sanitizeT8VideoSettings(node, t8);
     const prompt = sources.map(s => s.prompt).filter(Boolean).join('\n\n');
     const allRefs = sources.flatMap(s => s.refs || []);
-    const mediaRefs = applyUploadedUrlToRefs((allRefs || []).filter(ref => ['image','video','audio'].includes(mediaKindForRef(ref))), node);
+    const inputs = allRefs.filter(ref => ref?.url && ['image','video','audio'].includes(mediaKindForRef(ref)));
+    const mediaRefs = t8 ? inputs : applyUploadedUrlToRefs(inputs, node);
     const refs = imageRefsOnly(mediaRefs);
     const videoRefs = videoRefsOnly(mediaRefs);
     const audioRefs = audioRefsOnly(mediaRefs);
-    if(node.useFrameRoles && refs[0]) refs[0] = {...refs[0], role:'first_frame'};
-    if(node.useFrameRoles && refs[1]) refs[1] = {...refs[1], role:'last_frame'};
-    if(!prompt){ alert(tr('canvas.videoNeedsPrompt')); return; }
+    if(chenyu && (refs.length > 8 || videoRefs.length || audioRefs.length || manualUrl)){
+        const error = tr('canvas.chenyuInputContract');
+        if(opts.cascade) throw new Error(error);
+        alert(error);
+        return;
+    }
+    if(t8){
+        const counts = [refs.length, videoRefs.length + Number(Boolean(manualUrl)), audioRefs.length];
+        const valid = t8Mode === 't2v' ? !counts.some(Boolean)
+            : t8Mode === 'i2v' ? counts[0] >= 1 && counts[0] <= 2 && !counts[1] && !counts[2]
+            : counts.some(Boolean) && counts.every((count, i) => count <= t8.limits[i]);
+        if(!valid){
+            const error = t8Mode === 'multi'
+                ? trf('canvas.t8ReferenceHint', {images:t8.limits[0], videos:t8.limits[1], audios:t8.limits[2]})
+                : tr(t8Mode === 'i2v' ? 'canvas.t8FrameHint' : 'canvas.t8TextHint');
+            if(opts.cascade) throw new Error(error);
+            showErrorModal(error, tr('canvas.videoFailed'));
+            return;
+        }
+    }
+    if(!prompt.trim() && !(t8Mode === 'i2v' && node.model !== 'MiniMax-H3')){
+        const error = tr('canvas.videoNeedsPrompt');
+        if((chenyu || t8) && opts.cascade) throw new Error(error);
+        alert(error);
+        return;
+    }
+    if(t8Mode === 'i2v' || (!t8 && node.useFrameRoles && !chenyu)){
+        if(refs[0]) refs[0] = {...refs[0], role:'first_frame'};
+        if(refs[1]) refs[1] = {...refs[1], role:'last_frame'};
+    }
     let out = outputForNode(node, 460);
     const pendingId = uid('p');
     const run = runSnapshot(node, prompt, refs);
@@ -11654,21 +11799,21 @@ async function runVideoNode(nodeId, opts={}){
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({
                 prompt,
-                provider_id:resolveVideoProviderId(node.apiProvider || 'comfly'),
+                provider_id:providerId,
                 model:node.model || 'veo3-fast',
                 duration:Number(node.duration || 5),
                 aspect_ratio:node.aspectRatio || '16:9',
                 resolution:node.resolution || '',
                 images:refs,
-                videos:manualVideoUrlForNode(node)
-                    ? [manualVideoUrlForNode(node)]
-                    : videoRefs.map(ref => tempShUploadedUrlForNode(node, ref.url)),
+                videos:t8 ? [...videoRefs.map(ref => ref.url), ...[manualUrl].filter(Boolean)]
+                    : manualUrl ? [manualUrl] : videoRefs.map(ref => tempShUploadedUrlForNode(node, ref.url)),
                 audios:audioRefs.map(ref => ref.url).filter(Boolean),
                 enhance_prompt:Boolean(node.enhancePrompt),
                 enable_upsample:Boolean(node.enableUpsample),
                 watermark:Boolean(node.watermark),
                 camerafixed:Boolean(node.cameraFixed),
-                generate_audio:Boolean(node.generateAudio),
+                generate_audio:t8 ? node.t8GenerateAudio !== false : Boolean(node.generateAudio),
+                ...(t8 ? {t8_mode:t8Mode} : {}),
                 multimodal:Boolean(node.multimodal)
             })
         }, {cascadeTargetId}).then(async r => { if(!r.ok) throw new Error(await responseErrorMessage(r, tr('canvas.videoFailed'))); return r.json(); });
@@ -11696,6 +11841,7 @@ async function runVideoNode(nodeId, opts={}){
         }
         node.runStatus = 'failed'; node.runError = err.message || String(err);
         refreshRunNodes(node, out);
+        if(chenyu) scheduleSave();
         if(opts.cascade) throw err;
         alert(err.message || tr('canvas.videoFailed'));
     } finally {
@@ -13373,6 +13519,7 @@ function runTaskLabel(run){
 function requestMetaFromResult(result={}){
     return {
         task_id: result.task_id || result.raw?.task_id || result.raw?.data?.task_id || (Array.isArray(result.raw?.data) ? result.raw.data[0]?.task_id : '') || '',
+        revision_id: result.revision_id || '',
         request_id: result.request_id || result.id || result.raw?.id || '',
         provider_id: result.provider_id || result.params?.provider_id || '',
         backend: result.backend || '',
@@ -13452,6 +13599,7 @@ function renderCanvasLog(){
             date,
             `${langIsEn() ? 'outputs' : '输出'} ${(log.outputs || []).length}`,
             idText ? `ID ${idText}` : '',
+            req.revision_id ? `${langIsEn() ? 'Revision' : '版本'} ${req.revision_id}` : '',
             backendText,
         ].filter(Boolean);
         return `<div class="log-item ${log.status === 'failed' ? 'failed' : ''}">

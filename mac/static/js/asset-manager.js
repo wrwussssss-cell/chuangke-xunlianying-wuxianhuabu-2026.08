@@ -701,7 +701,7 @@ function assetKindLabel(item){
     return '图片';
 }
 // 缩略图走服务端缩放代理（/api/media-preview），把大原图降到 ~256px 再传给浏览器。素材多时滚动只解码小图，
-// 不再因为加载/解码整张原图而卡。仅对本地 /output、/assets 的图片/视频生效，其它地址原样返回。
+// 对本地文件和自定义存储目录使用统一的预览接口。
 function assetPreviewUrl(url, w=256){
     const raw = String(url || '');
     if(!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return raw;
@@ -709,8 +709,8 @@ function assetPreviewUrl(url, w=256){
     if(/^https?:\/\//i.test(raw)){
         try { path = new URL(raw).pathname; } catch(e) { return raw; }
     }
-    if(!(path.startsWith('/output/') || path.startsWith('/assets/'))) return raw;
-    if(!/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|mp4|webm|mov|m4v|mkv)(\?|#|$)/i.test(path)) return raw;
+    if(!/^\/(?:output|assets|api\/storage-files)\//.test(path)) return raw;
+    if(!/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|mp4|webm|mov|m4v|avi|mkv)(\?|#|$)/i.test(path)) return raw;
     const width = Math.max(64, Math.min(2048, Math.round(Number(w) || 256)));
     return `/api/media-preview?w=${width}&url=${encodeURIComponent(path)}`;
 }
@@ -1362,11 +1362,280 @@ async function loadAll(){
     render();
     setStatus('准备就绪');
 }
+
+const skillManager = document.getElementById('skillManager');
+const skillForm = document.getElementById('skillForm');
+const skillList = document.getElementById('skillList');
+const skillCount = document.getElementById('skillCount');
+const skillSearch = document.getElementById('skillSearch');
+const skillName = document.getElementById('skillName');
+const skillDescription = document.getElementById('skillDescription');
+const skillContent = document.getElementById('skillContent');
+const skillFile = document.getElementById('skillFile');
+const skillArchiveFile = document.getElementById('skillArchiveFile');
+const skillArchiveName = document.getElementById('skillArchiveName');
+const skillSaveButton = document.getElementById('saveSkillBtn');
+const skillDownloadArchive = document.getElementById('downloadSkillArchiveBtn');
+const skillRemoveArchive = document.getElementById('removeSkillArchiveBtn');
+const skillMaxArchiveSize = 100 * 1024 * 1024;
+const skillArchivePattern = /\.(zip|7z|rar)$/i;
+let skills = [];
+let selectedSkill = null;
+let pendingSkillArchive = null;
+let removedSkillArchive = false;
+let skillsLoaded = false;
+let skillRequestPending = false;
+
+function renderSkillList(){
+    const query = skillSearch.value.trim().toLowerCase();
+    const matches = skills.filter(skill => [skill.name, skill.description, skill.content]
+        .some(value => (value || '').toLowerCase().includes(query)));
+    skillCount.textContent = query ? matches.length + ' / ' + skills.length + ' 个技能' : skills.length + ' 个技能';
+    if(!matches.length){
+        const empty = document.createElement('p');
+        empty.className = 'skill-empty';
+        empty.textContent = skills.length ? '没有匹配的技能。' : '还没有技能。';
+        skillList.replaceChildren(empty);
+        return;
+    }
+    skillList.replaceChildren(...matches.map(skill => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'skill-row';
+        row.setAttribute('aria-pressed', String(selectedSkill?.id === skill.id));
+        const name = document.createElement('strong');
+        name.textContent = skill.name;
+        row.append(name);
+        if(skill.description){
+            const description = document.createElement('span');
+            description.className = 'skill-row-description';
+            description.textContent = skill.description;
+            row.append(description);
+        }
+        row.addEventListener('click', () => {
+            if(selectedSkill?.id !== skill.id && canReplaceSkill()) showSkill(skill);
+        });
+        return row;
+    }));
+}
+
+function renderSkillArchive(){
+    const savedArchive = !removedSkillArchive && selectedSkill?.archive_name;
+    const name = pendingSkillArchive?.name || savedArchive;
+    skillArchiveName.textContent = name || '未添加压缩包';
+    skillArchiveName.title = name || '';
+    skillDownloadArchive.hidden = !savedArchive || Boolean(pendingSkillArchive);
+    skillRemoveArchive.hidden = !name;
+}
+
+function showSkill(skill = null, draft = null){
+    selectedSkill = skill;
+    pendingSkillArchive = draft?.archive || null;
+    removedSkillArchive = false;
+    const value = draft || skill;
+    skillForm.hidden = !value;
+    document.getElementById('skillEditorEmpty').hidden = Boolean(value);
+    document.getElementById('skillEditorTitle').textContent = skill ? '技能详情' : '新建技能';
+    document.getElementById('deleteSkillBtn').hidden = !skill;
+    skillName.value = value?.name || '';
+    skillDescription.value = value?.description || '';
+    skillContent.value = value?.content || '';
+    renderSkillArchive();
+    renderSkillList();
+}
+
+function skillHasChanges(){
+    return skillName.value !== (selectedSkill?.name || '') ||
+        skillDescription.value !== (selectedSkill?.description || '') ||
+        skillContent.value !== (selectedSkill?.content || '') ||
+        Boolean(pendingSkillArchive) || removedSkillArchive;
+}
+
+function canReplaceSkill(){
+    return !skillRequestPending && (!skillHasChanges() || window.confirm('放弃尚未保存的修改？'));
+}
+
+async function runSkillRequest(action){
+    if(skillRequestPending) return;
+    skillRequestPending = true;
+    skillSaveButton.disabled = true;
+    try {
+        await action();
+    } catch(error) {
+        setStatus(error.message || '技能库操作失败');
+    } finally {
+        skillRequestPending = false;
+        skillSaveButton.disabled = false;
+    }
+}
+
+function loadSkills(){
+    return runSkillRequest(async () => {
+        const data = await apiJson('/api/skill-library');
+        skills = data.skills;
+        skillsLoaded = true;
+        if(selectedSkill && !skillHasChanges()){
+            showSkill(skills.find(skill => skill.id === selectedSkill.id));
+        } else {
+            renderSkillList();
+        }
+        setStatus('技能库已加载');
+    });
+}
+
+function validateSkillArchive(file){
+    if(!skillArchivePattern.test(file.name)) throw new Error('请选择 ZIP、7z 或 RAR 压缩包');
+    if(!file.size || file.size > skillMaxArchiveSize) throw new Error('请选择不超过 100 MB 的非空压缩包');
+}
+
+function skillMarkdownMetadata(content, key){
+    const header = content.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+    const property = header?.[1].match(new RegExp('^' + key + ':[ \\t]*(.*)((?:\\r?\\n[ \\t]+[^\\r\\n]+)*)', 'm'));
+    if(!property) return '';
+    const value = property[1].trim();
+    if(/^[>|][+-]?$/.test(value)){
+        const lines = property[2].trim().split(/\r?\n/).map(line => line.trim());
+        return lines.join(value.startsWith('>') ? ' ' : '\n');
+    }
+    return value.replace(/^(['"])(.*)\1$/, '$2');
+}
+
+skillSearch.addEventListener('input', renderSkillList);
+document.getElementById('newSkillBtn').addEventListener('click', () => {
+    if(!canReplaceSkill()) return;
+    showSkill(null, {});
+    skillName.focus();
+});
+document.getElementById('importSkillBtn').addEventListener('click', () => {
+    if(canReplaceSkill()) skillFile.click();
+});
+skillFile.addEventListener('change', async () => {
+    const file = skillFile.files[0];
+    skillFile.value = '';
+    if(!file || skillRequestPending) return;
+    try {
+        if(skillArchivePattern.test(file.name)){
+            validateSkillArchive(file);
+            showSkill(null, {name:file.name.replace(skillArchivePattern, '').slice(0, skillName.maxLength), archive:file});
+            setStatus('已选择压缩包，点击保存即可加入技能库');
+            skillDescription.focus();
+            return;
+        }
+        if(!/\.(md|markdown)$/i.test(file.name)) throw new Error('请选择 Markdown 或压缩包');
+        if(file.size > 4 * 1024 * 1024) throw new Error('Markdown 文件过大');
+        const content = await file.text();
+        if(!content.trim() || content.length > skillContent.maxLength) throw new Error('Markdown 正文为空或过长');
+        const title = skillMarkdownMetadata(content, 'name')
+            || content.match(/^#\s+(.+)$/m)?.[1]?.trim() || file.name.replace(/\.(md|markdown)$/i, '');
+        const description = skillMarkdownMetadata(content, 'description');
+        showSkill(null, {name:title.slice(0, skillName.maxLength), description:description.slice(0, skillDescription.maxLength), content});
+        setStatus('已读取 Markdown，点击保存即可加入技能库');
+        skillName.focus();
+    } catch(error) {
+        setStatus(error.message || '无法读取技能文件');
+    }
+});
+
+document.getElementById('attachSkillArchiveBtn').addEventListener('click', () => {
+    if(!skillRequestPending) skillArchiveFile.click();
+});
+skillArchiveFile.addEventListener('change', () => {
+    const file = skillArchiveFile.files[0];
+    skillArchiveFile.value = '';
+    if(!file || skillRequestPending) return;
+    try {
+        validateSkillArchive(file);
+        pendingSkillArchive = file;
+        removedSkillArchive = false;
+        renderSkillArchive();
+    } catch(error) {
+        setStatus(error.message || '无法读取压缩包');
+    }
+});
+skillRemoveArchive.addEventListener('click', () => {
+    if(skillRequestPending) return;
+    if(pendingSkillArchive) pendingSkillArchive = null;
+    else removedSkillArchive = Boolean(selectedSkill?.archive_name);
+    renderSkillArchive();
+});
+skillDownloadArchive.addEventListener('click', () => {
+    if(selectedSkill?.archive_name){
+        downloadUrl('/api/skill-library/' + encodeURIComponent(selectedSkill.id) + '/archive', selectedSkill.archive_name);
+    }
+});
+
+skillForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const name = skillName.value.trim();
+    const description = skillDescription.value.trim();
+    const content = skillContent.value;
+    if(!name || (!content.trim() && !pendingSkillArchive && (!selectedSkill?.archive_name || removedSkillArchive))){
+        setStatus('请填写技能名称，并填写正文或添加压缩包');
+        return;
+    }
+    runSkillRequest(async () => {
+        const id = selectedSkill?.id;
+        const archive = pendingSkillArchive;
+        const controls = [skillName, skillDescription, skillContent];
+        controls.forEach(control => { control.readOnly = true; });
+        try {
+            let saved;
+            if(archive){
+                const body = new FormData();
+                body.append('name', name);
+                body.append('description', description);
+                body.append('content', content);
+                body.append('archive', archive);
+                if(id) body.append('skill_id', id);
+                saved = await apiJson('/api/skill-library/upload', {method:'POST', body});
+            } else {
+                saved = await apiJson('/api/skill-library' + (id ? '/' + encodeURIComponent(id) : ''), {
+                    method:id ? 'PUT' : 'POST',
+                    headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({name, description, content, remove_archive:removedSkillArchive})
+                });
+            }
+            skills = [saved, ...skills.filter(skill => skill.id !== saved.id)];
+            skillSearch.value = '';
+            showSkill(saved);
+            setStatus('技能已保存');
+        } finally {
+            controls.forEach(control => { control.readOnly = false; });
+        }
+    });
+});
+document.getElementById('deleteSkillBtn').addEventListener('click', () => {
+    if(!selectedSkill || skillRequestPending || !window.confirm('删除这个技能及其压缩包？')) return;
+    runSkillRequest(async () => {
+        const id = selectedSkill.id;
+        await apiJson('/api/skill-library/' + encodeURIComponent(id), {method:'DELETE'});
+        skills = skills.filter(skill => skill.id !== id);
+        showSkill();
+        setStatus('已删除技能');
+    });
+});
+document.getElementById('copySkillBtn').addEventListener('click', async () => {
+    setStatus(await copyTextToClipboard(skillContent.value) ? '已复制技能正文' : '没有可复制的正文，或浏览器未允许复制');
+});
+document.getElementById('downloadSkillBtn').addEventListener('click', () => {
+    if(!skillContent.value.trim()){
+        setStatus('请填写技能正文');
+        return;
+    }
+    const url = URL.createObjectURL(new Blob([skillContent.value], {type:'text/markdown;charset=utf-8'}));
+    downloadUrl(url, 'SKILL.md');
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
 function render(){
     const scrollState = [...document.querySelectorAll('.nav-scroll,.content-scroll,.detail-scroll')]
         .map((el, index) => ({index, top:el.scrollTop, left:el.scrollLeft}));
     document.querySelectorAll('[data-tab]').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === activeTab));
-    if(activeTab === 'prompts') renderPromptManager();
+    root.hidden = activeTab === 'skills';
+    skillManager.hidden = !root.hidden;
+    if(activeTab === 'skills') {
+        if(!skillsLoaded) loadSkills();
+    } else if(activeTab === 'prompts') renderPromptManager();
     else if(activeTab === 'workflows') renderWorkflowManager();
     else if(activeTab === 'local') renderLocalManager();
     else if(activeTab === 'canvas-assets') renderCanvasAssetsManager();
@@ -1551,10 +1820,38 @@ function renderCanvasAssetDetail(item){
                     <div class="detail-meta"><span>来源节点</span><strong title="${escapeAttr(item.node_title || item.node_type || '')}">${escapeHtml(item.node_title || item.node_type || '节点')}</strong></div>
                     <div class="detail-meta"><span>节点类型</span><strong>${escapeHtml(item.node_type || '-')}</strong></div>
                 </div>
+                <div class="detail-caption-card canvas-asset-prompt-card">
+                    <div class="detail-caption-head">
+                        <strong>对应提示词</strong>
+                        <div class="detail-caption-actions">
+                            <button class="asset-btn primary" type="button" data-canvas-asset-prompt-save="${escapeAttr(item.id)}"><i data-lucide="save"></i><span>保存提示词</span></button>
+                        </div>
+                    </div>
+                    <textarea id="canvasAssetPromptEdit" class="detail-caption-textarea" placeholder="把生成或编辑这张图片时使用的提示词放在这里…">${escapeHtml(item.prompt || '')}</textarea>
+                    <div class="detail-caption-hint">提示词会和这张画布资产一起保存，方便以后查找和复用。</div>
+                </div>
                 <div class="detail-url">${escapeHtml(item.url || '')}</div>
             </div>
         </div>
     `;
+}
+async function saveCanvasAssetPrompt(id){
+    const item = findCanvasAssetItem(id);
+    if(!item) return;
+    const textarea = document.getElementById('canvasAssetPromptEdit');
+    const prompt = textarea ? textarea.value : (item.prompt || '');
+    try {
+        const data = await apiJson(`/api/canvas-assets/${encodeURIComponent(id)}/prompt`, {
+            method:'PATCH',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({prompt})
+        });
+        item.prompt = data.prompt || '';
+        setStatus('已保存这张图片的提示词');
+        refreshCanvasAssetSelectionOnly();
+    } catch(err){
+        setStatus(err.message || '保存提示词失败');
+    }
 }
 function refreshCanvasAssetSelectionOnly(){
     const count = selectedCanvasAssetIds.size;
@@ -1787,13 +2084,41 @@ function renderLocalUploadCard(item){
     const hasCaption = assetKind(item) === 'image' && String(item.caption || '').trim();
     return `<article class="asset-card ${item.id === selectedLocalUploadId ? 'active' : ''}" data-localup-card="${escapeAttr(item.id)}">
         <input class="asset-card-check" type="checkbox" data-localup-check="${escapeAttr(item.id)}" ${selectedLocalUploadIds.has(item.id) ? 'checked' : ''}>
-        <div class="asset-thumb">${assetThumb(item)}</div>
+        <div class="asset-thumb local-upload-thumb">${assetKind(item) === 'video'
+            ? `<img data-local-video-cover src="${escapeAttr(assetPreviewUrl(item.url, 256))}" alt="" loading="lazy" decoding="async">
+               <span class="local-video-play" aria-hidden="true"><i data-lucide="play"></i></span>`
+            : assetThumb(item)}</div>
         <div class="asset-card-body">
             <div class="asset-card-name" data-localup-rename="${escapeAttr(item.id)}" title="${escapeAttr(item.name || '')}">${escapeHtml(item.name || '本地素材')}</div>
             <div class="asset-card-meta">${escapeHtml(assetKindLabel(item))} · ${escapeHtml(formatFileSize(item.size))}${hasCaption ? ' · 有提示词' : ''}</div>
         </div>
     </article>`;
 }
+function renderLocalUploadVideo(item){
+    const poster = escapeAttr(assetPreviewUrl(item.url, 512));
+    return `<div class="detail-media detail-local-video">
+        <video data-local-video-player src="${escapeAttr(item.url)}" poster="${poster}" controls playsinline preload="metadata" aria-label="${escapeAttr(item.name || '视频预览')}"></video>
+        <div data-local-video-fallback hidden>
+            <img src="${poster}" alt="视频封面" loading="lazy">
+            <p>当前浏览器无法播放此视频，可下载原文件。</p>
+        </div>
+        <div class="detail-local-video-actions" data-local-video-actions>
+            <button class="asset-btn" type="button" data-localup-preview="${escapeAttr(item.id)}"><i data-lucide="maximize-2"></i><span>放大播放</span></button>
+        </div>
+    </div>`;
+}
+document.addEventListener('error', event => {
+    const target = event.target;
+    if(target.matches?.('[data-local-video-cover]')){
+        target.remove();
+    } else if(target.matches?.('[data-local-video-player]')){
+        target.hidden = true;
+        const panel = target.closest('.detail-local-video');
+        panel.querySelector('[data-local-video-fallback]').hidden = false;
+        panel.querySelector('[data-local-video-actions]').hidden = true;
+    }
+}, true);
+
 function renderLocalUploadDetail(item){
     if(!item) return `<div class="panel-head"><div class="panel-title"><strong>素材预览</strong><span>选择一个素材查看详情</span></div></div><div class="detail-scroll"><div class="detail-empty"><i data-lucide="image"></i><span>暂无可预览素材</span></div></div>`;
     const isImage = assetKind(item) === 'image';
@@ -1809,7 +2134,7 @@ function renderLocalUploadDetail(item){
             </div>
         </div>
         <div class="detail-scroll">
-            <div class="detail-media"><button class="detail-media-frame detail-media-zoomable" type="button" data-localup-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item)}</button></div>
+            ${assetKind(item) === 'video' ? renderLocalUploadVideo(item) : `<div class="detail-media"><button class="detail-media-frame detail-media-zoomable" type="button" data-localup-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item)}</button></div>`}
             <div class="detail-body">
                 <input class="detail-name-input" data-localup-inline-name="${escapeAttr(item.id)}" type="text" value="${escapeAttr(item.name || '本地素材')}" title="直接修改名称">
                 <div class="detail-meta-grid">
@@ -2352,6 +2677,7 @@ function renderAssetDetail(item){
         </div>
     `;
 }
+let importingPrompts = false;
 function renderPromptManager(){
     normalizePromptState();
     const libs = promptLibraries();
@@ -2399,6 +2725,7 @@ function renderPromptManager(){
                 </div>
             </div>
             <div class="content-scroll">
+                ${lib && !readonly ? `<button id="promptUploadDrop" class="asset-drop" type="button" data-prompt-upload><i data-lucide="upload"></i><span>拖入或点击上传提示词（TXT、Markdown）</span></button><input id="promptUploadInput" type="file" accept=".txt,.md,.markdown" multiple hidden>` : ''}
                 ${items.length ? `<div class="prompt-list">${items.map(item => renderPromptRow(item, readonly)).join('')}</div>` : `<div class="empty-state">${escapeHtml(promptEmptyText)}</div>`}
             </div>
         </section>
@@ -2496,7 +2823,7 @@ function renderPromptDetail(item, readonly){
             </div>
             <div class="detail-scroll">
                 <div class="inline-edit-form">
-                    <label class="inline-edit-field"><span>名称</span><input id="promptEditName" type="text" value="" placeholder="提示词名称"></label>
+                    <label class="inline-edit-field"><span>名称</span><input id="promptEditName" type="text" value="" placeholder="留空时取正文首行"></label>
                     <label class="inline-edit-field"><span>用途说明</span><textarea id="promptEditScene" placeholder="用途说明"></textarea></label>
                     <label class="inline-edit-field"><span>正向提示词</span><textarea id="promptEditPositive" placeholder="正向提示词"></textarea></label>
                     <label class="inline-edit-field"><span>负向提示词</span><textarea id="promptEditNegative" placeholder="负向提示词"></textarea></label>
@@ -3321,7 +3648,7 @@ async function handleClick(event){
     }
     const tabBtn = target.closest?.('[data-tab]');
     if(tabBtn){ activeTab = tabBtn.dataset.tab || 'assets'; selectedAssetIds.clear(); selectedWorkflowIds.clear(); selectedPromptIds.clear(); selectedLocalIds.clear(); selectedLocalUploadIds.clear(); selectedCanvasAssetIds.clear(); render(); return; }
-    if(target.closest?.('#refreshBtn')){ await loadAll(); return; }
+    if(target.closest?.('#refreshBtn')){ await (activeTab === 'skills' ? loadSkills() : loadAll()); return; }
     const assetPreview = target.closest?.('[data-asset-preview]');
     if(assetPreview){ showDetailPreview('asset', assetPreview.dataset.assetPreview || ''); return; }
     const canvasAssetPreview = target.closest?.('[data-canvas-asset-preview]');
@@ -3454,6 +3781,8 @@ async function handleClick(event){
     if(target.closest?.('[data-canvas-asset-delete-selected]')){ await deleteSelectedCanvasAssets(); return; }
     const canvasAssetDownload = target.closest?.('[data-canvas-asset-download]');
     if(canvasAssetDownload){ await downloadCanvasAssetItems([canvasAssetDownload.dataset.canvasAssetDownload || '']); return; }
+    const canvasAssetPromptSave = target.closest?.('[data-canvas-asset-prompt-save]');
+    if(canvasAssetPromptSave){ await saveCanvasAssetPrompt(canvasAssetPromptSave.dataset.canvasAssetPromptSave || ''); return; }
     const canvasAssetOpen = target.closest?.('[data-canvas-asset-open]');
     if(canvasAssetOpen){ const it = findCanvasAssetItem(canvasAssetOpen.dataset.canvasAssetOpen || ''); if(it?.url) window.open(it.url, '_blank', 'noopener'); return; }
     const canvasAssetCopy = target.closest?.('[data-canvas-asset-copy]');
@@ -3738,6 +4067,7 @@ async function handleClick(event){
     const promptEditSave = target.closest?.('[data-prompt-edit-save]');
     if(promptEditSave){ await savePromptEdit(promptEditSave.dataset.promptEditSave || ''); return; }
     if(target.closest?.('[data-prompt-create-save]')){ await savePromptCreate(); return; }
+    if(target.closest?.('[data-prompt-upload]')){ document.getElementById('promptUploadInput')?.click(); return; }
     if(target.closest?.('[data-prompt-edit-cancel]')){ promptEditMode = false; promptCreateMode = false; render(); return; }
     const promptEditStart = target.closest?.('[data-prompt-edit-start]');
     if(promptEditStart){ selectedPromptId = promptEditStart.dataset.promptEditStart || selectedPromptId; promptEditMode = true; promptCreateMode = false; pendingDeletePromptId = ''; render(); return; }
@@ -4530,17 +4860,59 @@ async function createPromptItem(){
     selectedPromptId = data.item?.id || selectedPromptId;
     render();
 }
+function promptTitle(positive){
+    return positive.trim().split(/\r?\n/u)[0].replace(/^#{1,6}\s*/u,'').trim().slice(0,100) || '提示词';
+}
+async function importPromptFiles(files){
+    const lib = activePromptLibrary();
+    if(!lib || lib.readonly || importingPrompts || !files.length) return;
+    const destination = activePromptCategory;
+    const category = destination === 'all' ? 'custom' : destination;
+    const failures = [];
+    let imported = 0, lastId = '';
+    importingPrompts = true;
+    setStatus('正在导入提示词…');
+    try {
+        for(const file of files){
+            try {
+                if(!/\.(txt|md|markdown)$/iu.test(file.name)) throw new Error('请选择 TXT 或 Markdown 文件');
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                let positive;
+                if(bytes[0] === 0xff && bytes[1] === 0xfe) positive = new TextDecoder('utf-16le').decode(bytes);
+                else if(bytes[0] === 0xfe && bytes[1] === 0xff) positive = new TextDecoder('utf-16be').decode(bytes);
+                else {
+                    try { positive = new TextDecoder('utf-8',{fatal:true}).decode(bytes); }
+                    catch { positive = new TextDecoder('gb18030',{fatal:true}).decode(bytes); }
+                }
+                if(!positive.trim() || positive.includes('\0')) throw new Error('文件没有可导入的正文');
+                const name = file.name.replace(/\.(txt|md|markdown)$/iu,'').trim() || promptTitle(positive);
+                const data = await apiJson('/api/prompt-libraries/items', {method:'POST', headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({library_id:lib.id, name, positive, category})});
+                promptLibrary = data.library || promptLibrary;
+                lastId = data.item?.id || lastId;
+                imported++;
+            } catch(err){ failures.push(`${file.name}（${err.message || '导入失败'}）`); }
+        }
+        if(activeTab === 'prompts' && !promptCreateMode && !promptEditMode){
+            if(activePromptLibrary()?.id === lib.id && activePromptCategory === destination) selectedPromptId = lastId || selectedPromptId;
+            render();
+        }
+        setStatus(`已导入 ${imported} 条提示词${failures.length ? '。失败：'+failures.join('、') : ''}`);
+    } finally { importingPrompts = false; }
+}
 async function savePromptCreate(){
     const lib = activePromptLibrary();
-    const name = document.getElementById('promptEditName')?.value || '';
+    const enteredName = document.getElementById('promptEditName')?.value.trim() || '';
     const scene = document.getElementById('promptEditScene')?.value || '';
     const positive = document.getElementById('promptEditPositive')?.value || '';
     const negative = document.getElementById('promptEditNegative')?.value || '';
     if(!lib) return;
-    if(!String(name || '').trim() || !String(positive || '').trim()){
-        setStatus('名称和正向提示词不能为空');
+    if(!positive.trim()){
+        setStatus('请填写正向提示词');
+        document.getElementById('promptEditPositive')?.focus();
         return;
     }
+    const name = enteredName || promptTitle(positive);
     const category = activePromptCategory === 'all' ? 'custom' : activePromptCategory;
     const data = await apiJson('/api/prompt-libraries/items', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({library_id:lib.id, name, positive, negative, category, scene})});
     promptLibrary = data.library || promptLibrary;
@@ -4567,15 +4939,17 @@ async function editPromptItem(id){
 async function savePromptEdit(id){
     const item = findPromptItem(id);
     const lib = activePromptLibrary();
-    const name = document.getElementById('promptEditName')?.value || '';
+    const enteredName = document.getElementById('promptEditName')?.value.trim() || '';
     const scene = document.getElementById('promptEditScene')?.value || '';
     const positive = document.getElementById('promptEditPositive')?.value || '';
     const negative = document.getElementById('promptEditNegative')?.value || '';
     if(!item || !lib) return;
-    if(!String(name || '').trim() || !String(positive || '').trim()){
-        setStatus('名称和正向提示词不能为空');
+    if(!positive.trim()){
+        setStatus('请填写正向提示词');
+        document.getElementById('promptEditPositive')?.focus();
         return;
     }
+    const name = enteredName || item.name || promptTitle(positive);
     const data = await apiJson(`/api/prompt-libraries/items/${encodeURIComponent(id)}`, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({library_id:lib.id, name, positive, negative, category:item.category || 'custom', scene})});
     promptLibrary = data.library || promptLibrary;
     selectedPromptId = id;
@@ -4749,21 +5123,28 @@ document.addEventListener('change', event => {
         localCaptionModel = event.target.value || '';
     }
 });
+root.addEventListener('change', event => {
+    if(event.target?.id !== 'promptUploadInput') return;
+    const files = [...event.target.files];
+    event.target.value = '';
+    importPromptFiles(files);
+});
 root.addEventListener('dragover', event => {
-    const drop = event.target.closest?.('#assetDrop, #localUploadDrop, #workflowDrop');
+    const drop = event.target.closest?.('#assetDrop, #localUploadDrop, #workflowDrop, #promptUploadDrop');
     if(!drop) return;
     event.preventDefault();
     drop.classList.add('drag-over');
 });
 root.addEventListener('dragleave', event => {
-    event.target.closest?.('#assetDrop, #localUploadDrop, #workflowDrop')?.classList.remove('drag-over');
+    event.target.closest?.('#assetDrop, #localUploadDrop, #workflowDrop, #promptUploadDrop')?.classList.remove('drag-over');
 });
 root.addEventListener('drop', event => {
-    const drop = event.target.closest?.('#assetDrop, #localUploadDrop, #workflowDrop');
+    const drop = event.target.closest?.('#assetDrop, #localUploadDrop, #workflowDrop, #promptUploadDrop');
     if(!drop) return;
     event.preventDefault();
     drop.classList.remove('drag-over');
-    if(drop.id === 'localUploadDrop') uploadLocalAssets(event.dataTransfer.files);
+    if(drop.id === 'promptUploadDrop') importPromptFiles([...event.dataTransfer.files]);
+    else if(drop.id === 'localUploadDrop') uploadLocalAssets(event.dataTransfer.files);
     else if(drop.id === 'workflowDrop') uploadWorkflowFiles(event.dataTransfer.files).catch(err => setStatus(err.message || '上传失败'));
     else uploadFiles(event.dataTransfer.files).catch(err => setStatus(err.message || '上传失败'));
 });
@@ -4788,7 +5169,7 @@ document.querySelectorAll('[data-tab]').forEach(btn => {
         render();
     });
 });
-refreshBtn?.addEventListener('click', () => loadAll().catch(err => setStatus(err.message || '加载失败')));
+refreshBtn?.addEventListener('click', () => (activeTab === 'skills' ? loadSkills() : loadAll()).catch(err => setStatus(err.message || '加载失败')));
 storageSettingsBtn?.addEventListener('click', () => openStorageSettings().catch(err => setStatus(err.message || '打开偏好设置失败')));
 window.addEventListener('message', event => {
     if(event.data?.type === 'studio-theme') window.StudioTheme?.apply?.(event.data.theme);

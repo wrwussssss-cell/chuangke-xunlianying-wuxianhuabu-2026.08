@@ -266,7 +266,7 @@
         "canvas.needPromptOrImage": { zh: "请先连接提示词或图片", en: "Connect a prompt or image first" },
         "canvas.needImage": { zh: "请先连接图片", en: "Connect an image first" },
         "canvas.videoNeedsPrompt": { zh: "请先连接提示词", en: "Connect a prompt first" },
-        "canvas.chenyuInputContract": { zh: "请连接提示词节点。可添加 0～5 张参考图，按画布顺序提交。晨羽 H3 此线路的媒体输入仅限图片。", en: "Connect a prompt node and optionally add up to five reference images in order. This Chenyu H3 route accepts images as its only media input." },
+        "canvas.chenyuInputContract": { zh: "请连接提示词节点。可添加 0～8 张参考图，按画布顺序提交。晨羽 H3 此线路的媒体输入仅限图片。", en: "Connect a prompt node and optionally add up to eight reference images in order. This Chenyu H3 route accepts images as its only media input." },
         "canvas.t8Video": { zh: "T8 视频", en: "T8 Video" },
         "canvas.t8Mode": { zh: "生成方式", en: "Generation mode" },
         "canvas.t8Text": { zh: "文生视频", en: "Text to video" },
