@@ -2347,6 +2347,7 @@ def check_update():
 
 UPDATE_DRAMA_RUNTIME_FILES = {
     "drama_integration.py",
+    "tela_runner.py",
     "一键下沉-智能体1工作区/drama_base.py",
     "一键下沉-智能体3工作区/auto_core.py",
     "一键下沉-智能体3工作区/auto_runs.py",
@@ -3324,6 +3325,7 @@ class CanvasVideoRequest(BaseModel):
     multimodal: bool = False
     trusted_asset: bool = False
     t8_mode: str = ""
+    tela_options: Optional[Dict[str, Any]] = None
 
 class TempShUploadRequest(BaseModel):
     url: str = ""
@@ -3517,6 +3519,27 @@ class CanvasAssetDownloadRequest(BaseModel):
     manifest: Optional[Dict[str, Any]] = None
     strict: bool = False
 
+class DramaDeliveryExportItem(BaseModel):
+    url: str = ""
+    subfolder: str = ""
+    name: str = ""
+    episode_title: str = ""
+    segment_label: str = ""
+    segment_title: str = ""
+    version: Optional[int] = None
+    adopted: bool = False
+
+class DramaDeliveryExportRequest(BaseModel):
+    project_title: str = ""
+    project_id: str = ""
+    scope_label: str = ""
+    items: List[DramaDeliveryExportItem] = []
+    manifest: Optional[Dict[str, Any]] = None
+    summary_text: str = ""
+
+class DramaDeliveryOpenFolderRequest(BaseModel):
+    folder: str = ""
+
 class CanvasWorkflowExportRequest(BaseModel):
     nodes: List[Dict[str, Any]] = []
     connections: List[Dict[str, Any]] = []
@@ -3617,6 +3640,7 @@ class DramaCharacterArchiveRequest(AssetLibraryAddRequest):
     project_id: str
     asset_id: str
     generation_id: str
+    version_id: str = ""
     episode: str
     version: int
 
@@ -17908,8 +17932,101 @@ async def generate_t8_video(payload, provider):
         raise HTTPException(502, f"T8 视频请求未完成{suffix}。") from exc
 
 
+_TELA_RUNNER = None
+_TELA_RUNNER_LOCK = Lock()
+
+def get_tela_runner():
+    global _TELA_RUNNER
+    import tela_runner as _tr
+    with _TELA_RUNNER_LOCK:
+        if _TELA_RUNNER is None or os.path.abspath(_TELA_RUNNER.runtime_dir) != os.path.abspath(RUNTIME_DIR):
+            _TELA_RUNNER = _tr.TelaRunner(RUNTIME_DIR, OUTPUT_OUTPUT_DIR, output_file_from_url)
+        else:
+            _TELA_RUNNER.assets_output_dir = os.path.abspath(OUTPUT_OUTPUT_DIR)
+        return _TELA_RUNNER
+
+@app.get("/api/tela/config")
+async def get_tela_config():
+    import tela_runner as _tr
+    runner = get_tela_runner()
+    cfg = runner.load_config()
+    scanned = await asyncio.to_thread(_tr.scan_models, cfg.get("models_dir", ""))
+    return {
+        "ok": True,
+        "config": cfg,
+        "models": scanned,
+        "model_names": _tr.TELA_MODEL_NAMES,
+        "size_tiers": _tr.SIZE_TIERS,
+    }
+
+@app.put("/api/tela/config")
+async def put_tela_config(payload: Dict[str, Any] = None):
+    import tela_runner as _tr
+    runner = get_tela_runner()
+    cfg = runner.save_config(payload or {})
+    scanned = await asyncio.to_thread(_tr.scan_models, cfg.get("models_dir", ""))
+    return {"ok": True, "config": cfg, "models": scanned}
+
+@app.post("/api/tela/preset/reset")
+async def reset_tela_preset():
+    import tela_runner as _tr
+    runner = get_tela_runner()
+    cfg = runner.reset_config_to_baseline()
+    scanned = await asyncio.to_thread(_tr.scan_models, cfg.get("models_dir", ""))
+    return {"ok": True, "config": cfg, "models": scanned}
+
+@app.post("/api/tela/doctor")
+async def run_tela_doctor(payload: Optional[Dict[str, Any]] = None):
+    runner = get_tela_runner()
+    report = await asyncio.to_thread(runner.doctor, payload if isinstance(payload, dict) and payload else None)
+    return report
+
+@app.get("/api/canvas-video/tela/{task_id}")
+async def canvas_tela_video_status(task_id: str):
+    runner = get_tela_runner()
+    job = runner.get_job(task_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="找不到对应的本机 Tela 任务。")
+    return job
+
+@app.post("/api/canvas-video/tela/{task_id}/cancel")
+async def canvas_tela_video_cancel(task_id: str):
+    runner = get_tela_runner()
+    job = runner.cancel_job(task_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="找不到对应的本机 Tela 任务。")
+    return job
+
 @app.post("/api/canvas-video")
 async def canvas_video(payload: CanvasVideoRequest):
+    if payload.provider_id == "tela":
+        runner = get_tela_runner()
+        try:
+            job = runner.submit_job(
+                prompt=payload.prompt,
+                model=payload.model,
+                duration=payload.duration,
+                aspect_ratio=payload.aspect_ratio,
+                images=[ref.model_dump() if hasattr(ref, "model_dump") else dict(ref) for ref in (payload.images or [])],
+                seed=payload.seed,
+                generate_audio=True if payload.generate_audio is None else bool(payload.generate_audio),
+                idempotency_key=payload.idempotency_key,
+                options=payload.tela_options,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.async_task:
+            return job
+        for _ in range(900):
+            status = runner.get_job(job["task_id"])
+            if not status:
+                raise HTTPException(status_code=404, detail="Tela 任务记录丢失。")
+            if status["status"] == "succeeded":
+                return {"task_id": status["task_id"], **status.get("result", {})}
+            if status["status"] in ("failed", "cancelled"):
+                raise HTTPException(status_code=502, detail=status.get("error") or "Tela 渲染失败。")
+            await asyncio.sleep(2)
+        raise HTTPException(status_code=504, detail=f"Tela 任务仍在运行，任务 ID：{job['task_id']}")
     if payload.provider_id == "chenyu":
         task = await submit_chenyu_video(payload)
         if payload.async_task:
@@ -18767,11 +18884,14 @@ def download_local_production_assets(payload: CanvasAssetDownloadRequest):
             missing_label = str(item.get("name") or url or "未知文件").strip()
             raise HTTPException(status_code=404, detail=f"交付中的本地媒体已不可用：{missing_label}")
         name = sanitize_export_filename(str(item.get("name") or ""), os.path.basename(path))
+        subfolder_parts = sanitize_delivery_subfolder(str(item.get("subfolder") or ""))
+        rel_dir = "/".join(subfolder_parts)
         stem, extension = os.path.splitext(name)
-        candidate = name
+        candidate = f"{rel_dir}/{name}" if rel_dir else name
         suffix = 2
         while candidate.casefold() in used_names:
-            candidate = f"{stem}-{suffix}{extension}"
+            numbered = f"{stem}-{suffix}{extension}"
+            candidate = f"{rel_dir}/{numbered}" if rel_dir else numbered
             suffix += 1
         used_names.add(candidate.casefold())
         files.append((path, candidate))
@@ -18802,6 +18922,197 @@ def sanitize_export_filename(name: str, fallback: str) -> str:
     base = os.path.basename(str(name or "").strip()) or fallback
     base = re.sub(r'[\\/:*?"<>|]+', "_", base)
     return base or fallback
+
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+def sanitize_delivery_part(name: str, fallback: str, max_len: int = 80) -> str:
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", str(name or ""))
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    if not text or text in {".", ".."}:
+        text = fallback
+    if len(text) > max_len:
+        text = text[:max_len].rstrip(" .") or fallback
+    if text.upper() in WINDOWS_RESERVED_NAMES:
+        text = f"_{text}"
+    return text
+
+def sanitize_delivery_subfolder(subfolder: str) -> List[str]:
+    parts: List[str] = []
+    for raw in re.split(r"[\\/]+", str(subfolder or "").strip()):
+        cleaned = raw.strip()
+        if not cleaned or cleaned in {".", ".."}:
+            continue
+        parts.append(sanitize_delivery_part(cleaned, "分集", max_len=70))
+        if len(parts) >= 3:
+            break
+    return parts
+
+def drama_delivery_root() -> str:
+    root = os.path.abspath(os.path.join(OUTPUT_DIR, "短剧交付"))
+    os.makedirs(root, exist_ok=True)
+    return root
+
+def drama_delivery_adopted_twin(filename: str) -> Optional[str]:
+    stem, ext = os.path.splitext(filename)
+    if stem.endswith("_已采用"):
+        base = stem[:-4]
+        return f"{base}{ext}" if base else None
+    if re.search(r"_版本\d+$", stem):
+        return f"{stem}_已采用{ext}"
+    return None
+
+def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dict[str, Any]:
+    raw_items = payload.items or []
+    if not 1 <= len(raw_items) <= 2000:
+        raise HTTPException(status_code=400, detail="交付范围须包含 1 到 2000 个媒体文件")
+    root = drama_delivery_root()
+    project_name = sanitize_delivery_part(payload.project_title or payload.project_id or "未命名短剧", "未命名短剧", max_len=80)
+    project_folder = os.path.abspath(os.path.join(root, project_name))
+    if os.path.commonpath([root, project_folder]) != root:
+        raise HTTPException(status_code=400, detail="交付项目目录不合法")
+
+    planned: List[Tuple[str, str, str, str, DramaDeliveryExportItem]] = []
+    used_rel_paths = set()
+    for item in raw_items:
+        url = str(item.url or "").strip()
+        src = output_file_from_url(url)
+        if not src or not os.path.isfile(src):
+            missing_label = str(item.name or url or "未知文件").strip()
+            raise HTTPException(status_code=404, detail=f"交付中的本地媒体已不可用：{missing_label}")
+        sub_parts = sanitize_delivery_subfolder(item.subfolder)
+        fallback_name = os.path.basename(src) or "clip.mp4"
+        raw_name = sanitize_export_filename(item.name or fallback_name, fallback_name)
+        stem, ext = os.path.splitext(raw_name)
+        if not ext:
+            _, src_ext = os.path.splitext(src)
+            ext = src_ext or ".mp4"
+        safe_stem = sanitize_delivery_part(stem, "clip", max_len=110)
+        safe_ext = re.sub(r'[^A-Za-z0-9._-]+', "", ext)[:16] or ".mp4"
+        file_name = f"{safe_stem}{safe_ext}"
+        rel_dir = "/".join(sub_parts)
+        rel_key = f"{rel_dir}/{file_name}" if rel_dir else file_name
+        suffix = 2
+        while rel_key.casefold() in used_rel_paths:
+            file_name = f"{safe_stem}-{suffix}{safe_ext}"
+            rel_key = f"{rel_dir}/{file_name}" if rel_dir else file_name
+            suffix += 1
+        used_rel_paths.add(rel_key.casefold())
+        target_dir = os.path.abspath(os.path.join(project_folder, *sub_parts)) if sub_parts else project_folder
+        target_path = os.path.abspath(os.path.join(target_dir, file_name))
+        if os.path.commonpath([project_folder, target_path]) != project_folder:
+            raise HTTPException(status_code=400, detail=f"交付文件路径不合法：{rel_key}")
+        planned.append((src, target_dir, target_path, rel_key, item))
+
+    os.makedirs(project_folder, exist_ok=True)
+    written_targets = {os.path.normcase(target_path) for _, _, target_path, _, _ in planned}
+    written_files: List[str] = []
+    subfolders_ordered: List[str] = []
+    seen_subfolders = set()
+
+    for src, target_dir, target_path, rel_key, _ in planned:
+        os.makedirs(target_dir, exist_ok=True)
+        if os.path.normcase(os.path.abspath(src)) != os.path.normcase(target_path):
+            shutil.copy2(src, target_path)
+        twin_name = drama_delivery_adopted_twin(os.path.basename(target_path))
+        if twin_name:
+            twin_path = os.path.abspath(os.path.join(target_dir, twin_name))
+            if os.path.normcase(twin_path) not in written_targets and os.path.isfile(twin_path):
+                try:
+                    os.unlink(twin_path)
+                except OSError:
+                    pass
+        written_files.append(rel_key)
+        rel_dir = os.path.dirname(rel_key).replace("\\", "/")
+        if rel_dir and rel_dir not in seen_subfolders:
+            seen_subfolders.add(rel_dir)
+            subfolders_ordered.append(rel_dir)
+
+    non_asset_subfolders = [name for name in subfolders_ordered if name != "资产参考图"]
+    open_folder = project_folder
+    if len(subfolders_ordered) == 1 and len(non_asset_subfolders) == 1:
+        open_folder = os.path.abspath(os.path.join(project_folder, *subfolders_ordered[0].split("/")))
+
+    saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    if payload.manifest is not None:
+        manifest_obj = {
+            **payload.manifest,
+            "savedAt": saved_at,
+            "projectFolder": project_folder,
+            "folder": open_folder,
+            "files": written_files,
+        }
+        manifest_bytes = json.dumps(manifest_obj, ensure_ascii=False, indent=2).encode("utf-8")
+        if len(manifest_bytes) <= 1024 * 1024:
+            with open(os.path.join(project_folder, "交付清单.json"), "wb") as f:
+                f.write(manifest_bytes)
+
+    summary_text = str(payload.summary_text or "").strip()
+    if not summary_text:
+        lines = [
+            f"项目：{project_name}",
+            f"交付范围：{payload.scope_label or '短剧视频交付'}",
+            f"导出时间：{saved_at}",
+            f"存放目录：{open_folder}",
+            f"文件数量：{len(written_files)}",
+            "",
+            "文件列表：",
+            *[f"  - {rel}" for rel in written_files],
+        ]
+        summary_text = "\n".join(lines) + "\n"
+    else:
+        header = f"项目：{project_name}\n导出时间：{saved_at}\n存放目录：{open_folder}\n\n"
+        summary_text = header + summary_text + "\n"
+    with open(os.path.join(project_folder, "交付清单.txt"), "w", encoding="utf-8") as f:
+        f.write(summary_text)
+    if open_folder != project_folder:
+        with open(os.path.join(open_folder, "交付清单.txt"), "w", encoding="utf-8") as f:
+            f.write(summary_text)
+
+    relative_folder = os.path.relpath(open_folder, RUNTIME_DIR).replace("\\", "/")
+    relative_project_folder = os.path.relpath(project_folder, RUNTIME_DIR).replace("\\", "/")
+    return {
+        "ok": True,
+        "root_folder": root,
+        "project_folder": project_folder,
+        "folder": open_folder,
+        "relative_folder": relative_folder,
+        "relative_project_folder": relative_project_folder,
+        "subfolders": subfolders_ordered,
+        "count": len(written_files),
+        "files": written_files,
+        "saved_at": saved_at,
+    }
+
+@app.post("/api/drama/delivery/export-local")
+async def export_drama_delivery_local(payload: DramaDeliveryExportRequest):
+    return await asyncio.to_thread(export_drama_delivery_local_sync, payload)
+
+@app.post("/api/drama/delivery/open-folder")
+async def open_drama_delivery_folder(payload: DramaDeliveryOpenFolderRequest):
+    root = drama_delivery_root()
+    raw = str(payload.folder or "").strip()
+    if not raw:
+        target = root
+    else:
+        target = os.path.abspath(raw if os.path.isabs(raw) else os.path.join(RUNTIME_DIR, raw))
+    if os.path.commonpath([root, target]) != root:
+        raise HTTPException(status_code=403, detail="只能打开短剧交付目录内的文件夹")
+    if not os.path.isdir(target):
+        raise HTTPException(status_code=404, detail="交付文件夹不存在，请先执行一次保存")
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(target)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", target])
+        else:
+            subprocess.Popen(["xdg-open", target])
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"无法打开文件夹：{exc}") from exc
+    return {"ok": True, "folder": target}
 
 def canvas_workflow_collect_resource_refs(value, found=None):
     if found is None:
@@ -19354,9 +19665,14 @@ def drama_character_category(lib, project_id, title):
 
 @app.post("/api/asset-library/drama-characters")
 async def archive_drama_character(payload: DramaCharacterArchiveRequest):
+    return store_drama_character(payload)
+
+
+def store_drama_character(payload, *, historical=False):
     meta = sanitize_drama_meta(payload.drama_meta)
-    prompt = str((payload.drama_meta or {}).get("prompt") or "")
-    if (payload.asset_role != "character" or not prompt.strip() or payload.version < 1
+    # A historical asset's editable prompt may have changed since the image was made.
+    prompt = "" if historical else str((payload.drama_meta or {}).get("prompt") or "")
+    if (payload.asset_role != "character" or (not historical and not prompt.strip()) or payload.version < 1
             or not all(s.strip() for s in (payload.project_id, payload.asset_id, payload.generation_id, payload.name))):
         raise HTTPException(status_code=400, detail="请提供人物、生成记录和当次提示词")
     key = hashlib.sha256(json.dumps([payload.project_id, payload.asset_id, payload.generation_id]).encode()).hexdigest()
@@ -19365,7 +19681,20 @@ async def archive_drama_character(payload: DramaCharacterArchiveRequest):
     for library in lib["libraries"]:
         for cat in library["categories"]:
             for item in cat.get("items", []):
-                if (item.get("drama_archive") or {}).get("key") == key:
+                record = item.get("drama_archive") or {}
+                same_asset = (record.get("project_id") == payload.project_id
+                              and record.get("asset_id") == payload.asset_id)
+                same_version = same_asset and payload.version_id and record.get("version_id") == payload.version_id
+                if same_asset and not (record.get("version_id") and payload.version_id) and record.get("version") == payload.version:
+                    # Earlier releases stored only a request key. Verify the image before matching by position.
+                    import filecmp
+                    old = output_file_from_url(item.get("url"))
+                    source = output_file_from_url(payload.url)
+                    same_version = old and source and filecmp.cmp(old, source, shallow=False)
+                if record.get("key") == key or same_version:
+                    if record.get("historical") and not historical:
+                        record.update(key=key, episode=payload.episode[:160], prompt=prompt, historical=False)
+                        save_asset_library(lib)
                     return {"item_id": item["id"], "category": cat["name"], "created": False}
     src = output_file_from_url(payload.url)
     if not src or not os.path.isfile(src):
@@ -19380,6 +19709,7 @@ async def archive_drama_character(payload: DramaCharacterArchiveRequest):
     _, item = make_asset_library_item(src, title + asset_library_safe_extension(src, "image"), subdir=cat["dir"])
     item.update(asset_role="character", tags=sanitize_asset_tags(payload.tags), drama_meta=meta,
                 drama_archive={"key": key, "episode": payload.episode[:160], "version": payload.version,
+                               "version_id": payload.version_id, "historical": historical,
                                "asset_id": payload.asset_id, "project_id": payload.project_id, "prompt": prompt})
     cat["items"].append(item)
     try:
@@ -19388,6 +19718,58 @@ async def archive_drama_character(payload: DramaCharacterArchiveRequest):
         remove_asset_library_file(item)
         raise
     return {"item_id": item["id"], "category": cat["name"], "created": True}
+
+
+def historical_character_requests(state):
+    episodes = {}
+    for index, episode in enumerate(state.get("episodes") or [], 1):
+        label = episode.get("title") or f"第 {index} 集"
+        for segment in episode.get("segments") or []:
+            for asset_id in segment.get("assets") or []:
+                episodes.setdefault(asset_id, label)
+    for asset in state.get("assets") or []:
+        if asset.get("kind") != "character" or not asset.get("id"):
+            continue
+        for index, image in enumerate(asset.get("versions") or [], 1):
+            if image.get("sourceKind") not in ("generated", "upload") or image.get("identityIssue"):
+                continue
+            url = image.get("url") or ""
+            version_id = image.get("id") or url
+            style = image.get("style") or state.get("style") or ""
+            label = episodes.get(asset["id"], "")
+            meta = {field: asset.get(field) for field in ("description", "appearance", "voice", "prompt")}
+            meta.update(source_project=state.get("title"), style=style, character_name=asset.get("characterName"),
+                        english_name=asset.get("englishName"), visual_description=image.get("visualDescription"))
+            yield DramaCharacterArchiveRequest(
+                project_id=state["id"], asset_id=asset["id"], version_id=version_id,
+                generation_id="history-" + version_id, episode=label, version=index,
+                name=asset.get("name") or "未命名人物", url=url, asset_role="character",
+                tags=["短剧人物", style, label], drama_meta=meta,
+            )
+
+
+@app.post("/api/asset-library/drama-characters/sync")
+async def sync_drama_characters(request: Request):
+    from drama_integration import list_studio
+    ensure_same_origin_request(request)
+    data = list_studio(request)["data"]
+    result = {"created": 0, "existing": 0, "failed": [], "unreadable": data["unreadable"]}
+    for entry in data["projects"]:
+        state = entry.get("state")
+        if entry.get("deleted") or not state or state.get("id") != entry["id"]:
+            continue
+        for payload in historical_character_requests(state):
+            try:
+                saved = store_drama_character(payload, historical=True)
+            except (OSError, HTTPException) as exc:
+                if isinstance(exc, HTTPException) and exc.status_code >= 500:
+                    raise
+                result["failed"].append(f'{state.get("title")} · {payload.name} · V{payload.version}')
+            else:
+                result["created" if saved["created"] else "existing"] += 1
+            # Yield only after the copy and its index entry have been committed together.
+            await asyncio.sleep(0)
+    return result
 
 
 def append_library_media(entries):

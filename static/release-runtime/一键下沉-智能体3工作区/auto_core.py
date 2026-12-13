@@ -43,6 +43,26 @@ def canvas_client(timeout):
 def is_chenyu_video(purpose, route):
     return purpose == "video" and route.get("providerKind") == "api" and route.get("providerId") == "chenyu"
 
+def is_tela_video(purpose, route):
+    return purpose == "video" and route.get("providerKind") in ("api", "tela") and route.get("providerId") == "tela"
+
+COMFY_H3_RATIOS = {
+    "1:1": "1:1 (Square)",
+    "2:3": "2:3 (Portrait Photo)",
+    "3:2": "3:2 (Photo)",
+    "3:4": "3:4 (Portrait Standard)",
+    "4:3": "4:3 (Standard)",
+    "9:16": "9:16 (Portrait Widescreen)",
+    "16:9": "16:9 (Widescreen)",
+    "21:9": "21:9 (Ultrawide)",
+}
+
+def comfy_h3_frames(seconds: float) -> int:
+    import math
+    sec = max(1.0, min(20.0, float(seconds or 5.0)))
+    raw = max(1, math.ceil(24.0 * sec - 5.0))
+    return 17 * math.ceil(raw / 17.0) + 5
+
 
 PURPOSES = ("asset-image", "storyboard-image", "video")
 STATUS_LABELS = {
@@ -60,7 +80,7 @@ DEFAULT_CAPABILITIES: Dict[str, Dict[str, Dict[str, Any]]] = {
     "comfyui": {
         "asset-image": {"maxReferenceImages": 5, "allowedAspectRatios": ["1:1", "3:4", "4:3", "9:16", "16:9"], "durationSec": None, "supportsAudio": False, "supportsVideoInput": False},
         "storyboard-image": {"maxReferenceImages": 5, "allowedAspectRatios": ["1:1", "3:4", "4:3", "9:16", "16:9"], "durationSec": None, "supportsAudio": False, "supportsVideoInput": False},
-        "video": {"maxReferenceImages": 4, "allowedAspectRatios": ["16:9", "9:16", "1:1"], "durationSec": {"min": 5, "max": 10}, "supportsAudio": True, "supportsVideoInput": False},
+        "video": {"maxReferenceImages": 8, "allowedAspectRatios": ["16:9", "9:16", "1:1"], "durationSec": {"min": 1, "max": 15}, "supportsAudio": True, "supportsVideoInput": False},
     },
     "api": {
         "asset-image": {"maxReferenceImages": 3, "allowedAspectRatios": ["1:1", "3:4", "4:3", "9:16", "16:9"], "durationSec": None, "supportsAudio": False, "supportsVideoInput": False},
@@ -220,6 +240,16 @@ class GenerationEngine:
                      "costStatus": "local" if provider_kind == "comfyui" else "unknown"})
         if is_chenyu_video(purpose, caps):
             caps.update(minReferenceImages=0, maxReferenceImages=8, durationSec=None, supportsAudio=False)
+        if is_tela_video(purpose, caps):
+            is_fl2va = str(model_id or "") == "tela-fl2va-turbo8"
+            caps.update(
+                minReferenceImages=0,
+                maxReferenceImages=0 if is_fl2va else 8,
+                durationSec={"min": 1, "max": 15},
+                supportsAudio=True,
+                credentialConfigured=True,
+                costStatus="local",
+            )
         # 参考版工作包：双参考图模型不支持时必须在预检阶段就能拦住
         if provider_kind == "api" and model_id and re.search(r"(single|one[-_]?ref|no[-_]?ref)", model_id, re.I):
             caps["maxReferenceImages"] = 0
@@ -264,10 +294,10 @@ class GenerationEngine:
                     code, message = "CREDENTIAL_MISSING", "外部平台未配置 API Key，请在 API 设置中填写"
                 elif len(refs) < caps.get("minReferenceImages", 0):
                     code, message = "REFERENCE_NOT_READY", f"该线路需要至少 {caps['minReferenceImages']} 张参考图"
-                elif len(refs) > (sum(key in params["workflowBindings"] for key in (f"ref{i}" for i in range(6))) if route["providerKind"] == "comfyui" and params.get("workflowBindings") else caps["maxReferenceImages"]):
+                elif len(refs) > (sum(key in params["workflowBindings"] for key in (f"ref{i}" for i in range(8))) if route["providerKind"] == "comfyui" and params.get("workflowBindings") else caps["maxReferenceImages"]):
                     code, message = "MODEL_CAPABILITY_UNSUPPORTED", f"该线路最多支持 {caps['maxReferenceImages']} 张参考图，本次 {len(refs)} 张"
-                elif is_chenyu_video(purpose, route) and not str(item.get("prompt") or "").strip():
-                    code, message = "INVALID_PAYLOAD", "晨羽 H3 工作流需要视频提示词"
+                elif (is_chenyu_video(purpose, route) or is_tela_video(purpose, route)) and not str(item.get("prompt") or "").strip():
+                    code, message = "INVALID_PAYLOAD", "视频生成需要视频提示词"
                 elif any(r.get("versionId") is None for r in refs):
                     code, message = "REFERENCE_NOT_READY", "参考素材缺少确定的版本，无法锁定生成快照"
                 elif caps.get("durationSec") and params.get("durationSec") and not (
@@ -522,6 +552,8 @@ class GenerationEngine:
                     task_id, receipt = await self._submit_api(client, job)
                     if is_chenyu_video(purpose, route):
                         poll_url = f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{task_id}"
+                    elif is_tela_video(purpose, route):
+                        poll_url = f"{CANVAS_BASE_URL}/api/canvas-video/tela/{task_id}"
                     else:
                         poll_url = f"{CANVAS_BASE_URL}/api/canvas-image-tasks/{task_id}" if purpose != "video" else None
             with LOCK:
@@ -712,6 +744,7 @@ class GenerationEngine:
         purpose = job["purpose"]
         provider_id = str(original_route.get("providerId") or "")
         chenyu = is_chenyu_video(purpose, original_route)
+        tela = is_tela_video(purpose, original_route)
         jimeng = re.search(r"jimeng|即梦|dreamina", provider_id, re.I) is not None
         async with canvas_client(timeout=25) as client:
             body: Dict[str, Any] = {}
@@ -727,6 +760,15 @@ class GenerationEngine:
                 body = self._json_or_empty(r)
                 if r.status_code >= 400:
                     raise ApiError("UPSTREAM_UNAVAILABLE", str(body.get("detail") or "晨羽订单暂时无法查询。"), 502)
+                state = str(body.get("status") or "")
+                result = body.get("result") or {}
+            elif tela:
+                r = await client.get(f"{CANVAS_BASE_URL}/api/canvas-video/tela/{ext}")
+                body = self._json_or_empty(r)
+                if r.status_code == 404:
+                    raise ApiError("UPSTREAM_TASK_NOT_FOUND", "找不到原 Tela 任务记录，请重新生成。", 404)
+                if r.status_code >= 400:
+                    raise ApiError("UPSTREAM_UNAVAILABLE", str(body.get("detail") or "Tela 任务暂时无法查询。"), 502)
                 state = str(body.get("status") or "")
                 result = body.get("result") or {}
             elif purpose == "video" and jimeng:
@@ -762,10 +804,10 @@ class GenerationEngine:
             accessible_media = [m for m in media if m.get("accessible")]
         with LOCK:
             live = self.jobs[job_id]
-            if chenyu and state in ("queued", "running") and live["status"] in TERMINAL:
+            if (chenyu or tela) and state in ("queued", "running") and live["status"] in TERMINAL:
                 return deep(live)
             self._record_progress(live, body)
-            if state in ("failed", "error"):
+            if state in ("failed", "error", "cancelled"):
                 live["status"] = "failed"
                 live["error"] = {"code": "UPSTREAM_FAILED",
                                  "message": str(body.get("error") or body.get("detail") or "原任务失败")[:400]}
@@ -779,7 +821,7 @@ class GenerationEngine:
                 live["resultMedia"] = accessible_media
                 live["retrieved"] = True
                 live["error"] = None
-            elif chenyu and state in ("queued", "running"):
+            elif (chenyu or tela) and state in ("queued", "running"):
                 live["status"] = "running"
                 live["recoveryNote"] = "原任务仍在生成，已恢复进度查询。"
             else:
@@ -798,6 +840,8 @@ class GenerationEngine:
             self.save_jobs()
             if chenyu and state in ("queued", "running"):
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{ext}")
+            elif tela and state in ("queued", "running"):
+                self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/tela/{ext}")
         message = ("已按原线路取回，媒体可访问。" if live["status"] == "succeeded" else
                    live.get("recoveryNote") or "原任务尚未完成，未提交新任务。")
         return {"jobId": job_id, "status": live["status"], "progress": deep(live.get("progress")),
@@ -831,12 +875,17 @@ class GenerationEngine:
             up_body = parsed_up if isinstance(parsed_up, dict) else {}
             ref_names.append(str(up_body.get("name") or up_body.get("filename") or ""))
         p = job.get("params") or {}
+        workflow_raw = json.dumps(detail.get("workflow") or detail.get("prompt") or {}, ensure_ascii=False)
+        is_h3_workflow = bool(re.search(r"MiniMaxH3|minimax_h3|H3ReferenceToVideo", workflow_raw, re.I))
+        sec_val = float(p.get("durationSec") or 5)
+        fps_val = int(p.get("fps") or 24)
         inputs = {
             "prompt": job["inputSnapshot"]["prompt"], "negative": p.get("negativePrompt") or "",
-            "seconds": p.get("durationSec", 5), "frames": int(p.get("durationSec", 5) * p.get("fps", 24)),
-            "fps": p.get("fps", 24), "width": p.get("width", 720), "height": p.get("height", 1280),
+            "seconds": sec_val,
+            "frames": comfy_h3_frames(sec_val) if is_h3_workflow else int(round(sec_val * fps_val)),
+            "fps": fps_val, "width": p.get("width", 720), "height": p.get("height", 1280),
             "ratio": p.get("aspectRatio", "9:16"), "seed": p.get("seed") or 0,
-            # 0-based，与正式画布 ref0/ref1... 逻辑键对齐。
+            # 0-based，与正式画布 ref0/ref1... 逻辑键对齐（支持最多 8 张参考图）。
             "refs": {i: n for i, n in enumerate(ref_names)},
         }
         # 正式画布 GenerateRequest.params 是 {节点ID: {输入名: 值}}，不是扁平字段 ID。
@@ -848,7 +897,7 @@ class GenerationEngine:
             available = {f.get("id") for f in fields if f.get("node") and f.get("input")}
             if not set(binding_keys) <= available or "prompt" not in mapping:
                 raise ApiError("WORKFLOW_BINDING_CHANGED", "工作流字段已变动，请重新接线。")
-            ref_keys = sorted(key for key in mapping if re.fullmatch(r"ref[0-5]", key))
+            ref_keys = sorted(key for key in mapping if re.fullmatch(r"ref[0-7]", key))
             for key, filename in zip(ref_keys, ref_names):
                 inputs[key] = filename
         for f in fields:
@@ -858,9 +907,16 @@ class GenerationEngine:
                 continue
             if mapping and fid not in binding_keys:
                 continue
-            value = inputs.get(binding_keys[fid]) if mapping else self._comfy_field_value(fid, f.get("name") or "", inputs, f.get("default"))
+            logical_key = binding_keys[fid] if mapping else None
+            value = inputs.get(logical_key) if mapping else self._comfy_field_value(fid, f.get("name") or "", inputs, f.get("default"))
             if value is None or value == "":
                 continue
+            if logical_key == "ratio" or (not mapping and str(inp).lower() in ("aspect_ratio", "ratio")):
+                default_str = str(f.get("default") or "")
+                options = f.get("options") or []
+                wants_verbose_ratio = "(" in default_str or any("(" in str(opt) for opt in options) or (is_h3_workflow and str(inp).lower() == "aspect_ratio")
+                if wants_verbose_ratio and str(value) in COMFY_H3_RATIOS:
+                    value = COMFY_H3_RATIOS[str(value)]
             params.setdefault(node, {})[inp] = value
             bound.append(fid)
         payload = {
@@ -891,8 +947,10 @@ class GenerationEngine:
                 "size": p.get("size", ""), "images": refs, "videos": [], "audios": [],
                 "generate_audio": bool(p.get("audio")),
             }
-            if is_chenyu_video(job["purpose"], route):
+            if is_chenyu_video(job["purpose"], route) or is_tela_video(job["purpose"], route):
                 payload.update(idempotency_key=job["idempotencyKey"], async_task=True)
+            if is_tela_video(job["purpose"], route) and isinstance(p.get("telaOptions"), dict):
+                payload["tela_options"] = p["telaOptions"]
             if p.get("seed") is not None:
                 payload["seed"] = int(p["seed"])
             r = await client.post(f"{CANVAS_BASE_URL}/api/canvas-video", json=payload)
@@ -905,8 +963,9 @@ class GenerationEngine:
                 "quality": p.get("quality") or "auto", "n": 1, "reference_images": refs,
             }
             r = await client.post(f"{CANVAS_BASE_URL}/api/canvas-image-tasks", json=payload)
-        if is_chenyu_video(job["purpose"], route) and r.status_code >= 400:
-            raise ApiError("UPSTREAM_FAILED", str(self._json_or_empty(r).get("detail") or "晨羽任务提交失败。"))
+        if (is_chenyu_video(job["purpose"], route) or is_tela_video(job["purpose"], route)) and r.status_code >= 400:
+            label = "Tela" if is_tela_video(job["purpose"], route) else "晨羽"
+            raise ApiError("UPSTREAM_FAILED", str(self._json_or_empty(r).get("detail") or f"{label}任务提交失败。"))
         r.raise_for_status()
         body = r.json()
         task_id = body.get("task_id") or body.get("submit_id") or body.get("id") or f"remote_{uuid.uuid4().hex[:8]}"
@@ -963,7 +1022,7 @@ class GenerationEngine:
                     live["status"] = "succeeded" if media else "restorable"
                     if not media:
                         live["recoveryNote"] = "原任务已完成，但媒体地址不可访问，暂不标成功。"
-                elif state in ("failed", "error"):
+                elif state in ("failed", "error", "cancelled"):
                     live["status"] = "failed"
                     live["error"] = {"code": "UPSTREAM_FAILED", "message": str(body.get("error"))[:400]}
                 elif state in ("jimeng_pending", "queued", "running"):
@@ -979,11 +1038,11 @@ class GenerationEngine:
                     live.setdefault("mediaChecks", []).extend(checks)
                 live["updatedAt"] = now_ms()
                 self.save_jobs()
-            if state in ("succeeded", "failed", "error"):
+            if state in ("succeeded", "failed", "error", "cancelled"):
                 return
         with LOCK:
             live = self.jobs.get(job_id)
-            if live and live["status"] not in TERMINAL and is_chenyu_video(live["purpose"], live["route"]):
+            if live and live["status"] not in TERMINAL and (is_chenyu_video(live["purpose"], live["route"]) or is_tela_video(live["purpose"], live["route"])):
                 live.update(status="restorable", statusLabel=STATUS_LABELS["restorable"], updatedAt=now_ms())
                 self.save_jobs()
 

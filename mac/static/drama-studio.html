@@ -276,6 +276,15 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   .segment-batch{justify-content:flex-start}
   .segment-timeline{gap:6px;padding:6px}
 }
+.delivery-box{display:grid;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#141b24}
+.delivery-path{font:12px/1.5 ui-monospace,Consolas,monospace;color:#f2d4a3;overflow-wrap:anywhere}
+.delivery-check{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text);cursor:pointer}
+.delivery-check input{width:auto;margin:0;flex:none}
+.delivery-result{display:grid;gap:8px;padding:10px 12px;border:1px solid #59694a;border-radius:9px;background:#18231b;color:#dcefd9}
+.delivery-result code{font:12px/1.5 ui-monospace,Consolas,monospace;color:#f6e2b3;overflow-wrap:anywhere}
+.delivery-fallback{border:1px solid var(--line);border-radius:9px;padding:8px 10px;background:#131820}
+.delivery-fallback summary{cursor:pointer;color:var(--muted);font-size:12px}
+.delivery-fallback .stack{margin-top:8px}
 </style>
 </head>
 <body>
@@ -330,7 +339,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <section id="assets" class="panel stack" hidden>
   <div class="bar"><div><h2>本集资产</h2><p id="assetProgress" class="muted"></p></div>
     <div id="assetEpisodeSelect"><label id="episodeField" class="episode-select"><span class="screen-reader">当前分集</span><select id="episode"></select></label></div>
-    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.12.archive" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
+    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.13.3" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
   </div>
   <div class="actions"><small id="characterArchiveStatus" role="status"></small><button id="retryCharacterArchive" type="button" hidden>重试归档</button><a id="characterArchiveLink" target="_blank" rel="noopener">查看本项目人物 ↗</a></div>
   <p id="assetBatchProgress" class="muted" role="status"></p>
@@ -527,7 +536,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted"></small></div>
       <div class="actions">
         <button id="libraryPickerRefresh" type="button">刷新</button>
-        <a class="action" href="/static/asset-manager.html?v=2026.12.12.archive" target="_blank" rel="noopener">打开素材库管理 ↗</a>
+        <a class="action" href="/static/asset-manager.html?v=2026.12.13.3" target="_blank" rel="noopener">打开素材库管理 ↗</a>
         <button data-close-dialog="libraryPickerDialog" type="button">关闭</button>
       </div>
     </div>
@@ -555,11 +564,64 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <dialog id="workflows"><div class="stack">
 <div class="bar"><h2>生成线路</h2><button id="closeConfig" type="button">关闭</button></div>
 <div class="config"><label>用途<select id="workflowKind"><option value="image">资产图</option><option value="storyboard">分镜图</option><option value="video">段落视频</option></select></label>
-<label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
-<div id="comfyGeneration" class="stack"><label>已导入工作流<select id="workflowName"></select></label><div id="fieldMappings" class="stack"></div></div>
+<label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI（127.0.0.1:8188）</option><option value="tela">本机 Tela（RTX 4080 · FL2VA / Ref2VA）</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
+<div id="comfyGeneration" class="stack">
+  <div class="bar"><small class="muted">支持最多 8 张参考图映射与 MiniMax H3 比例/帧数自动换算。</small><a class="action" href="/static/comfyui-settings.html" target="_blank" rel="noopener">打开工作流设置 ↗</a></div>
+  <label>已导入工作流<select id="workflowName"></select></label>
+  <div id="fieldMappings" class="stack"></div>
+</div>
+<div id="telaGeneration" class="stack" hidden>
+  <div class="config">
+    <label>Tela 模式<select id="telaModel"><option value="tela-fl2va-turbo8">FL2VA 8步 Turbo（已验证基线 · 文生视频+音频）</option><option value="tela-ref2va-int8">Ref2VA 参考图模式（实验 · 支持最多 8 张参考图）</option></select></label>
+    <label>画面尺寸档位<select id="telaSizeTier"><option value="standard">标准 832×480 / 480×832（4080 推荐）</option><option value="hd">高清 1216×672 / 672×1216（0.8MP）</option><option value="custom">自定义（32 倍数）</option></select></label>
+  </div>
+  <div class="config">
+    <label id="telaCustomSizeField" hidden>自定义宽高（如 832x480）<input id="telaCustomSize" placeholder="832x480"></label>
+    <label>音频<select id="telaAudio"><option value="generate">生成同步音频（--audio generate）</option><option value="none">静音无音轨（--audio none）</option></select></label>
+    <label>显存预算<input id="telaVramBudget" value="13gb" placeholder="13gb"></label>
+    <label>Spark 加速<select id="telaSpark"><option value="on">开启（on）</option><option value="off">关闭（off）</option></select></label>
+  </div>
+  <details id="telaAdvanced" class="delivery-fallback">
+    <summary>本机路径、权重模型与环境诊断（首次在 4080 主机配置）</summary>
+    <div class="stack">
+      <label>Tela 可执行文件（tela.exe）<input id="telaExe" placeholder="C:\...\bin\tela.exe"></label>
+      <label>ComfyUI 模型根目录（models）<input id="telaModelsDir" placeholder="ComfyUI/models"></label>
+      <label>FFmpeg bin 目录（含 ffmpeg.exe / ffprobe.exe）<input id="telaFfmpegBin" placeholder="FFmpeg/bin"></label>
+      <div class="config">
+        <label>TELA_CACHE 缓存目录<input id="telaCacheDir" placeholder="选择有足够空间的本地目录"></label>
+        <label>Tela 任务输出目录<input id="telaOutputDir" placeholder="默认画布 output/tela-jobs"></label>
+      </div>
+      <div class="config">
+        <label>主模型（--checkpoint）<input id="telaCheckpoint" list="telaCheckpointList" placeholder="minimax_h3_fl2va_pruned_int8_convrot.safetensors"></label>
+        <label>文本编码器（--text-encoder）<input id="telaTextEncoder" list="telaTextEncoderList" placeholder="qwen3vl_32b_minimax_h3_int4.safetensors"></label>
+      </div>
+      <datalist id="telaCheckpointList"></datalist>
+      <datalist id="telaTextEncoderList"></datalist>
+      <div class="config">
+        <label>LoRA 路径（留空则 --lora none）<input id="telaLora" list="telaLoraList" placeholder="loras\minimax_h3\..."></label>
+        <label>LoRA 权重<input id="telaLoraWeight" value="1.0" placeholder="1.0"></label>
+        <label>LoRA 模式<select id="telaLoraMode"><option value="fold">fold</option><option value="branch">branch</option></select></label>
+      </div>
+      <datalist id="telaLoraList"></datalist>
+      <div class="config">
+        <label>采样器<input id="telaSampler" value="euler"></label>
+        <label>CFG<input id="telaCfg" value="1.0"></label>
+        <label>Shift<input id="telaShift" value="6/3"></label>
+        <label>步数（无 knots 时生效）<input id="telaSteps" type="number" min="1" max="50" placeholder="12"></label>
+        <label>Ref2VA 参考图修饰<select id="telaRefModifier"><option value="match">match（对齐 ComfyUI）</option><option value="max">max</option><option value="none">不加修饰</option></select></label>
+      </div>
+      <label>时间表（--knots，FL2VA 8 步 Turbo 使用）<input id="telaKnots" placeholder="1.0,0.976744,..."></label>
+      <div class="actions">
+        <button id="runTelaDoctor" type="button">一键诊断环境与权重</button>
+        <button id="resetTelaBaseline" type="button">恢复 4080 基线预设</button>
+      </div>
+      <pre id="telaDoctorOutput" hidden></pre>
+    </div>
+  </details>
+</div>
 <div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label><label id="apiVideoConcurrencyField" hidden>视频并发数<select id="apiVideoConcurrency"><option value="3">3 路</option><option value="5">5 路</option><option value="10">10 路</option></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
-<script src="/static/js/drama-b/bridge.js?v=2026.12.12.3"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.13.1"></script>
+<script src="/static/js/drama-b/bridge.js?v=2026.12.11.1.1795964603"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.13.3"></script>
 </body></html>

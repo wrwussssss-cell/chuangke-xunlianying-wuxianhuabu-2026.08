@@ -788,13 +788,13 @@ function assetPreviewUrl(url, w=256){
     const width = Math.max(64, Math.min(2048, Math.round(Number(w) || 256)));
     return `/api/media-preview?w=${width}&url=${encodeURIComponent(path)}`;
 }
-function assetThumb(item){
+function assetThumb(item, width=256){
     const kind = assetKind(item);
     // 视频用 poster（服务端生成的一帧）+ preload=none：不再为每个视频加载元数据，素材多时滚动顺畅。
     if(kind === 'video') return `<video src="${escapeAttr(item.url)}" poster="${escapeAttr(assetPreviewUrl(item.url, 256))}" muted preload="none" playsinline></video>`;
     if(kind === 'audio') return `<div class="asset-file-icon"><i data-lucide="file-audio"></i><span>音频</span></div>`;
     if(kind === 'text') return `<div class="asset-file-icon"><i data-lucide="file-text"></i><span>文本</span></div>`;
-    return `<img src="${escapeAttr(assetPreviewUrl(item.url, 256))}" alt="${escapeAttr(item.name || 'asset')}" loading="lazy" decoding="async">`;
+    return `<img src="${escapeAttr(assetPreviewUrl(item.url, width))}" alt="${escapeAttr(item.name || 'asset')}" loading="lazy" decoding="async">`;
 }
 function workflowThumb(item){
     return `<div class="asset-file-icon workflow-file-icon"><i data-lucide="workflow"></i><span>${escapeHtml(workflowKindLabel(item))}</span></div>`;
@@ -1453,6 +1453,26 @@ async function refreshCanvasAssets(successMessage='画布资产已刷新'){
         setStatus(err.message || '刷新画布资产失败');
     }
 }
+async function syncDramaCharacters(){
+    const button = document.getElementById('syncDramaCharacters');
+    button.disabled = true;
+    setStatus('正在核对各项目的人物图…');
+    try {
+        const result = await apiJson('/api/asset-library/drama-characters/sync', {method:'POST'});
+        await loadAll();
+        const summary = `新增 ${result.created} 张 · 已存 ${result.existing} 张`;
+        if(result.failed.length || result.unreadable){
+            setStatus(summary+' · 部分待补存');
+            alert([summary, '无法读取的项目 '+result.unreadable+' 个', ...result.failed].join('\n'));
+        } else {
+            setStatus(summary);
+        }
+    } catch(error){
+        setStatus(error.message || '补存失败，请重试');
+    } finally {
+        button.disabled = false;
+    }
+}
 async function loadAll(){
     setStatus('加载中...');
     const [assetData, promptData, providerData, canvasAssetData] = await Promise.all([
@@ -1759,10 +1779,12 @@ document.getElementById('downloadSkillBtn').addEventListener('click', () => {
 });
 
 function render(){
+    const previousPreview = root.querySelector('[data-asset-preview]')?.dataset.assetPreview;
     const scrollState = [...document.querySelectorAll('.nav-scroll,.content-scroll,.detail-scroll')]
         .map((el, index) => ({index, top:el.scrollTop, left:el.scrollLeft}));
     document.querySelectorAll('[data-tab]').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === activeTab));
     root.hidden = activeTab === 'skills';
+    document.getElementById('syncDramaCharacters').hidden = activeTab !== 'assets';
     skillManager.hidden = !root.hidden;
     if(activeTab === 'skills') {
         if(!skillsLoaded) loadSkills();
@@ -1777,6 +1799,7 @@ function render(){
             document.querySelectorAll('.nav-scroll,.content-scroll,.detail-scroll').forEach((el, index) => {
                 const saved = scrollState.find(item => item.index === index);
                 if(!saved) return;
+                if(el.classList.contains('detail-scroll') && previousPreview !== el.querySelector('[data-asset-preview]')?.dataset.assetPreview) return;
                 el.scrollTop = saved.top;
                 el.scrollLeft = saved.left;
             });
@@ -2265,7 +2288,7 @@ function renderLocalUploadDetail(item){
             </div>
         </div>
         <div class="detail-scroll">
-            ${assetKind(item) === 'video' ? renderLocalUploadVideo(item) : `<div class="detail-media"><button class="detail-media-frame detail-media-zoomable" type="button" data-localup-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item)}</button></div>`}
+            ${assetKind(item) === 'video' ? renderLocalUploadVideo(item) : `<div class="detail-media"><button class="detail-media-frame detail-media-zoomable" type="button" data-localup-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item, 1024)}</button></div>`}
             <div class="detail-body">
                 <input class="detail-name-input" data-localup-inline-name="${escapeAttr(item.id)}" type="text" value="${escapeAttr(item.name || '本地素材')}" title="直接修改名称">
                 <div class="detail-meta-grid">
@@ -2852,14 +2875,14 @@ function renderAssetDetail(item){
             </div>
         </div>
         <div class="detail-scroll">
-            <div class="detail-media"><button class="detail-media-frame detail-media-zoomable detail-media-contain" type="button" data-asset-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item)}</button></div>
+            <div class="detail-media"><button class="detail-media-frame detail-media-zoomable detail-media-contain" type="button" data-asset-preview="${escapeAttr(item.id)}" title="点击放大预览">${assetThumb(item, 1024)}</button></div>
             <div class="detail-body">
                 <input id="assetMetaName" class="detail-name-input" data-asset-inline-name="${escapeAttr(item.id)}" type="text" value="${escapeAttr(item.name || 'asset')}" title="素材名称" placeholder="素材名称">
                 <div class="detail-meta-grid">
                     <div class="detail-meta"><span>复用次数</span><strong>${Number(item.use_count || 0)} 次</strong></div>
                     <div class="detail-meta"><span>收录时间</span><strong>${escapeHtml(formatDate(item.created_at))}</strong></div>
                     ${meta.source_project ? `<div class="detail-meta" style="grid-column:1/-1;"><span>来源项目</span><strong>${escapeHtml(meta.source_project)}</strong></div>` : ''}
-                    ${item.drama_archive ? `<div class="detail-meta" style="grid-column:1/-1;"><span>生成记录</span><strong>${escapeHtml(item.drama_archive.episode)} · 版本 ${Number(item.drama_archive.version)}</strong></div>` : ''}
+                    ${item.drama_archive ? `<div class="detail-meta" style="grid-column:1/-1;"><span>${item.drama_archive.historical ? '历史补存 · 首次使用分集' : '生成记录'}</span><strong>${escapeHtml(item.drama_archive.episode || '未分集')} · 版本 ${Number(item.drama_archive.version)}</strong></div>` : ''}
                 </div>
                 ${item.drama_archive?.prompt ? `<details class="detail-profile-card"><summary>生成时的提示词</summary>
                     <label class="detail-field"><textarea readonly rows="6" aria-label="生成时的提示词">${escapeHtml(item.drama_archive.prompt)}</textarea></label>
@@ -5603,6 +5626,7 @@ document.querySelectorAll('[data-tab]').forEach(btn => {
     });
 });
 refreshBtn?.addEventListener('click', () => (activeTab === 'skills' ? loadSkills() : loadAll()).catch(err => setStatus(err.message || '加载失败')));
+document.getElementById('syncDramaCharacters').addEventListener('click', syncDramaCharacters);
 storageSettingsBtn?.addEventListener('click', () => openStorageSettings().catch(err => setStatus(err.message || '打开偏好设置失败')));
 window.addEventListener('message', event => {
     if(event.data?.type === 'studio-theme') window.StudioTheme?.apply?.(event.data.theme);

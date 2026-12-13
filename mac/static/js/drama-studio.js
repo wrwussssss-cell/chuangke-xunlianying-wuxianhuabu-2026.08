@@ -11,6 +11,8 @@ const studioMode = location.hash === '#segments' ? 'segments' : 'script';
 let prefix = '', project = null, stage = studioMode, activeAsset = '', activeEpisode = '', activeSegment = '', busy = false;
 const assetImageStates = new Map();
 let workflowList = [], workflowDetail = null, config = {}, libraryImages = null, configRequest = 0, providerList = [];
+const nonVisionPlanners = new Set();
+let lastVisionPlanner = '';
 let pauseBatch = false, autoWorking = false, autoUserBrowsing = false, projectView = 'cards';
 const autoRetries = new Map();
 const autoEpisodeSelection = new Set();
@@ -22,8 +24,15 @@ const VIDEO_LIMITS = [3,5,10];
 function videoLimit(providerId,count = config.videoLimits?.[providerId]){
     return VIDEO_LIMITS.includes(Number(count)) ? Number(count) : providerId === 'chenyu' ? 5 : 3;
 }
+function isTelaVideoRoute(route = effectiveConfig('video')){
+    return Boolean(route && (route.providerKind === 'tela' || (route.providerKind === 'api' && route.providerId === 'tela')));
+}
+function isTelaFl2vaRoute(route = effectiveConfig('video')){
+    return isTelaVideoRoute(route) && (route.modelId || 'tela-fl2va-turbo8') === 'tela-fl2va-turbo8';
+}
 function apiVideoProvider(){
     const route = effectiveConfig('video');
+    if(isTelaVideoRoute(route)) return '';
     return route?.providerKind === 'api' ? route.providerId : '';
 }
 function videoConcurrency(localLimit = 1){
@@ -1000,7 +1009,7 @@ const PLAN_PROMPT = [
     'seconds 只写 10–15 的整数，shortReason 说明为什么短段不能合并。仅 ritual 或原稿镜头组 shot-group 可短至 7 秒。只有程序标记为已知场尾或集尾的段落可用 scene-end，最低 8 秒且边界为 hard。批次结束不等于场尾。使用短段例外时必须填 shortReason。naturalSeconds 写真实正数。assets 和 dialogue 必须是数组，内容为空时写 []。',
     'dialogue 只登记原文实际发声与明确心声/内心独白/OS，保留原句、人物和顺序。普通小说叙述默认不自动改为画外音，尽量留给镜头表演与视觉运镜。电话或视频通话时，若对端人物有情绪表演、多轮来回对话或需要切到对方拿着电话/视频画面说话，设 phoneOnly=false、voiceover=false 并正常绑定该角色资产以支持双端对切；只有原稿明确「只闻其声、不露面」或未点开语音时才设 phoneOnly=true、voiceover=true。叙述里的引号、屏幕文字和文件名不当作对白。',
     'keepVoiceover 只在把这句原声改为出声会泄露秘密、改变剧情因果或违反原稿明确要求时填写具体原因。voiceover 只记录原稿说话方式，由画布按段落绑定人数决定实现。仅登记划段所需的场景和人物造型名称，注明涉及的关键物品。复用已有名称。start/end 记录连续性。本轮只交付段界、对白和估时，图片提示词及详细分镜稍后逐段写。',
-    '人物参考图的唯一用途是锚定镜头前肉眼可见的脸、身形和衣服：只有当人物在画面中的可见外貌（穿越/重生导致年龄或体态跨越、关键剧情换装、或洗澡/淋浴/泡澡/温泉等洗浴场景需换穿安全浴袍/温泉浴衣）发生实质改变、导致原参考图无法直接拍摄本段时，才在 characterLooks 中标 needNewLook=true（填区分于原角色名的 lookName、具体可见穿着/年龄 appearance、reason 和逐字原文 evidence，并在变化前切开硬边界）；凡是心理状态、意识状态、情绪反应、回忆中穿着未变、动作反应短语（如「某人愣了」「某人笑了」）都不是独立人物或新造型，必须归回原角色主体并标 needNewLook=false（洗浴场景离开浴室后自动恢复原日常造型）。台词 speaker 保留原角色名，段落 assets 引用这一次出镜的完整造型名称。',
+    '人物参考图的唯一用途是锚定镜头前肉眼可见的脸、身形和衣服：只有当人物在画面中的可见外貌（穿越/重生导致年龄或体态跨越、关键剧情换装、或洗澡/淋浴/泡澡/温泉等洗浴场景需换穿安全浴袍/温泉浴衣）发生实质改变、导致原参考图无法直接拍摄本段时，才在 characterLooks 中标 needNewLook=true（填区分于原角色名的 lookName、具体可见穿着/年龄 appearance、reason 和逐字原文 evidence，并在变化前切开硬边界）；凡是心理状态、意识状态、情绪反应、回忆中穿着未变、第一人称代词「我/她/他/女主/男主」（必须归入主角真实姓名，绝不另建名为「我」的新角色）、以及带动作动词的说话主语（如「林建国愣了：」「林昭喘着问：」只取纯角色名「林建国」「林昭」）都不是独立人物或新造型，必须归回原角色主体并标 needNewLook=false（洗浴场景离开浴室后自动恢复原日常造型）。台词 speaker 保留原角色名，段落 assets 引用这一次出镜的完整造型名称。',
     '标出需要独立画面的剧情屏幕、关键纸件和反复使用的道具，填 propRole 和逐字原文 propEvidence。纯陈设留在场景。只用于造型的服装和盔甲写进人物 appearance。',
     '只返回一个 JSON 对象：{"assets":[{"kind":"character|scene|prop","name":"","characterName":"","appearance":"","propRole":"","propEvidence":""}],"episodes":[{"title":"","synopsis":"","estimatedSeconds":60,"segments":[{"title":"","source":"","seconds":12,"naturalSeconds":12,"nonOverlappingSeconds":2,"dialogue":[{"speaker":"","text":"","voiceover":false,"phoneOnly":false,"keepVoiceover":""}],"boundaryAfter":"continuous|hard","shortReason":"","exception":"","assets":["资产名"],"characterLooks":[{"characterName":"","needNewLook":false,"lookName":"","appearance":"","reason":"","evidence":""}],"start":"","end":""}]}],"questions":[]}。'
 ].join('\n');
@@ -1037,10 +1046,12 @@ function explicitVoiceovers(source, people){
         if(!line) continue;
         const namedLabel = label.exec(line);
         const quotedThought = namedLabel ? null : thought.exec(line);
-        const match = namedLabel || (quotedThought && people.some(person=>characterIdentity(person) === characterKey(quotedThought.groups.speaker)) ? quotedThought : null);
+        const match = namedLabel || (quotedThought && (people.some(person=>characterIdentity(person) === characterKey(quotedThought.groups.speaker)) ||
+            (isPronounSpeakerName(quotedThought.groups.speaker) && Boolean(resolveNamedProtagonist(people)))) ? quotedThought : null);
         const continuation = !match && pending && quoted.test(line);
         if(match?.groups.text || continuation){
-            const {speaker,media,telephone,direction = ''} = continuation ? pending : match.groups;
+            const {speaker:rawSpeaker,media,telephone,direction = ''} = continuation ? pending : match.groups;
+            const speaker = normalizeSpeakerName(rawSpeaker,people.length ? people : (project?.assets || []));
             const raw = continuation ? line : match.groups.text;
             const hasQuotes = quoted.test(raw);
             const text = hasQuotes ? raw.slice(1,-1).trim() : raw;
@@ -1057,6 +1068,68 @@ function explicitVoiceovers(source, people){
     }
     return cues;
 }
+function isPronounSpeakerName(name){
+    const text = clean(name,60);
+    if(!text) return false;
+    return /^(?:我|自己|本人|咱|咱们|俺|你|您|他|她|它|他们|她们|我们|你们|主角|女主|女主角|男主|男主角|第一人称)$/u.test(text) ||
+        /^(?:[他她我你您咱俺](?:们)?(?:说|说道|回|回道|答|答道|问|问道|想|心想|喊|喊道|笑|笑了|冷笑|苦笑|哭|哭了|愣|愣了|一愣|叹|叹气|低声|小声|轻声|咬牙|摇头|点头|抬头|低头|转身|起身|站起|沉默|皱眉|看着|盯着|听着|犹豫|顿了顿|喃喃|自语|嘀咕)[\p{L}]*)$/u.test(text);
+}
+function stripSpeakerActionTail(label,knownCharacters = []){
+    const text = clean(label,60);
+    if(!text) return '';
+    if(isPronounSpeakerName(text)) return '';
+    if(/^(?:打字|台词|画外音|字幕|标题|备注|正文)$/u.test(text)) return '';
+    // 1. 优先匹配已知角色名前缀 + 动作短语（如「林建国愣了」「林建国冲卫生间喊」->「林建国」）
+    const known = (knownCharacters || [])
+        .filter(item=>item?.kind === 'character' && item.name && !/[（(]/u.test(item.name) && item.name.length >= 2 && !isPronounSpeakerName(item.name))
+        .sort((a,b)=>b.name.length-a.name.length);
+    for(const base of known){
+        if(text.startsWith(base.name) && text.length > base.name.length){
+            const tail = text.slice(base.name.length);
+            if(/^(?:愣了|一愣|愣住|笑了|笑了一声|笑了一下|冷笑|苦笑|微微一笑|哭了|哽咽|说道|说|问道|问|回道|回答|答道|喊道|喊|大喊|叫道|低声说|低声问|低声道|低声|小声说|小声|轻声说|轻声|叹气|叹了口气|叹道|摇头|点头|起身|站起|转身|回头|抬头|低头|皱眉|咬牙|沉默|回过神|嘀咕|喃喃|自语|喘着问|喘着说|急忙说|连忙说|接话|插嘴|补充道|解释道|催促道|怒道|冷冷道|淡淡道|平静道|嘲讽道|调侃道|惊呼|惊呆|傻眼|看着|盯着|听着|犹豫|顿了顿|冲[\p{L}]{1,8}喊|对[\p{L}]{1,10}(?:说|喊|嘀咕|问))$/u.test(tail)){
+                return base.name;
+            }
+        }
+    }
+    // 2. 即使尚无已知角色列表，也直接剥离冒号前常见的动作反应后缀，避免把「林建国愣了：」当成新人物。
+    const stripped = text.replace(/(?:愣了|一愣|愣住|笑了|笑了一声|笑了一下|冷笑|苦笑|微微一笑|哭了|哽咽|说道|问道|回道|回答|答道|喊道|大喊|叫道|低声说|低声问|低声道|低声|小声说|小声|轻声说|轻声|叹气|叹了口气|叹道|摇头|点头|起身|站起|转身|回头|抬头|低头|皱眉|咬牙|沉默|回过神|嘀咕|喃喃|自语|喘着问|喘着说|急忙说|连忙说|接话|插嘴|补充道|解释道|催促道|怒道|冷冷道|淡淡道|平静道|嘲讽道|调侃道|惊呼|惊呆|傻眼|冲[\p{L}]{1,8}喊|对[\p{L}]{1,10}(?:说|喊|嘀咕|问))$/u,'').trim();
+    if(stripped && stripped !== text && stripped.length >= 2 && !isPronounSpeakerName(stripped)){
+        return stripped;
+    }
+    return text;
+}
+function resolveNamedProtagonist(assets = []){
+    const named = (assets || []).filter(item=>item?.kind === 'character' &&
+        !isDisembodiedVoiceAsset(item) && !isBathingLookAsset(item) &&
+        !isPronounSpeakerName(item.characterName || item.name) &&
+        !isAbstractStateLook(item.name,item.appearance));
+    if(!named.length) return null;
+    // 优先选择在项目已有段落中出场次数最多的主角基础造型，其次取首个具名角色。
+    const usage = new Map();
+    for(const ep of (project?.episodes || [])){
+        for(const seg of (ep.segments || [])){
+            for(const id of (seg.assets || [])){
+                const asset = named.find(a=>a.id === id);
+                if(asset){
+                    const k = characterIdentity(asset);
+                    usage.set(k,(usage.get(k) || 0)+1);
+                }
+            }
+        }
+    }
+    const baseCandidates = named.filter(item=>characterKey(item.name) === characterIdentity(item));
+    const pool = baseCandidates.length ? baseCandidates : named;
+    return [...pool].sort((a,b)=>(usage.get(characterIdentity(b)) || 0)-(usage.get(characterIdentity(a)) || 0))[0] || null;
+}
+function normalizeSpeakerName(rawName,assets = []){
+    const text = clean(rawName,100);
+    if(!text) return '';
+    if(isPronounSpeakerName(text)){
+        const protagonist = resolveNamedProtagonist(assets);
+        return protagonist ? (protagonist.characterName || protagonist.name) : text;
+    }
+    return stripSpeakerActionTail(text,assets) || text;
+}
 function sourceDialogueQuotes(source){
     const pattern = /“([^”\r\n]+)”|「([^」\r\n]+)」|『([^』\r\n]+)』|"([^"\r\n]+)"|(?:(?:她|他)(?:回复|回道|答道|说道|回|答|说)|打字)[：:][ \t]*([^“「『"。！？!?\s][^。！？!?\r\n]*[。！？!?]?)/dgu;
     return [...source.matchAll(pattern)].map((match,index)=>{
@@ -1066,7 +1139,7 @@ function sourceDialogueQuotes(source){
         const prefix = source.slice(source.lastIndexOf('\n',start-1)+1,start-1).trim();
         const declaration = /^([\p{L}\p{N}·]{1,24})(?:[（(]((?:消息|电话|广播)?(?:画外音|内心声|心声|OS)|电话中|电话那头)[）)])?\s*[：:]$/iu.exec(prefix);
         const label = declaration?.[1] || '';
-        const speaker = /^(?:[他她我你](?:们)?(?:说|回|想|问|答|笑)[\p{L}]*|打字|台词|画外音|字幕|标题|备注|正文)$/u.test(label) ? '' : label;
+        const speaker = stripSpeakerActionTail(label,project?.assets || []);
         const phoneOnly = declaration?.[2]?.startsWith('电话');
         const nonSpeech = /(?:退成|拖到|文件名(?:是|为)?|命名为|标题(?:是|为)?|画面显示|爬过|写着)\s*$/u.test(prefix);
         return {id:index+1,from,to:from+anchorText(text).length,start,text,speaker,phoneOnly,nonSpeech};
@@ -1093,7 +1166,8 @@ function readDialogue(seg, source, cues, quotes = []){
         const to = quote?.to ?? from+anchor.length;
         if(quote?.nonSpeech || quotes.some(item=>item.nonSpeech && item.from === from && item.to === to)) return [];
         const attributed = quotes.find(item=>item.speaker && item.from <= from && item.to >= to);
-        const speaker = attributed?.speaker || clean(line?.speaker,100);
+        const rawSpeaker = attributed?.speaker || clean(line?.speaker,100);
+        const speaker = normalizeSpeakerName(rawSpeaker,project?.assets || []);
         if(!speaker || from < cursor || to <= from){
             const issue = id != null && !quote ? '引用的对白编号不属于本段原文。' : speaker ? '在本段无法按原文顺序定位。' : '缺少原稿说话人。';
             const detail = '第 '+(index+1)+' 条对白'+issue;
@@ -1136,10 +1210,14 @@ function bindDialogueSpeakers(dialogue, ids, assets, allowPending = false){
     }
 }
 function registerSourceSpeakers(dialogue,assets,source){
-    const names = new Set([...sourceDialogueQuotes(source),...explicitVoiceovers(source,[])].map(item=>item.speaker).filter(Boolean));
+    const names = new Set([...sourceDialogueQuotes(source),...explicitVoiceovers(source,[])].map(item=>stripSpeakerActionTail(item.speaker,assets)).filter(Boolean));
     const text = anchorText(source);
-    for(const {speaker,text:utterance,offscreen} of dialogue){
-        if(offscreen) continue;
+    for(const line of dialogue){
+        if(line.offscreen) continue;
+        const normalized = normalizeSpeakerName(line.speaker,assets);
+        if(normalized && normalized !== line.speaker) line.speaker = normalized;
+        const {speaker,text:utterance} = line;
+        if(isPronounSpeakerName(speaker) && resolveNamedProtagonist(assets)) continue;
         if(assets.some(asset=>asset.name === speaker || asset.kind === 'character' && characterIdentity(asset) === characterKey(speaker))) continue;
         const words = anchorText(utterance);
         const from = words ? text.indexOf(words) : -1;
@@ -1543,6 +1621,16 @@ function findActionPhraseBase(asset,assets = project?.assets || []){
 }
 function suspiciousCharacterAssetReason(asset,assets = project?.assets || [],episode = null){
     if(asset?.kind !== 'character' || isDisembodiedVoiceAsset(asset) || isBathingLookAsset(asset)) return null;
+    if(isPronounSpeakerName(asset.name)){
+        const protagonist = resolveNamedProtagonist(assets.filter(a=>a.id !== asset.id));
+        return {
+            code:'pronoun-character',severity:'warn',assetId:asset.id,assetName:asset.name,
+            targetId:protagonist?.id || '',targetName:protagonist?.name || '',
+            title:'第一人称代词/泛称误建为独立人物',
+            reason:'「'+asset.name+'」是剧本中的代词或主角泛称，并非另一个新角色'+(protagonist ? '，建议合并回主角「'+protagonist.name+'」' : '，建议移除或改为真实角色名')+'，避免多生一张重复人物图。',
+            defaultAction:protagonist ? 'merge' : 'remove',
+        };
+    }
     const identity = characterIdentity(asset);
     const basePeer = assets.find(item=>item?.kind === 'character' && item.id !== asset.id &&
         characterIdentity(item) === identity && !isBathingLookAsset(item) && !isAbstractStateLook(item.name,item.appearance)) || null;
@@ -3161,6 +3249,20 @@ function canonicalAssetReference(name,aliases){
     return !query.kind || query.kind === 'character' ? aliases.get(characterKey(query.name)) || name : name;
 }
 function detectedCharacter(item,name,existing,looks,script,linkedIds,lookDecisions = [],activeLooks = null){
+    if(isPronounSpeakerName(name)){
+        const protagonist = resolveNamedProtagonist(existing);
+        if(protagonist){
+            return {...item,name:protagonist.name,characterName:protagonist.characterName || protagonist.name,
+                appearance:protagonist.appearance || '',appearanceEvidence:protagonist.appearanceEvidence || ''};
+        }
+    }
+    const strippedName = stripSpeakerActionTail(name,existing);
+    if(strippedName && strippedName !== name){
+        name = strippedName;
+        if(item.characterName && stripSpeakerActionTail(item.characterName,existing) === strippedName){
+            item = {...item,characterName:strippedName};
+        }
+    }
     const key = characterKey(name);
     const prior = findReferencedAsset(name,existing);
     if(prior && prior.kind !== 'character') return {...item,name};
@@ -3220,7 +3322,17 @@ function collectDetectedAssets(existing,candidates,source,looks = [],linkedIds =
     const aliases = new Map();
     const definitions = [];
     const script = anchorText(source);
-    for(const candidate of candidates){
+    const orderedCandidates = [...candidates].sort((a,b)=>{
+        const rank = item=>{
+            if(item?.kind !== 'character') return 2;
+            const n = assetNameParts(clean(item?.name,100)).name;
+            if(isPronounSpeakerName(n)) return 3;
+            if(stripSpeakerActionTail(n,assets) !== n) return 2;
+            return 0;
+        };
+        return rank(a)-rank(b);
+    });
+    for(const candidate of orderedCandidates){
         const kind = candidate?.kind;
         const rawName = assetNameParts(clean(candidate?.name,100)).name;
         if(!rawName || !Object.hasOwn(kindNames,kind)) throw new Error('模型返回了无效资产。');
@@ -3422,28 +3534,140 @@ function storedAppearance(version){
     if(version?.visualDescriptionUrl && version.visualDescriptionUrl !== version.url) return '';
     return clean(version?.visualDescription,600);
 }
-function storeReferenceAppearance(assetId,version,description){
+function storeReferenceAppearance(assetId,version,description,options = {}){
     const asset = project.assets.find(item=>item.id === assetId);
     if(!asset?.versions.some(item=>item.id === version.id && item.url === version.url)) throw new Error('图片版本已变更，请重新核对。');
     withAsset({...asset,versions:asset.versions.map(item=>item.id === version.id
-        ? {...item,visualDescription:description,visualDescriptionUrl:item.url} : item)});
+        ? {...item,visualDescription:description,visualDescriptionUrl:item.url,visualDescriptionFallback:Boolean(options.fallback)} : item)});
 }
-async function requestReferenceAppearance(asset,version,planner){
+function parsePlannerValue(planner){
+    if(!planner || typeof planner !== 'string') return {providerId:'',model:''};
+    try {
+        const parsed = JSON.parse(planner);
+        if(Array.isArray(parsed)) return {providerId:String(parsed[0] || ''),model:String(parsed[1] || '')};
+    } catch {}
+    return {providerId:'',model:planner};
+}
+function isKnownNonVisionModel(modelName){
+    const name = String(modelName || '').trim().toLowerCase();
+    if(!name) return false;
+    if(/(?:^|[-_/])(?:vl|vision|omni)(?:$|[-_/])|multimodal|vl\d/i.test(name)) return false;
+    return /\bdeepseek-(?:v\d[\w.-]*|chat|reasoner|r1[\w.-]*|coder)\b/i.test(name)
+        || /\bqwen(?:2\.5|3)?-(?:turbo|plus|max|long|coder)\b/i.test(name)
+        || /\bminimax-m\d/i.test(name)
+        || /\bo[13]-mini\b/i.test(name);
+}
+function isLikelyVisionModel(modelName){
+    const name = String(modelName || '').trim().toLowerCase();
+    if(!name || isKnownNonVisionModel(name)) return false;
+    return /gemini|gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-4-vision|gpt-5|\bo1\b|\bo3\b|\bo4-mini\b|claude-(?:3|4|sonnet|opus|haiku)|qwen.*(?:vl|omni)|\bqvq\b|glm-4(?:\.\d+)?v|doubao.*vision|seed-1\.6|seed-2|kimi-(?:latest|k2\.5)|moonshot-v1.*vision|grok-(?:2-vision|3|4)|pixtral|llava|internvl|minicpm-v|step-1v|(?:^|[-_/])(?:vl|vision)(?:$|[-_/])/i.test(name);
+}
+function isVisionUnsupportedError(error){
+    const text = String(error?.message || error || '');
+    return /does not support image|image input|vision[- ]capable|multimodal|not support.*image|unsupported.*image|image_url.*not supported|invalid content type.*image|不支持.*图片|不支持.*视觉|不支持.*识图|纯文本模型/i.test(text);
+}
+function availablePlannerEntries(){
+    const entries = [];
+    const seen = new Set();
+    const push = (providerId,model)=>{
+        if(!providerId || !model) return;
+        const val = JSON.stringify([providerId,model]);
+        if(seen.has(val)) return;
+        seen.add(val);
+        entries.push({value:val,providerId,model});
+    };
+    for(const provider of providerList || []){
+        if(provider?.enabled === false) continue;
+        for(const model of provider?.chat_models || []){
+            if(typeof model === 'string' && model.trim()) push(provider.id,model.trim());
+        }
+    }
+    const select = $('planner');
+    for(const opt of [...(select?.options || [])]){
+        if(!opt?.value) continue;
+        const parsed = parsePlannerValue(opt.value);
+        if(parsed.providerId && parsed.model) push(parsed.providerId,parsed.model);
+    }
+    return entries;
+}
+function visionPlannerCandidates(explicitPlanner = ''){
+    if(explicitPlanner) return [explicitPlanner];
+    const current = value('planner') || '';
+    const currentParsed = parsePlannerValue(current);
+    const entries = availablePlannerEntries();
+    if(!entries.length){
+        return nonVisionPlanners.has(current) ? [] : [current];
+    }
+    const ranked = [];
+    const add = val => {
+        if(!val || nonVisionPlanners.has(val) || ranked.includes(val)) return;
+        ranked.push(val);
+    };
+    if(lastVisionPlanner && entries.some(item=>item.value === lastVisionPlanner)) add(lastVisionPlanner);
+    if(current && !isKnownNonVisionModel(currentParsed.model)) add(current);
+    const sameProviderVision = entries.filter(item=>item.providerId === currentParsed.providerId && isLikelyVisionModel(item.model));
+    const otherProviderVision = entries.filter(item=>item.providerId !== currentParsed.providerId && isLikelyVisionModel(item.model));
+    for(const item of [...sameProviderVision,...otherProviderVision]) add(item.value);
+    if(!ranked.length && current && !nonVisionPlanners.has(current)) add(current);
+    return ranked.slice(0,4);
+}
+function fallbackReferenceAppearance(asset,version,replaced = false){
+    const rawDesc = clean(asset?.description,320);
+    const external = replaced || ['upload','library','capture'].includes(version?.sourceKind) || (asset?.versions?.indexOf(version) ?? 0) > 0;
+    if(asset?.kind === 'character'){
+        if(!external && rawDesc) return rawDesc;
+        return '人物发型、服装、体态和配饰严格以这张参考图中实际可见的造型为准';
+    }
+    if(asset?.kind === 'scene'){
+        return rawDesc
+            ? rawDesc.replace(/[。；\s]+$/u,'')+'；具体空间构图、光影与陈设以这张参考图实际画面为准'
+            : '场景空间布局、光影与陈设以这张参考图实际画面为准';
+    }
+    return rawDesc
+        ? rawDesc.replace(/[。；\s]+$/u,'')+'；具体形态、材质与文字细节以这张参考图实际画面为准'
+        : '物品本体形态、材质与细节以这张参考图实际画面为准';
+}
+async function requestReferenceAppearance(asset,version,planner = ''){
     const guidance = asset.kind === 'character'
         ? '反推这张人物参考图中人物的真实可见外观，用于写入视频提示词的 <Subject> 锚点。写清：性别与大致年龄外观、发型发色与扎法/碎发、肤色与显著面部/妆容特征、上装与内搭（颜色/面料/款式）、下装、鞋履与显著配饰，写成 2–4 句连贯中文描述。严禁描写「画面分为左中右三部分」「三视图」「纯灰棚拍背景」「全身正面背面展示」等排版或背景废话，只写这个人物本身长什么样、穿什么。不可编造看不清的细节。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。'
         : asset.kind === 'scene'
             ? '反推这张场景参考图中真实可见的空间与环境外观，用于写入视频提示词的 <Subject> 场景锚点。写清：空间类型与布局、时段与主辅光色、前景/中景/远景主要陈设与关键物件（颜色/材质/位置）及背景窗景，写成 2–4 句连贯中文描述。不可编造图中没有的物体或人物。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。'
             : '反推这张物品参考图中真实可见的单品外观，用于写入视频提示词的 <Subject> 道具锚点。写清：物品本体形态、颜色、材质质感、关键结构及清晰可见的文字内容，写成 2–3 句连贯中文描述。严禁写「纯黑背景/45度悬浮」以外的无中生有场景。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。';
-    let output;
-    try {
-        output = await llm(guidance,
-            '识别并反推随请求附带的'+kindNames[asset.kind]+'「'+asset.name+'」当前参考图的真实可见外观。', '', true, [version.url],planner,'识图反推外观 · '+asset.name);
-    } catch(error){
-        throw new Error('图片识别反推失败。请选择支持图片输入的模型，或手动填写当前图的外观。'+error.message);
+    const current = value('planner') || '';
+    const primaryIsKnownNonVision = !planner && (nonVisionPlanners.has(current) || isKnownNonVisionModel(parsePlannerValue(current).model));
+    const candidates = visionPlannerCandidates(planner);
+    if(!candidates.length){
+        const err = new Error('当前配置的文字模型不支持图片输入，无法自动识图反推。');
+        err.code = 'VISION_UNSUPPORTED';
+        throw err;
     }
-    const description = clean(output?.visible,600);
-    if(!description) throw new Error('模型未读到可用画面。请选择支持图片输入的模型，或手动填写当前图的外观。');
-    return description;
+    let lastError = null;
+    let allUnsupported = true;
+    for(const candidate of candidates){
+        try {
+            const output = await llm(guidance,
+                '识别并反推随请求附带的'+kindNames[asset.kind]+'「'+asset.name+'」当前参考图的真实可见外观。', '', true, [version.url],candidate,'识图反推外观 · '+asset.name);
+            const description = clean(output?.visible,600);
+            if(description){
+                if(candidate) lastVisionPlanner = candidate;
+                return description;
+            }
+            allUnsupported = false;
+            lastError = new Error('模型未读到可用画面。请选择支持图片输入的模型，或手动填写当前图的外观。');
+        } catch(error){
+            if(isVisionUnsupportedError(error)){
+                if(candidate) nonVisionPlanners.add(candidate);
+                lastError = error;
+                continue;
+            }
+            allUnsupported = false;
+            lastError = error;
+            if(planner) break;
+        }
+    }
+    const err = new Error('图片识别反推失败。请选择支持图片输入的模型，或手动填写当前图的外观。'+(lastError?.message || ''));
+    if(allUnsupported || primaryIsKnownNonVision) err.code = 'VISION_UNSUPPORTED';
+    throw err;
 }
 async function recognizeReference(){
     const asset = selectedAsset();
@@ -3460,11 +3684,15 @@ function openReferenceReview(asset,version,picture){
     set('referenceReviewTitle','核对图 '+picture+' · '+asset.name+' · 版本 '+(asset.versions.indexOf(version)+1));
     $('referenceReviewImage').src = version.url;
     $('referenceReviewImage').alt = asset.name;
-    $('referenceReviewText').value = storedAppearance(version);
-    $('referenceReviewModel').replaceChildren(...[...$('planner').options].filter(option=>option.value).map(option=>choice(option.text,option.value)));
-    $('referenceReviewModel').value = value('planner');
+    $('referenceReviewText').value = version?.visualDescriptionFallback ? '' : storedAppearance(version);
+    const options = [...$('planner').options].filter(option=>option.value);
+    $('referenceReviewModel').replaceChildren(...options.map(option=>choice(option.text,option.value)));
+    const preferred = visionPlannerCandidates()[0] || value('planner');
+    $('referenceReviewModel').value = options.some(o=>o.value === preferred) ? preferred : (value('planner') || options[0]?.value || '');
     $('referenceReviewScan').disabled = !value('referenceReviewModel');
-    set('referenceReviewStatus','');
+    set('referenceReviewStatus',version?.visualDescriptionFallback
+        ? '当前版本为纯文字模型自动降级通过。如需精准反推图片外观，可选支持识图的模型点击「识别这张图」，或直接手动填写后保存。'
+        : '');
     dialog.showModal();
 }
 function currentReferenceReview(){
@@ -3734,10 +3962,10 @@ function renderCharacterArchive(){
     const folder = archivedFolders.get(project.id);
     status.textContent = failures.length ? failures.length+' 张人物图待存入素材库 · '+failures[0].payload.name+' · '+failures[0].error :
         pending.length ? '正在归档 '+pending.length+' 张人物图…' :
-        folder ? '人物图和当次提示词已存入「'+folder+'」' : '新生成人物图和提示词自动按项目存入素材库';
+        folder ? '本次生成的人物图已存入「'+folder+'」' : '新生成人物图自动归档，历史图片可在素材库点击「补存短剧人物图」';
     status.className = failures.length ? 'error' : '';
     $('retryCharacterArchive').hidden = !failures.length;
-    $('characterArchiveLink').href = '/static/asset-manager.html?v=2026.12.12.archive&dramaProject='+encodeURIComponent(project.id);
+    $('characterArchiveLink').href = '/static/asset-manager.html?v=2026.12.13.2&dramaProject='+encodeURIComponent(project.id);
 }
 async function saveCharacterArchive(key,entry){
     if(entry.saving) return;
@@ -4217,7 +4445,7 @@ async function prepareSegmentAssets(segment,looks,previous,rules,activeLooks = n
     const system = '你是短剧单段资产编辑。只读取本段原文和上下文中的简短资产定义，不改段界、说话人、台词或发声方式。'+
         '关联每位已登记的说话人，含消息、电话、内心声及其他画外音；同名角色按本段实际造型绑定。'+
         'dialogue 中标记 offscreen 的角色无需资产或图片，也不加入 references。仅以邮件出现的发件人无需人物资产。'+
-        '严格按分段阶段传入的 characterLooks 判断与 activeLooks 当前生效造型把关，遵循「视觉实体变化原则」：人物参考图只锚定镜头前肉眼可见的脸、身形和衣服，只有年龄/体态跨越、关键换装或洗浴安全换装（浴袍/温泉浴衣）才新建独立造型并继承 confirmedGender；意识状态、心理/情绪状态、回忆未换装及动作反应短语（如「某人愣了」）绝不拆成新人物或新造型，一律复用原角色当前生效外观。'+
+        '严格按分段阶段传入的 characterLooks 判断与 activeLooks 当前生效造型把关，遵循「视觉实体变化原则」：人物参考图只锚定镜头前肉眼可见的脸、身形和衣服，只有年龄/体态跨越、关键换装或洗浴安全换装（浴袍/温泉浴衣）才新建独立造型并继承 confirmedGender；意识状态、心理/情绪状态、回忆未换装、第一人称代词「我/她/他/女主/男主」（一律使用主角真实姓名，绝不另建名为「我」的角色）及带动作动词的主语短语（如「林建国愣了」只取纯角色名「林建国」）绝不拆成新人物或新造型，一律复用原角色当前生效外观。'+
         '区分穿着造型和独立使用的剧情道具。保留本段主场景、必需道具和实际人物。复用已有身份名称和参考图。本次只登记资产定义和关系，图片提示词由后续出图步骤处理。'+
         '普通段 references 最多一个场景，按本段实际动作发生的地点绑定。sceneAnchor 是从原文抽出的地点或时间提示。镜面、屏幕、过去被提及或被明确排除的地点只进入描述。已明确演出的回忆分开识别。未登记的主场景须在 assets 给出定义。'+
         'references 列出本段采用的名称，assets 仅交付新增、待补齐资产。出镜人物已登记但没有 description 时，一并补上该角色自身的定义。剧情物品须附本段逐字原文依据。证据性名片、文书和屏幕必须单独登记。可读文字逐项逐字填 visibleText，并标记 evidenceKind，未写明的内容留空。标准道具图用干净基准，泼洒和污损写在镜头。'+
@@ -5715,7 +5943,8 @@ function expandText(title,control,source){
 }
 
 const mapFields = [['prompt','正向提示词'],['seconds','时长（秒）'],['frames','时长（帧）'],['fps','帧率'],
-    ['ratio','画幅比例'],['width','宽度'],['height','高度'],['seed','随机种子'],...Array.from({length:6},(_,i)=>['ref'+i,'参考图 '+(i+1)])];
+    ['ratio','画幅比例'],['width','宽度'],['height','高度'],['seed','随机种子'],...Array.from({length:8},(_,i)=>['ref'+i,'参考图 '+(i+1)])];
+let telaBackendState = null;
 function workflowPath(name){ return '/api/workflows/' + name.split('/').map(encodeURIComponent).join('/'); }
 async function openConfig(){
     $('workflows').showModal();
@@ -5760,8 +5989,10 @@ function gptImageModels(provider){
 function showGenerationRoute(){
     const previous = effectiveConfig(value('workflowKind'));
     const gpt = $('generationRoute').querySelector('[value="gpt-image"]');
-    gpt.hidden = gpt.disabled = value('workflowKind') === 'video';
-    $('generationRoute').value = previous?.providerKind || 'comfyui';
+    if(gpt) gpt.hidden = gpt.disabled = value('workflowKind') === 'video';
+    const tela = $('generationRoute').querySelector('[value="tela"]');
+    if(tela) tela.hidden = tela.disabled = value('workflowKind') !== 'video';
+    $('generationRoute').value = isTelaVideoRoute(previous) ? 'tela' : (previous?.providerKind || 'comfyui');
     renderGenerationRoute();
 }
 function generationModels(provider){
@@ -5785,15 +6016,155 @@ function renderModelList(preferred){
     set('configStatus',provider?.id === 'chenyu' ? (provider.has_key ? '此工作流需要视频提示词，可按顺序提交 0～'+CHENYU_REFERENCE_LIMIT+' 张参考图。' :
         '请到 API 设置的「晨羽智云」保存 API Key。') : '');
 }
+function populateTelaDatalist(id,items){
+    const list = $(id);
+    if(!list) return;
+    list.replaceChildren(...(items || []).map(item=>{
+        const opt = node('option');
+        opt.value = item.value;
+        opt.textContent = item.warning ? item.value+'（⚠ '+item.warning+'）' : item.value;
+        return opt;
+    }));
+}
+function fillTelaPresetFields(modelId){
+    const cfg = telaBackendState?.config;
+    const preset = cfg?.presets?.[modelId] || {};
+    if($('telaCheckpoint')) $('telaCheckpoint').value = preset.checkpoint || '';
+    if($('telaTextEncoder')) $('telaTextEncoder').value = preset.text_encoder || 'qwen3vl_32b_minimax_h3_int4.safetensors';
+    if($('telaLora')) $('telaLora').value = preset.lora || '';
+    if($('telaLoraWeight')) $('telaLoraWeight').value = String(preset.lora_weight ?? '1.0');
+    if($('telaLoraMode')) $('telaLoraMode').value = preset.lora_mode || 'fold';
+    if($('telaSampler')) $('telaSampler').value = preset.sampler || 'euler';
+    if($('telaCfg')) $('telaCfg').value = String(preset.cfg ?? '1.0');
+    if($('telaShift')) $('telaShift').value = preset.shift || '6/3';
+    if($('telaKnots')) $('telaKnots').value = preset.knots || '';
+    if($('telaSteps')) $('telaSteps').value = preset.steps ? String(preset.steps) : '';
+    if($('telaRefModifier')) $('telaRefModifier').value = preset.ref_modifier || 'match';
+    const isRef = modelId === 'tela-ref2va-int8';
+    set('configStatus',isRef
+        ? 'Ref2VA 实验模式：按顺序向 Tela 传入本段 0～8 张参考图（--ref :match）与提示词，单 GPU 串行生成。'
+        : 'FL2VA 已验证基线：8 步 Turbo 文生视频 + 同步音频，自动从本机 ComfyUI 模型目录读权重，ComfyUI 关闭时也可运行，单 GPU 串行生成。');
+}
+function syncTelaSizeTierUI(){
+    if($('telaCustomSizeField')) $('telaCustomSizeField').hidden = value('telaSizeTier') !== 'custom';
+}
+async function loadTelaBackendConfig(){
+    const previous = effectiveConfig('video');
+    if($('telaDoctorOutput')) $('telaDoctorOutput').hidden = true;
+    set('configStatus','正在读取本机 Tela 配置与模型权重…');
+    $('saveConfig').disabled = true;
+    try {
+        const data = await api('/api/tela/config');
+        telaBackendState = data;
+        const cfg = data.config || {};
+        const modelId = isTelaVideoRoute(previous) ? (previous.modelId || cfg.default_model || 'tela-fl2va-turbo8') : (cfg.default_model || 'tela-fl2va-turbo8');
+        if($('telaModel')) $('telaModel').value = modelId;
+        if($('telaSizeTier')) $('telaSizeTier').value = previous?.telaOptions?.size_tier || cfg.size_tier || 'standard';
+        if($('telaCustomSize')) $('telaCustomSize').value = previous?.telaOptions?.custom_size || cfg.custom_size || '';
+        if($('telaAudio')) $('telaAudio').value = previous?.telaOptions?.audio || cfg.audio || 'generate';
+        if($('telaVramBudget')) $('telaVramBudget').value = previous?.telaOptions?.vram_budget || cfg.vram_budget || '13gb';
+        if($('telaSpark')) $('telaSpark').value = cfg.spark || 'on';
+        if($('telaExe')) $('telaExe').value = cfg.tela_exe || '';
+        if($('telaModelsDir')) $('telaModelsDir').value = cfg.models_dir || '';
+        if($('telaFfmpegBin')) $('telaFfmpegBin').value = cfg.ffmpeg_bin || '';
+        if($('telaCacheDir')) $('telaCacheDir').value = cfg.cache_dir || '';
+        if($('telaOutputDir')) $('telaOutputDir').value = cfg.output_dir || '';
+        populateTelaDatalist('telaCheckpointList',data.models?.diffusion_models);
+        populateTelaDatalist('telaTextEncoderList',data.models?.text_encoders);
+        populateTelaDatalist('telaLoraList',data.models?.loras);
+        syncTelaSizeTierUI();
+        fillTelaPresetFields(modelId);
+        $('saveConfig').disabled = false;
+    } catch(error){
+        set('configStatus','无法读取本机 Tela 配置（如刚更新代码请重启 启动服务.bat）：'+error.message);
+        $('saveConfig').disabled = false;
+    }
+}
+function collectTelaBackendPayload(){
+    const modelId = value('telaModel') || 'tela-fl2va-turbo8';
+    const existingPresets = telaBackendState?.config?.presets || {};
+    const prevPreset = existingPresets[modelId] || {};
+    const stepsRaw = value('telaSteps').trim();
+    return {
+        tela_exe:value('telaExe').trim(),
+        models_dir:value('telaModelsDir').trim(),
+        ffmpeg_bin:value('telaFfmpegBin').trim(),
+        cache_dir:value('telaCacheDir').trim(),
+        output_dir:value('telaOutputDir').trim(),
+        default_model:modelId,
+        size_tier:value('telaSizeTier') || 'standard',
+        custom_size:value('telaCustomSize').trim(),
+        audio:value('telaAudio') || 'generate',
+        vram_budget:value('telaVramBudget').trim() || '13gb',
+        spark:value('telaSpark') || 'on',
+        presets:{
+            ...existingPresets,
+            [modelId]:{
+                ...prevPreset,
+                mode:modelId === 'tela-ref2va-int8' ? 'ref2va' : 'fl2va',
+                checkpoint:value('telaCheckpoint').trim() || prevPreset.checkpoint || '',
+                text_encoder:value('telaTextEncoder').trim() || 'qwen3vl_32b_minimax_h3_int4.safetensors',
+                lora:value('telaLora').trim(),
+                lora_weight:value('telaLoraWeight').trim() || '1.0',
+                lora_mode:value('telaLoraMode') || 'fold',
+                sampler:value('telaSampler').trim() || 'euler',
+                cfg:Number(value('telaCfg')) || 1.0,
+                shift:value('telaShift').trim() || '6/3',
+                knots:value('telaKnots').trim(),
+                steps:stepsRaw ? Number(stepsRaw) : null,
+                ref_modifier:value('telaRefModifier') || 'match',
+                vram_budget:value('telaVramBudget').trim() || '13gb',
+                spark:value('telaSpark') || 'on',
+            },
+        },
+    };
+}
+async function runTelaDoctorCheck(){
+    const out = $('telaDoctorOutput');
+    if(out){ out.hidden = false; out.textContent = '正在运行 tela --version 与 tela doctor 检查环境与权重…'; }
+    try {
+        const payload = collectTelaBackendPayload();
+        const report = await api('/api/tela/doctor',post(payload));
+        const lines = [
+            report.ok ? '✅ 环境与 5 份基线权重检查全部通过！' : '⚠ 检测到未就绪项：',
+            'Tela 版本：'+(report.version || '未检测到'),
+            'FFmpeg：'+(report.ffmpeg_ok ? '可用 ('+report.ffmpeg_path+')' : '缺失'),
+            'FFprobe：'+(report.ffprobe_ok ? '可用 ('+report.ffprobe_path+')' : '缺失'),
+        ];
+        if(report.doctor_json){
+            const gpu = report.doctor_json.gpu || {};
+            lines.push('GPU：'+(gpu.ok ? '可用' : '异常')+(gpu.name ? ' · '+gpu.name : '')+(gpu.cc ? ' (cc '+gpu.cc+')' : ''));
+        }
+        lines.push('— 基线权重 —');
+        for(const item of report.models?.baseline_checks || []){
+            lines.push((item.ok ? '  ✓ ' : '  ✗ ')+item.label+'：'+item.rel);
+        }
+        lines.push('— 可选权重（Ref2VA / 放大）—');
+        for(const item of report.models?.optional_checks || []){
+            lines.push((item.ok ? '  ✓ ' : '  · ')+item.label+'：'+item.rel);
+        }
+        if(report.issues?.length) lines.push('— 问题提示 —',...report.issues.map(msg=>'  ! '+msg));
+        if(out) out.textContent = lines.join('\n');
+    } catch(error){
+        if(out) out.textContent = '诊断请求失败：'+error.message;
+    }
+}
 function renderGenerationRoute(){
     const mode = value('generationRoute');
     const gpt = mode === 'gpt-image';
-    const external = mode !== 'comfyui';
+    const isTela = mode === 'tela';
+    const external = mode === 'api' || gpt;
     set('saveConfig',value('workflowKind') === 'video' && stage === 'segments' ? '保存线路并返回段落' : '保存生成线路');
     $('externalGeneration').hidden = !external;
-    $('comfyGeneration').hidden = external;
+    $('comfyGeneration').hidden = mode !== 'comfyui';
+    if($('telaGeneration')) $('telaGeneration').hidden = !isTela;
     $('gptImageControls').hidden = !gpt;
     $('apiVideoConcurrencyField').hidden = mode !== 'api' || value('workflowKind') !== 'video';
+    if(isTela){
+        ++configRequest;
+        void loadTelaBackendConfig();
+        return;
+    }
     if(!external){
         renderWorkflowList();
         return;
@@ -5866,9 +6237,35 @@ function finishGenerationConfig(kind,mapping){
         else if(!$('videoGenerationStatus').hidden) $('videoGenerationStatus').focus();
     }
 }
-function saveConfig(){
+async function saveConfig(){
     const kind = value('workflowKind');
     const mode = value('generationRoute');
+    if(mode === 'tela'){
+        if(kind !== 'video') throw new Error('本机 Tela 线路用于段落视频生成。');
+        const payload = collectTelaBackendPayload();
+        const modelId = payload.default_model;
+        if(payload.size_tier === 'custom' && !/^\d{3,4}x\d{3,4}$/i.test(payload.custom_size)){
+            throw new Error('自定义尺寸请写成「宽x高」（32 的倍数），例如 832x480。');
+        }
+        try {
+            const saved = await api('/api/tela/config',{...post(payload),method:'PUT'});
+            telaBackendState = {...(telaBackendState || {}),...saved};
+        } catch(error){
+            throw new Error('保存本机 Tela 后端配置失败：'+error.message);
+        }
+        finishGenerationConfig(kind,{
+            providerKind:'tela',
+            providerId:'tela',
+            modelId,
+            telaOptions:{
+                size_tier:payload.size_tier,
+                custom_size:payload.custom_size,
+                audio:payload.audio,
+                vram_budget:payload.vram_budget,
+            },
+        });
+        return;
+    }
     if(mode !== 'comfyui'){
         const provider = providerList.find(item=>item.id === value('generationProvider'));
         const model = value('generationModel');
@@ -5933,7 +6330,9 @@ function usesChenyuVideo(){
     return effectiveConfig('video')?.providerId === 'chenyu';
 }
 function segmentImageLimit(){
-    return usesChenyuVideo() ? CHENYU_REFERENCE_LIMIT : 6;
+    const route = effectiveConfig('video');
+    if(usesChenyuVideo() || isTelaVideoRoute(route) || route?.providerKind === 'comfyui') return CHENYU_REFERENCE_LIMIT;
+    return 6;
 }
 function hasChenyuReferenceSelection(segment){
     return Array.isArray(segment?.chenyuRefs) && usesChenyuVideo();
@@ -6003,6 +6402,7 @@ function referenceRewriteNeeded(segment,refs = videoReferences(segment,false)){
 async function verifySegmentReferenceImages(segment){
     const refs = videoReferences(segment);
     const previous = lastPromptPictures(segment);
+    let fallbackCount = 0;
     for(const ref of uncaptionedReferenceImages(segment,refs)){
         if(autoWorking && pauseBatch) return;
         const asset = project.assets.find(item=>item.id === ref.asset);
@@ -6014,12 +6414,21 @@ async function verifySegmentReferenceImages(segment){
         message('正在识图反推'+label+'的真实外观，同步到视频提示词…');
         try {
             const appearance = await requestReferenceAppearance(asset,version);
-            storeReferenceAppearance(asset.id,version,appearance);
+            storeReferenceAppearance(asset.id,version,appearance,{fallback:false});
         } catch(error){
+            if(error?.code === 'VISION_UNSUPPORTED' || isVisionUnsupportedError(error)){
+                const fallback = fallbackReferenceAppearance(asset,version,mustSucceed);
+                storeReferenceAppearance(asset.id,version,fallback,{fallback:true});
+                fallbackCount++;
+                continue;
+            }
             if(mustSucceed){
-                throw new Error(label+'已替换或上传了新参考图，必须先识图反推外观才能更新视频提示词。可切换支持识图的模型，或点本段参考里的「核对图 '+picture+'」手动填写外观。'+error.message,{cause:error});
+                throw new Error(label+'已替换或上传了新参考图，识图反推失败：'+error.message+' 可在 API 设置启用支持识图的模型，或点本段参考里的「核对图 '+picture+'」手动填写外观。',{cause:error});
             }
         }
+    }
+    if(fallbackCount > 0){
+        message('当前文字模型不支持图片输入，已按新参考图本体自动降级重写提示词并继续生成（如需更精细反推外观，可在 API 设置启用支持识图的模型或在「核对图」手动补充）。');
     }
 }
 function pictureTags(text){
@@ -6094,6 +6503,11 @@ function renderPictureCheck(segment,prompt){
     return problem;
 }
 function checkVideoPictureCapacity(refs,mapping){
+    if(isTelaFl2vaRoute(mapping)) return;
+    if(isTelaVideoRoute(mapping)){
+        if(refs.length > CHENYU_REFERENCE_LIMIT) throw new Error('Tela Ref2VA 最多可提交 '+CHENYU_REFERENCE_LIMIT+' 张参考图。');
+        return;
+    }
     if(mapping?.providerId === 'chenyu' && refs.length > CHENYU_REFERENCE_LIMIT){
         throw new Error('晨羽最多可提交 '+CHENYU_REFERENCE_LIMIT+' 张参考图。');
     }
@@ -6165,10 +6579,13 @@ async function submit(kind, prompt, options){
         return submitGptImage(mapping,prompt,options);
     }
     const production = await publishProduction(options.projectSnapshot);
-    const providerKind = mapping.providerKind || 'comfyui';
-    const route = providerKind === 'api'
-        ? {providerKind,providerId:mapping.providerId,modelId:mapping.modelId}
-        : {providerKind,providerId:'local',workflowBindingId:mapping.name};
+    const isTela = kind === 'video' && isTelaVideoRoute(mapping);
+    const providerKind = isTela ? 'api' : (mapping.providerKind || 'comfyui');
+    const route = isTela
+        ? {providerKind:'api',providerId:'tela',modelId:mapping.modelId || 'tela-fl2va-turbo8'}
+        : providerKind === 'api'
+            ? {providerKind,providerId:mapping.providerId,modelId:mapping.modelId}
+            : {providerKind,providerId:'local',workflowBindingId:mapping.name};
     const [width,height] = {'9:16':[576,1024],'16:9':[1024,576],'1:1':[768,768]}[options.ratio];
     let fps = 24;
     if(providerKind === 'comfyui' && mapping.bind.fps){
@@ -6182,11 +6599,16 @@ async function submit(kind, prompt, options){
         params.workflowBindings = mapping.bind;
         params.outputNode = mapping.outputNode;
     }
+    if(isTela){
+        params.audio = (mapping.telaOptions?.audio || 'generate') !== 'none';
+        params.telaOptions = mapping.telaOptions || {};
+    }
+    const submittedRefs = isTela && isTelaFl2vaRoute(mapping) ? [] : options.refs;
     const idempotencyKey = options.idempotencyKey || uid();
     const body = {
         projectId:production.projectId,episodeId:options.episodeId,target:options.target,purpose,prompt,route,params,
         inputRevision:production.revision,idempotencyKey,
-        referenceImages:options.refs.map((ref,index)=>({
+        referenceImages:submittedRefs.map((ref,index)=>({
             mediaId:ref.asset,versionId:ref.version,order:index+1,url:ref.url,role:ref.role,name:ref.name,
         })),
     };
@@ -6378,7 +6800,7 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
     const versionIndex = saved.versions.findIndex(version=>version.url === url);
     const identityIssue = characterVersionIssue(saved,saved.versions[versionIndex]);
     if(saved.kind === 'character' && task.archive && versionIndex >= 0 && !identityIssue){
-        void enqueueCharacterArchive(task.archive,url,versionIndex+1);
+        void enqueueCharacterArchive({...task.archive,version_id:saved.versions[versionIndex].id},url,versionIndex+1);
     }
     update(identityIssue ? 'failed' : 'done',identityIssue ? '角色错配' : '已出图');
     await publishProduction();
@@ -8035,22 +8457,131 @@ function openProductionTasks(){
     if(!runs.length && !jobs.length && !project.autoProduction) body.append(node('p','本项目还没有生成任务。','muted'));
 }
 function deliverySegments(all = false,episodeIds = null){
-    const records = project.episodes.flatMap(episode=>episode.segments.map((segment,index)=>({
-        segment,episode,index,output:adoptedOutput(segment),
+    const records = project.episodes.flatMap((episode,episodeIndex)=>episode.segments.map((segment,index)=>({
+        segment,episode,episodeIndex,index,output:adoptedOutput(segment),
     })));
     const inScope = episodeIds ? records.filter(item=>episodeIds.includes(item.episode.id) && !fullAutoNeedsVideo(item.segment)) :
         all ? records : pickedSegments.size ? records.filter(item=>pickedSegments.has(item.segment.id)) :
         records.filter(item=>item.episode.id === activeEpisode);
-    return inScope.filter(item=>localMedia(item.output?.url));
+    return inScope.filter(item=>localMedia(item.output?.url) || (item.segment.outputs || []).some(out=>localMedia(out?.url)));
 }
 function deliveryName(name){
-    return name.replace(/[\\/:*?"<>|\u0000-\u001f]+/gu,'_').trim().slice(0,90) || '短剧视频';
+    return String(name || '').replace(/[\\/:*?"<>|\u0000-\u001f]+/gu,'_').replace(/\s+/g,' ').trim().replace(/^[. ]+|[. ]+$/g,'').slice(0,90) || '短剧视频';
 }
-function namedMedia(records){
-    return records.map(({episode,segment,index,output})=>{
-        const ext = /\.(?:mp4|mov|webm|m4v|avi|mkv)$/i.exec(new URL(output.url,location.href).pathname)?.[0] || '.mp4';
-        return {url:output.url,name:deliveryName(episode.title+'-P'+String(index+1).padStart(2,'0')+'-'+segment.title)+ext};
+function deliveryEpisodeFolderName(episode,episodeIndex = 0){
+    const num = String(Math.max(1,episodeIndex+1)).padStart(2,'0');
+    const raw = String(episode?.title || '').trim();
+    const stripped = raw.replace(/^第\s*[0-9一二三四五六七八九十百千万]+\s*集(?:\s*[·•：:\-—_]+\s*)?/u,'').trim();
+    if(!stripped) return '第'+num+'集';
+    return deliveryName('第'+num+'集_'+stripped).slice(0,70);
+}
+function deliveryVideoExt(url){
+    return /\.(?:mp4|mov|webm|m4v|avi|mkv)$/i.exec(new URL(url,location.href).pathname)?.[0] || '.mp4';
+}
+function deliveryImageExt(url){
+    return /\.(?:png|jpe?g|webp|gif|avif)$/i.exec(new URL(url,location.href).pathname)?.[0] || '.png';
+}
+function deliverySegmentMediaItems(records,includeAllVersions = true){
+    const items = [];
+    for(const {episode,episodeIndex,segment,index} of records){
+        const outputs = Array.isArray(segment.outputs) ? segment.outputs : [];
+        const adopted = adoptedOutput(segment);
+        const localVersions = outputs
+            .map((out,idx)=>({output:out,version:idx+1}))
+            .filter(entry=>localMedia(entry.output?.url));
+        if(!localVersions.length) continue;
+        const padLen = Math.max(2,String(episode.segments.length).length);
+        const segLabel = 'P'+String(index+1).padStart(padLen,'0');
+        const subfolder = deliveryEpisodeFolderName(episode,episodeIndex);
+        const targets = includeAllVersions
+            ? localVersions
+            : [localVersions.find(entry=>entry.output.id === adopted?.id) || localVersions.at(-1)];
+        const multiLocal = localVersions.length > 1;
+        for(const {output,version} of targets){
+            const isAdopted = Boolean(adopted && output.id === adopted.id);
+            const versionTag = '版本'+version+(includeAllVersions && multiLocal && isAdopted ? '_已采用' : '');
+            const ext = deliveryVideoExt(output.url);
+            const fileName = deliveryName(segLabel+'_'+(segment.title || '段落')+'_'+versionTag)+ext;
+            items.push({
+                url:output.url,
+                subfolder,
+                name:fileName,
+                episode_title:episode.title,
+                segment_label:segLabel,
+                segment_title:segment.title || '段落',
+                version,
+                adopted:isAdopted,
+            });
+        }
+    }
+    return items;
+}
+function namedMedia(records,includeAllVersions = false){
+    return deliverySegmentMediaItems(records,includeAllVersions);
+}
+function deliveryAssetMediaItems(records,episodeIds = null){
+    const kindLabel = kind => kind === 'character' ? '人物' : kind === 'scene' ? '场景' : kind === 'prop' ? '物品' : '资产';
+    const findAssetMetaByUrl = url => {
+        for(const asset of project.assets || []){
+            const idx = (asset.versions || []).findIndex(ver=>ver?.url === url);
+            if(idx >= 0) return {asset,versionNumber:idx+1};
+        }
+        return null;
+    };
+    const scopedReferences = episodeIds && [...new Map(records.flatMap(({segment,output})=>{
+        const savedRefs = output?.snapshot?.references ?? output?.refs;
+        const refs = Array.isArray(savedRefs) ? savedRefs : referencesFor(segment,false);
+        return refs.filter(ref=>localMedia(ref?.url)).map(ref=>[ref.url,ref]);
+    })).values()];
+    if(scopedReferences){
+        return scopedReferences.map((ref,index)=>{
+            const found = findAssetMetaByUrl(ref.url);
+            const ext = deliveryImageExt(ref.url);
+            const name = found
+                ? deliveryName(kindLabel(found.asset.kind)+'_'+found.asset.name+'_版本'+found.versionNumber)+ext
+                : deliveryName('参考图_'+(index+1)+'_'+(ref.name || '资产'))+ext;
+            return {
+                url:ref.url,
+                subfolder:'资产参考图',
+                name,
+                version:found?.versionNumber || 1,
+                adopted:true,
+            };
+        });
+    }
+    return (project.assets || []).flatMap(asset=>{
+        const version = activeVersion(asset);
+        if(!localMedia(version?.url)) return [];
+        const versionNumber = Math.max(1,(asset.versions || []).findIndex(ver=>ver.id === version.id)+1);
+        const ext = deliveryImageExt(version.url);
+        return [{
+            url:version.url,
+            subfolder:'资产参考图',
+            name:deliveryName(kindLabel(asset.kind)+'_'+asset.name+'_版本'+versionNumber)+ext,
+            version:versionNumber,
+            adopted:true,
+        }];
     });
+}
+function buildDeliverySummaryText(items,scopeLabel){
+    const groups = new Map();
+    for(const item of items){
+        const key = item.subfolder || '根目录';
+        if(!groups.has(key)) groups.set(key,[]);
+        groups.get(key).push(item);
+    }
+    const lines = ['交付范围：'+(scopeLabel || '短剧视频交付'),'总文件数：'+items.length,''];
+    for(const [folder,entries] of groups){
+        lines.push('【'+folder+'】');
+        for(const item of entries){
+            const tags = [];
+            if(item.version) tags.push('版本'+item.version);
+            if(item.adopted && item.subfolder !== '资产参考图') tags.push('当前采用');
+            lines.push('  - '+item.name+(tags.length ? ' （'+tags.join(' · ')+'）' : ''));
+        }
+        lines.push('');
+    }
+    return lines.join('\n').trim();
 }
 function rememberDelivery(entry){
     commit({...project,deliveries:[{...entry,id:uid(),created:Date.now()},...(project.deliveries || [])].slice(0,30)});
@@ -8062,6 +8593,104 @@ function clearDeliveryDownload(){
     download.controller.abort();
     download.link?.remove();
     if(download.url) setTimeout(()=>URL.revokeObjectURL(download.url),60000);
+}
+async function openLocalDeliveryFolder(folder){
+    const response = await fetch('/api/drama/delivery/open-folder',post({folder:folder || ''}));
+    if(response.status === 404){
+        const payload = await response.json().catch(()=>null);
+        const detail = typeof payload?.detail === 'string' ? payload.detail : '';
+        if(detail && detail !== 'Not Found') throw new Error(detail);
+        throw new Error('请先重启无限画布服务以启用打开本地交付文件夹功能。');
+    }
+    if(!response.ok){
+        const payload = await response.json().catch(()=>null);
+        throw new Error(payload?.error?.message || (typeof payload?.detail === 'string' ? payload.detail : '无法打开本地交付文件夹。'));
+    }
+    return response.json().catch(()=>({ok:true,folder}));
+}
+function renderLocalDeliveryResult(result,autoOpened = false,openError = ''){
+    const status = $('segmentActionStatus');
+    const box = node('div','','delivery-result');
+    const headline = autoOpened
+        ? '已保存到画布固定交付目录并已打开文件夹（共 '+result.count+' 个文件）'
+        : '已保存到画布固定交付目录（共 '+result.count+' 个文件）';
+    box.append(node('strong',headline));
+    box.append(node('code',result.folder || result.relative_folder || ''));
+    if(openError) box.append(node('small','自动打开文件夹未成功：'+openError+'，可点下方按钮重试或复制路径。','muted'));
+    const bar = node('div','','actions');
+    const openBtn = button('打开交付文件夹',async()=>{
+        openBtn.disabled = true;
+        try {
+            await openLocalDeliveryFolder(result.folder || result.relative_folder || '');
+        } catch(error){
+            box.append(node('small',error.message || '打开失败，请手动复制路径前往查看。','muted'));
+        } finally { openBtn.disabled = false; }
+    },'primary');
+    const copyBtn = button('复制文件夹路径',async()=>{
+        const text = result.folder || result.relative_folder || '';
+        try {
+            if(navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+            copyBtn.textContent = '已复制路径';
+            setTimeout(()=>{ copyBtn.textContent = '复制文件夹路径'; },1800);
+        } catch {
+            copyBtn.textContent = '请手动选中上方路径复制';
+        }
+    });
+    bar.append(openBtn,copyBtn);
+    box.append(bar);
+    status.replaceChildren(box);
+}
+async function exportDeliveryToLocal({scopeLabel,items,manifest = null,saveHistory = true,autoOpen = true}){
+    clearDeliveryDownload();
+    const status = $('segmentActionStatus');
+    status.textContent = '正在保存到画布固定交付目录并准备跳转…';
+    const summaryText = buildDeliverySummaryText(items,scopeLabel);
+    const response = await fetch('/api/drama/delivery/export-local',post({
+        project_title:project.title,
+        project_id:project.id,
+        scope_label:scopeLabel,
+        items,
+        manifest,
+        summary_text:summaryText,
+    }));
+    if(response.status === 404){
+        const payload = await response.json().catch(()=>null);
+        const detail = typeof payload?.detail === 'string' ? payload.detail : '';
+        if(!detail || detail === 'Not Found'){
+            throw new Error('后端尚未加载新版“本地文件夹交付”接口，请重启无限画布服务（关闭命令行窗口后重新运行 启动服务.bat）再试。');
+        }
+        throw new Error(detail);
+    }
+    if(!response.ok){
+        const payload = await response.json().catch(()=>null);
+        throw new Error(payload?.error?.message || (typeof payload?.detail === 'string' ? payload.detail : '保存到本地文件夹失败。'));
+    }
+    const result = await response.json();
+    let autoOpened = false;
+    let openError = '';
+    if(autoOpen && (result.folder || result.relative_folder)){
+        try {
+            await openLocalDeliveryFolder(result.folder || result.relative_folder);
+            autoOpened = true;
+        } catch(error){
+            openError = error?.message || '无法自动打开资源管理器';
+        }
+    }
+    renderLocalDeliveryResult(result,autoOpened,openError);
+    if(saveHistory){
+        try {
+            rememberDelivery({
+                kind:'local',
+                name:scopeLabel+'（'+result.count+'个文件）',
+                folder:result.folder,
+                relativeFolder:result.relative_folder,
+                count:result.count,
+            });
+        } catch(error){
+            status.append('交付记录未保存。'+error.message);
+        }
+    }
+    return result;
 }
 async function downloadDelivery(entry,saveHistory = false){
     clearDeliveryDownload();
@@ -8093,7 +8722,7 @@ async function downloadDelivery(entry,saveHistory = false){
         save.download = packed ? entry.name : entry.items[0].name;
         save.title = save.download;
         download.link = save;
-        status.replaceChildren('文件已就绪。若浏览器未开始下载，',save,'。');
+        status.replaceChildren('文件已就绪。若浏览器提示“不安全的下载”，请在右上角点「保留」，或改用上方「保存到本地文件夹」：',save,'。');
         save.click();
         if(saveHistory){
             try { rememberDelivery(entry); }
@@ -8126,18 +8755,82 @@ function openDelivery(episodeIds = null){
     const all = episodeIds ? selected : deliverySegments(true);
     const episodes = episodeIds ? fullAutoEpisodes(episodeIds) : project.episodes;
     const scope = episodeIds ? '本次选择的 '+episodes.length+' 集' : pickedSegments.size ? '已勾选范围' : '当前集';
-    body.append(node('p',scope+'有 '+selected.length+' 个可交付视频。','muted'));
+    const selectedAllVerCount = deliverySegmentMediaItems(selected,true).length;
+    const projectDirName = deliveryName(project.title || '未命名短剧');
+    const currentEp = selectedEpisode();
+    const currentEpIdx = Math.max(0,project.episodes.findIndex(ep=>ep.id === currentEp?.id));
+    const targetPreviewPath = 'output/短剧交付/'+projectDirName+'/'+(
+        episodeIds || !currentEp ? '<各集文件夹>/' : deliveryEpisodeFolderName(currentEp,currentEpIdx)+'/'
+    );
+
+    const infoBox = node('div','','delivery-box');
+    const versionNote = selectedAllVerCount > selected.length ? '（含多版本共 '+selectedAllVerCount+' 个视频文件）' : '';
+    infoBox.append(node('p',scope+'有 '+selected.length+' 段可交付视频'+versionNote+'。'));
+    infoBox.append(node('div','固定存放路径：'+targetPreviewPath,'delivery-path'));
+    const includeAllInput = node('input');
+    includeAllInput.type = 'checkbox';
+    includeAllInput.checked = true;
+    const includeAllLabel = node('label','','delivery-check');
+    includeAllLabel.append(includeAllInput,'保留各段所有已生成版本（如 版本1 / 版本2；多版本时自动标注「已采用」）');
+    infoBox.append(includeAllLabel);
+    body.append(infoBox);
+
+    const currentItems = () => deliverySegmentMediaItems(selected,includeAllInput.checked);
+    const adoptedAssets = deliveryAssetMediaItems(all,episodeIds);
+    const buildManifest = (items) => {
+        const videoIds = episodeIds && new Set(all.map(item=>item.segment.id));
+        return {
+            project:project.title,
+            ratio:project.ratio,
+            includeAllVersions:includeAllInput.checked,
+            exportedAt:new Date().toISOString(),
+            episodes:episodes.map((episode,epIdx)=>({
+                folder:deliveryEpisodeFolderName(episode,project.episodes.indexOf(episode) >= 0 ? project.episodes.indexOf(episode) : epIdx),
+                title:episode.title,
+                segments:episode.segments.map((segment,segIdx)=>{
+                    const adopted = adoptedOutput(segment);
+                    const outputs = (segment.outputs || []).map((out,vIdx)=>({
+                        version:vIdx+1,
+                        adopted:Boolean(adopted && out.id === adopted.id),
+                        local:Boolean(localMedia(out?.url)),
+                    })).filter(v=>v.local);
+                    return {
+                        code:'P'+String(segIdx+1).padStart(Math.max(2,String(episode.segments.length).length),'0'),
+                        title:segment.title,
+                        seconds:segment.seconds,
+                        video:videoIds ? videoIds.has(segment.id) : Boolean(adopted),
+                        versions:outputs,
+                    };
+                }),
+            })),
+            files:items.map(item=>item.subfolder ? item.subfolder+'/'+item.name : item.name),
+        };
+    };
+
     if(selected.length){
-        const items = namedMedia(selected);
-        body.append(dialogAction('下载这些视频',()=>{
-            const entry = {kind:'videos',name:items.length === 1 ? items[0].name : deliveryName(project.title+' · 段落视频')+'.zip',items};
-            return downloadDelivery(entry,true);
-        }));
+        const saveLocalBtn = dialogAction('保存并打开本地文件夹（'+scope+'视频）',()=>{
+            const items = currentItems();
+            const label = scope+'视频';
+            return exportDeliveryToLocal({scopeLabel:label,items,manifest:buildManifest(items),saveHistory:true,autoOpen:true});
+        });
+        saveLocalBtn.className = 'primary';
+        body.append(saveLocalBtn);
+    }
+    if(all.length || adoptedAssets.length){
+        const saveFullBtn = dialogAction(episodeIds ? '保存本次全自动包并打开文件夹' : '保存全集包并打开文件夹（全集视频 + 资产参考图）',()=>{
+            const items = [...deliverySegmentMediaItems(all,includeAllInput.checked),...adoptedAssets];
+            const label = episodeIds ? '全自动交付包' : '全集包';
+            return exportDeliveryToLocal({scopeLabel:label,items,manifest:buildManifest(items),saveHistory:true,autoOpen:true});
+        });
+        body.append(saveFullBtn);
+    }
+    if(selected.length){
         const canvasLabel = node('label','发送到普通画布');
         const destination = node('select');
         destination.append(choice('新建画布',''));
         canvasLabel.append(destination);
         body.append(canvasLabel,dialogAction('添加这些视频节点',async()=>{
+            const items = deliverySegmentMediaItems(selected,false);
             const id = await sendDeliveryToCanvas(items,destination.value);
             rememberDelivery({kind:'canvas',name:'已添加到普通画布',items,canvasId:id});
             const link = node('a','打开普通画布','action');
@@ -8152,36 +8845,17 @@ function openDelivery(episodeIds = null){
             }
         }).catch(()=>{});
     }
-    const scopedReferences = episodeIds && [...new Map(all.flatMap(({segment,output})=>{
-        const savedRefs = output.snapshot?.references ?? output.refs;
-        const refs = Array.isArray(savedRefs) ? savedRefs : referencesFor(segment,false);
-        return refs.filter(ref=>localMedia(ref?.url)).map(ref=>[ref.url,ref]);
-    })).values()];
-    const adopted = (scopedReferences || project.assets.flatMap(asset=>{
-        const version = activeVersion(asset);
-        return localMedia(version?.url) ? [{url:version.url,name:asset.name}] : [];
-    })).map((ref,index)=>{
-        const ext = /\.(?:png|jpe?g|webp|gif|avif)$/i.exec(new URL(ref.url,location.href).pathname)?.[0] || '.png';
-        const prefix = episodeIds ? '资产-'+(index+1)+'-' : '资产-';
-        return {url:ref.url,name:deliveryName(prefix+(ref.name || '参考图'))+ext};
-    });
-    if(all.length || adopted.length){
-        body.append(dialogAction(episodeIds ? '导出本次交付 ZIP' : '导出全集包 ZIP',()=>{
-            const items = [...namedMedia(all),...adopted];
-            const videoIds = episodeIds && new Set(all.map(item=>item.segment.id));
-            const manifest = {project:project.title,ratio:project.ratio,exportedAt:new Date().toISOString(),
-                episodes:episodes.map(episode=>({title:episode.title,segments:episode.segments.map(segment=>({
-                    title:segment.title,seconds:segment.seconds,video:videoIds ? videoIds.has(segment.id) : Boolean(adoptedOutput(segment)),
-                }))})),files:items.map(item=>item.name)};
-            const entry = {kind:'zip',name:deliveryName(project.title+(episodeIds ? ' · 全自动交付' : ' · 全集包'))+'.zip',items,manifest};
-            return downloadDelivery(entry,true);
-        }));
-    }
     const history = project.deliveries || [];
     if(history.length) body.append(node('h3','交付记录'));
     for(const entry of history){
         const label = new Date(entry.created).toLocaleString()+' · '+entry.name;
-        if(entry.canvasId){
+        if(entry.kind === 'local' && (entry.folder || entry.relativeFolder)){
+            body.append(dialogAction('📁 打开 · '+label,async()=>{
+                const folder = entry.folder || entry.relativeFolder;
+                await openLocalDeliveryFolder(folder);
+                set('segmentActionStatus','已打开文件夹：'+folder);
+            }));
+        } else if(entry.canvasId){
             const link = node('a',label,'action'); link.href = '/static/canvas.html?id='+encodeURIComponent(entry.canvasId);
             link.target = '_blank'; link.rel = 'noopener'; body.append(link);
         } else body.append(dialogAction(label,()=>downloadDelivery(entry)));
@@ -8621,7 +9295,18 @@ function wire(){
     $('generationRoute').addEventListener('change',renderGenerationRoute);
     $('generationProvider').addEventListener('change',()=>renderModelList());
     $('workflowName').addEventListener('change',loadWorkflowFields);
-    $('saveConfig').addEventListener('click',()=>{ try { saveConfig(); } catch(error){ set('configStatus',error.message); } });
+    if($('telaModel')) $('telaModel').addEventListener('change',()=>fillTelaPresetFields(value('telaModel')));
+    if($('telaSizeTier')) $('telaSizeTier').addEventListener('change',syncTelaSizeTierUI);
+    if($('runTelaDoctor')) $('runTelaDoctor').addEventListener('click',()=>runTelaDoctorCheck());
+    if($('resetTelaBaseline')) $('resetTelaBaseline').addEventListener('click',async()=>{
+        try {
+            const saved = await api('/api/tela/preset/reset',post({}));
+            telaBackendState = {...(telaBackendState || {}),...saved};
+            await loadTelaBackendConfig();
+            set('configStatus','已恢复 RTX 4080 FL2VA 8 步 Turbo 基线预设。');
+        } catch(error){ set('configStatus','恢复基线预设失败：'+error.message); }
+    });
+    $('saveConfig').addEventListener('click',async()=>{ try { await saveConfig(); } catch(error){ set('configStatus',error.message); } });
     $('openVideos').addEventListener('click',()=>window.open('/static/video-library.html','_blank','noopener'));
     window.addEventListener('message', event=>{
         if(event.origin !== location.origin || event.source !== window.parent || !project) return;
