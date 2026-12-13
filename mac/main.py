@@ -2356,6 +2356,14 @@ UPDATE_DRAMA_RUNTIME_FILES = {
 UPDATE_WORKFLOW_RUNTIME_FILES = {
     "workflows/LTXDirectorv2-API.json",
     "workflows/LTXDirectorv2-API.config.json",
+    "workflows/drama-moss-scene-prop.json",
+    "workflows/drama-moss-scene-prop.config.json",
+    "workflows/drama-3d-char-moss-krea2-qwen21.json",
+    "workflows/drama-3d-char-moss-krea2-qwen21.config.json",
+    "workflows/drama-live-char-krea2-seedvr2-qwen21.json",
+    "workflows/drama-live-char-krea2-seedvr2-qwen21.config.json",
+    "workflows/drama-local-h3-chenyu-8ref.json",
+    "workflows/drama-local-h3-chenyu-8ref.config.json",
 }
 RELEASE_RUNTIME_FOLDER = "release-runtime"
 
@@ -21323,25 +21331,27 @@ def generate(req: GenerateRequest):
 
         seed = random.randint(1, 4294967295)
 
-        if "23" in workflow and req.prompt:
-            workflow["23"]["inputs"]["text"] = req.prompt
-        if "144" in workflow:
-            workflow["144"]["inputs"]["width"] = req.width
-            workflow["144"]["inputs"]["height"] = req.height
-        if "22" in workflow:
-            workflow["22"]["inputs"]["seed"] = seed
-        if "158" in workflow:
-            workflow["158"]["inputs"]["noise_seed"] = seed
-        for node_id in ["146", "181"]:
-            if node_id in workflow and "inputs" in workflow[node_id] and "seed" in workflow[node_id]["inputs"]:
-                workflow[node_id]["inputs"]["seed"] = seed
-        if "184" in workflow and "inputs" in workflow["184"] and "seed" in workflow["184"]["inputs"]:
-            workflow["184"]["inputs"]["seed"] = seed
-        if "172" in workflow and "inputs" in workflow["172"] and "seed" in workflow["172"]["inputs"]:
-            workflow["172"]["inputs"]["seed"] = seed
-        if "14" in workflow and "inputs" in workflow["14"] and "seed" in workflow["14"]["inputs"]:
-            workflow["14"]["inputs"]["seed"] = seed
+        if is_builtin_workflow(req.workflow_json):
+            if "23" in workflow and req.prompt:
+                workflow["23"]["inputs"]["text"] = req.prompt
+            if "144" in workflow:
+                workflow["144"]["inputs"]["width"] = req.width
+                workflow["144"]["inputs"]["height"] = req.height
+            if "22" in workflow:
+                workflow["22"]["inputs"]["seed"] = seed
+            if "158" in workflow:
+                workflow["158"]["inputs"]["noise_seed"] = seed
+            for node_id in ["146", "181"]:
+                if node_id in workflow and "inputs" in workflow[node_id] and "seed" in workflow[node_id]["inputs"]:
+                    workflow[node_id]["inputs"]["seed"] = seed
+            if "184" in workflow and "inputs" in workflow["184"] and "seed" in workflow["184"]["inputs"]:
+                workflow["184"]["inputs"]["seed"] = seed
+            if "172" in workflow and "inputs" in workflow["172"] and "seed" in workflow["172"]["inputs"]:
+                workflow["172"]["inputs"]["seed"] = seed
+            if "14" in workflow and "inputs" in workflow["14"] and "seed" in workflow["14"]["inputs"]:
+                workflow["14"]["inputs"]["seed"] = seed
 
+        explicit_seed_nodes = set()
         for node_id, node_inputs in req.params.items():
             if node_id in workflow:
                 if "inputs" not in workflow[node_id]:
@@ -21351,12 +21361,60 @@ def generate(req: GenerateRequest):
                         workflow[node_id]["inputs"].pop(input_name, None)
                         continue
                     workflow[node_id]["inputs"][input_name] = value
+                    if input_name in ("seed", "noise_seed"):
+                        explicit_seed_nodes.add(str(node_id))
             elif isinstance(node_inputs, dict) and node_inputs.get("class_type") and isinstance(node_inputs.get("inputs"), dict):
                 workflow[str(node_id)] = {
                     "class_type": str(node_inputs.get("class_type")),
                     "inputs": node_inputs.get("inputs") or {},
                     "_meta": node_inputs.get("_meta") if isinstance(node_inputs.get("_meta"), dict) else {"title": str(node_inputs.get("class_type"))},
                 }
+
+        # 非内置工作流：
+        # 1) 裁剪未绑定实图的可选参考图 LoadImage 占位节点（__OPTIONAL_REF_IMAGE__），并紧缩 MiniMaxH3ReferenceToVideo 的 ref_images 槽位；
+        # 2) 为未显式传参的多步采样器（steps > 1）及 RandomNoise 自动派生随机种子，保留 1 步放大器（如 SeedVR2）原固定种子。
+        if not is_builtin_workflow(req.workflow_json):
+            removed_optional_nodes = set()
+            for nid, node_def in list(workflow.items()):
+                if not isinstance(node_def, dict):
+                    continue
+                if str(node_def.get("class_type") or "") == "LoadImage":
+                    img_val = (node_def.get("inputs") or {}).get("image")
+                    if img_val in ("__OPTIONAL_REF_IMAGE__", "", None):
+                        removed_optional_nodes.add(str(nid))
+                        workflow.pop(nid, None)
+            if removed_optional_nodes:
+                for nid, node_def in workflow.items():
+                    if not isinstance(node_def, dict) or not isinstance(node_def.get("inputs"), dict):
+                        continue
+                    node_in = node_def["inputs"]
+                    for k in list(node_in.keys()):
+                        v = node_in.get(k)
+                        if isinstance(v, list) and len(v) >= 2 and str(v[0]) in removed_optional_nodes:
+                            node_in.pop(k, None)
+                    if str(node_def.get("class_type") or "") == "MiniMaxH3ReferenceToVideo":
+                        ref_items = []
+                        for k in list(node_in.keys()):
+                            m_ref = re.fullmatch(r"ref_images\.ref_image_(\d+)", str(k))
+                            if m_ref:
+                                ref_items.append((int(m_ref.group(1)), node_in.pop(k)))
+                        ref_items.sort(key=lambda pair: pair[0])
+                        for new_idx, (_, link_val) in enumerate(ref_items):
+                            node_in[f"ref_images.ref_image_{new_idx}"] = link_val
+            for nid, node_def in workflow.items():
+                if str(nid) in explicit_seed_nodes or not isinstance(node_def, dict):
+                    continue
+                ct = str(node_def.get("class_type") or "")
+                node_in = node_def.get("inputs")
+                if not isinstance(node_in, dict):
+                    continue
+                if ct in ("KSampler", "KSamplerAdvanced", "RandomNoise"):
+                    steps_val = node_in.get("steps")
+                    if isinstance(steps_val, (int, float)) and steps_val <= 1:
+                        continue
+                    for sk in ("seed", "noise_seed"):
+                        if sk in node_in and isinstance(node_in[sk], (int, float)):
+                            node_in[sk] = random.randint(1, 4294967295)
 
         p = {"prompt": workflow, "client_id": CLIENT_ID}
         data = json.dumps(p).encode('utf-8')
@@ -21961,6 +22019,267 @@ def runninghub_collect_workflow_fields(workflow_json):
 class ComfyInstancesPayload(BaseModel):
     instances: List[str] = []
 
+class ComfyAutoConnectPayload(BaseModel):
+    address: str = ""
+
+class ComfyFreePayload(BaseModel):
+    address: str = ""
+    wait: bool = True
+    max_wait_sec: float = 8.0
+
+COMFYUI_AUTO_PROBE_DEFAULTS = ("127.0.0.1:8188", "localhost:8188", "127.0.0.1:8189")
+
+def _normalize_comfy_addr(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^https?://", "", s).rstrip("/")
+    if ":" not in s:
+        return ""
+    host, _, port = s.rpartition(":")
+    if not host or not port.isdigit():
+        return ""
+    return s
+
+def _probe_comfyui_instance(addr: str, timeout: float = 2.0) -> Dict[str, Any]:
+    info: Dict[str, Any] = {
+        "connected": False,
+        "address": addr,
+        "comfyui_version": "",
+        "gpu_name": "",
+        "vram_total_gb": 0.0,
+        "vram_free_gb": 0.0,
+        "queue_running": 0,
+        "queue_pending": 0,
+        "error": "",
+    }
+    try:
+        with urllib.request.urlopen(f"http://{addr}/system_stats", timeout=timeout) as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+        sys_info = stats.get("system") or {}
+        devices = stats.get("devices") or []
+        info["connected"] = True
+        info["comfyui_version"] = str(sys_info.get("comfyui_version") or "")
+        if devices and isinstance(devices[0], dict):
+            dev = devices[0]
+            info["gpu_name"] = str(dev.get("name") or "")
+            vtot = float(dev.get("vram_total") or 0)
+            vfree = float(dev.get("vram_free") or 0)
+            info["vram_total_gb"] = round(vtot / (1024 ** 3), 1) if vtot else 0.0
+            info["vram_free_gb"] = round(vfree / (1024 ** 3), 1) if vfree else 0.0
+        try:
+            with urllib.request.urlopen(f"http://{addr}/queue", timeout=timeout) as qresp:
+                qdata = json.loads(qresp.read().decode("utf-8"))
+            info["queue_running"] = len(qdata.get("queue_running") or [])
+            info["queue_pending"] = len(qdata.get("queue_pending") or [])
+        except Exception:
+            pass
+    except Exception as exc:
+        info["error"] = str(exc)
+    return info
+
+def _apply_comfyui_instances(cleaned: List[str], persist: bool = True) -> None:
+    global COMFYUI_INSTANCES, COMFYUI_ADDRESS, BACKEND_LOCAL_LOAD
+    if persist:
+        update_env_values({"COMFYUI_INSTANCES": ",".join(cleaned)})
+    COMFYUI_INSTANCES = list(cleaned)
+    COMFYUI_ADDRESS = cleaned[0]
+    new_load = {addr: 0 for addr in cleaned}
+    for addr, n in (BACKEND_LOCAL_LOAD or {}).items():
+        if addr in new_load:
+            new_load[addr] = n
+    BACKEND_LOCAL_LOAD = new_load
+
+def _resolve_comfyui_connection(preferred_address: str = "", auto_connect: bool = True) -> Dict[str, Any]:
+    candidates: List[str] = []
+    pref = _normalize_comfy_addr(preferred_address)
+    if pref:
+        candidates.append(pref)
+    for addr in COMFYUI_INSTANCES:
+        norm = _normalize_comfy_addr(addr)
+        if norm and norm not in candidates:
+            candidates.append(norm)
+    if auto_connect:
+        for addr in COMFYUI_AUTO_PROBE_DEFAULTS:
+            if addr not in candidates:
+                candidates.append(addr)
+
+    last_err = ""
+    for addr in candidates:
+        res = _probe_comfyui_instance(addr, timeout=1.8)
+        if res["connected"]:
+            auto_saved = False
+            if auto_connect and (not COMFYUI_INSTANCES or COMFYUI_INSTANCES[0] != addr or addr not in COMFYUI_INSTANCES):
+                merged = [addr] + [a for a in COMFYUI_INSTANCES if a != addr]
+                try:
+                    _apply_comfyui_instances(merged, persist=True)
+                    auto_saved = True
+                except Exception:
+                    _apply_comfyui_instances(merged, persist=False)
+            return {**res, "instances": list(COMFYUI_INSTANCES), "auto_connected": auto_saved}
+        last_err = res.get("error") or last_err
+
+    return {
+        "connected": False,
+        "address": COMFYUI_INSTANCES[0] if COMFYUI_INSTANCES else "127.0.0.1:8188",
+        "instances": list(COMFYUI_INSTANCES),
+        "auto_connected": False,
+        "comfyui_version": "",
+        "gpu_name": "",
+        "vram_total_gb": 0.0,
+        "vram_free_gb": 0.0,
+        "queue_running": 0,
+        "queue_pending": 0,
+        "error": last_err or "未检测到运行中的本地 ComfyUI（请先启动 ComfyUI，默认端口 8188）",
+    }
+
+@app.get("/api/comfyui/status")
+def get_comfyui_status(auto_connect: bool = True):
+    return _resolve_comfyui_connection(auto_connect=auto_connect)
+
+@app.post("/api/comfyui/auto-connect")
+def auto_connect_comfyui(payload: Optional[ComfyAutoConnectPayload] = None):
+    raw_addr = (payload.address if payload else "") or ""
+    if raw_addr.strip() and not _normalize_comfy_addr(raw_addr):
+        raise HTTPException(status_code=400, detail=f"地址不合法：{raw_addr}（应为 host:port，例如 127.0.0.1:8188）")
+    return _resolve_comfyui_connection(preferred_address=raw_addr, auto_connect=True)
+
+def _free_single_comfyui_instance(addr: str, wait_for_release: bool = True, max_wait_sec: float = 8.0) -> Dict[str, Any]:
+    """Send POST /free (unload_models + free_memory) to a ComfyUI instance and wait until VRAM/RAM stabilizes."""
+    before = _probe_comfyui_instance(addr, timeout=2.0)
+    if not before.get("connected"):
+        return {
+            "address": addr,
+            "ok": False,
+            "skipped": True,
+            "error": before.get("error") or "未连接",
+        }
+
+    # 读取初始 RAM
+    def _read_mem_stats():
+        with urllib.request.urlopen(f"http://{addr}/system_stats", timeout=2.0) as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+        sys_info = stats.get("system") or {}
+        devs = stats.get("devices") or []
+        dev = devs[0] if devs and isinstance(devs[0], dict) else {}
+        return {
+            "vram_free_gb": round(float(dev.get("vram_free") or 0) / (1024 ** 3), 2),
+            "vram_total_gb": round(float(dev.get("vram_total") or 0) / (1024 ** 3), 2),
+            "torch_vram_total_gb": round(float(dev.get("torch_vram_total") or 0) / (1024 ** 3), 2),
+            "ram_free_gb": round(float(sys_info.get("ram_free") or 0) / (1024 ** 3), 2),
+            "ram_total_gb": round(float(sys_info.get("ram_total") or 0) / (1024 ** 3), 2),
+        }
+
+    try:
+        mem_before = _read_mem_stats()
+    except Exception:
+        mem_before = {
+            "vram_free_gb": before.get("vram_free_gb", 0.0),
+            "vram_total_gb": before.get("vram_total_gb", 0.0),
+            "torch_vram_total_gb": 0.0,
+            "ram_free_gb": 0.0,
+            "ram_total_gb": 0.0,
+        }
+
+    try:
+        body = json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://{addr}/free",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            status = getattr(resp, "status", 200)
+        if status >= 400:
+            return {"address": addr, "ok": False, "error": f"ComfyUI /free 返回 HTTP {status}"}
+    except Exception as exc:
+        return {"address": addr, "ok": False, "error": str(exc)}
+
+    mem_after = dict(mem_before)
+    waited = 0.0
+    # ComfyUI 的 /free 是异步设置 prompt_queue flag；需要轮询等待显存/内存真正归还给系统后再返回。
+    # 兼容 comfy-aimdo 动态显存（torch_vram_total 可能常为 0.03GB 但实际 vram_free 仅 4GB）：以 vram_free 与 ram_free 稳定为准。
+    if wait_for_release and not before.get("queue_running"):
+        deadline = time.time() + max(0.5, min(15.0, float(max_wait_sec or 8.0)))
+        t0 = time.time()
+        last_vram = mem_before["vram_free_gb"]
+        last_ram = mem_before["ram_free_gb"]
+        vram_total = mem_before["vram_total_gb"]
+        already_free = vram_total > 0 and mem_before["vram_free_gb"] >= vram_total * 0.72
+        stable_hits = 0
+        while time.time() < deadline:
+            time.sleep(0.4)
+            waited = round(time.time() - t0, 2)
+            try:
+                cur = _read_mem_stats()
+                mem_after = cur
+                released = (
+                    already_free
+                    or cur["vram_free_gb"] >= mem_before["vram_free_gb"] + 0.5
+                    or (vram_total > 0 and cur["vram_free_gb"] >= vram_total * 0.72)
+                )
+                if released and waited >= 0.7 and abs(cur["vram_free_gb"] - last_vram) <= 0.15 and abs(cur["ram_free_gb"] - last_ram) <= 0.6:
+                    stable_hits += 1
+                    if stable_hits >= 2:
+                        break
+                else:
+                    stable_hits = 0
+                last_vram = cur["vram_free_gb"]
+                last_ram = cur["ram_free_gb"]
+            except Exception:
+                break
+
+    return {
+        "address": addr,
+        "ok": True,
+        "queue_running": before.get("queue_running", 0),
+        "vram_before_free_gb": mem_before["vram_free_gb"],
+        "vram_after_free_gb": mem_after["vram_free_gb"],
+        "vram_total_gb": mem_after["vram_total_gb"],
+        "vram_freed_gb": round(max(0.0, mem_after["vram_free_gb"] - mem_before["vram_free_gb"]), 2),
+        "ram_before_free_gb": mem_before["ram_free_gb"],
+        "ram_after_free_gb": mem_after["ram_free_gb"],
+        "ram_total_gb": mem_after["ram_total_gb"],
+        "ram_freed_gb": round(max(0.0, mem_after["ram_free_gb"] - mem_before["ram_free_gb"]), 2),
+        "waited_sec": waited,
+    }
+
+def _free_comfyui_memory(addresses: Optional[List[str]] = None, wait_for_release: bool = True, max_wait_sec: float = 8.0) -> Dict[str, Any]:
+    targets: List[str] = []
+    for raw in (addresses or COMFYUI_INSTANCES or ["127.0.0.1:8188"]):
+        norm = _normalize_comfy_addr(raw)
+        if norm and norm not in targets:
+            targets.append(norm)
+    results = [_free_single_comfyui_instance(addr, wait_for_release=wait_for_release, max_wait_sec=max_wait_sec) for addr in targets]
+    ok_list = [item for item in results if item.get("ok")]
+    primary = ok_list[0] if ok_list else (results[0] if results else {})
+    return {
+        "ok": bool(ok_list),
+        "freed_any": bool(ok_list),
+        "results": results,
+        "address": primary.get("address", ""),
+        "vram_free_gb": primary.get("vram_after_free_gb", 0.0),
+        "vram_total_gb": primary.get("vram_total_gb", 0.0),
+        "vram_freed_gb": primary.get("vram_freed_gb", 0.0),
+        "ram_free_gb": primary.get("ram_after_free_gb", 0.0),
+        "ram_total_gb": primary.get("ram_total_gb", 0.0),
+        "ram_freed_gb": primary.get("ram_freed_gb", 0.0),
+    }
+
+@app.post("/api/comfyui/free")
+def free_comfyui_memory(payload: Optional[ComfyFreePayload] = None):
+    raw_addr = (payload.address if payload else "") or ""
+    addresses = None
+    if raw_addr.strip():
+        norm = _normalize_comfy_addr(raw_addr)
+        if not norm:
+            raise HTTPException(status_code=400, detail=f"地址不合法：{raw_addr}")
+        addresses = [norm]
+    wait_flag = True if payload is None else bool(payload.wait)
+    max_wait = 8.0 if payload is None else float(payload.max_wait_sec or 8.0)
+    return _free_comfyui_memory(addresses=addresses, wait_for_release=wait_flag, max_wait_sec=max_wait)
+
 @app.get("/api/comfyui/instances")
 def get_comfyui_instances():
     return {"instances": COMFYUI_INSTANCES}
@@ -21985,20 +22304,11 @@ def save_comfyui_instances(payload: ComfyInstancesPayload):
         cleaned.append(s)
     if not cleaned:
         raise HTTPException(status_code=400, detail="至少保留一个 ComfyUI 后端地址")
-    # 写入 env 文件
+    # 写入 env 文件并更新进程全局变量
     try:
-        update_env_values({"COMFYUI_INSTANCES": ",".join(cleaned)})
+        _apply_comfyui_instances(cleaned, persist=True)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"写入 env 失败：{e}")
-    # 更新进程中的全局变量
-    global COMFYUI_INSTANCES, COMFYUI_ADDRESS, BACKEND_LOCAL_LOAD
-    COMFYUI_INSTANCES = cleaned
-    COMFYUI_ADDRESS = cleaned[0]
-    new_load = {addr: 0 for addr in cleaned}
-    for addr, n in (BACKEND_LOCAL_LOAD or {}).items():
-        if addr in new_load:
-            new_load[addr] = n
-    BACKEND_LOCAL_LOAD = new_load
     return {"instances": COMFYUI_INSTANCES}
 
 @app.get("/api/workflows")

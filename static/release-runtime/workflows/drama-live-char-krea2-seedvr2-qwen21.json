@@ -1,0 +1,474 @@
+{
+  "17": {
+    "class_type": "ResolutionSelector",
+    "inputs": {
+      "aspect_ratio": "9:16 (Portrait Widescreen)",
+      "megapixels": 1.0,
+      "multiple": 8
+    },
+    "_meta": {
+      "title": "真人单采分辨率（9:16 / 1MP）"
+    }
+  },
+  "16": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": [
+        "17",
+        0
+      ],
+      "height": [
+        "17",
+        1
+      ],
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "空Latent"
+    }
+  },
+  "26": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "krea2_turbo_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Krea2 主模型"
+    }
+  },
+  "29": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Krea2 文本编码器"
+    }
+  },
+  "165": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "29",
+        0
+      ],
+      "text": ""
+    },
+    "_meta": {
+      "title": "真人角色提示词"
+    }
+  },
+  "15": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "165",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Krea2 零条件(负向)"
+    }
+  },
+  "24": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    },
+    "_meta": {
+      "title": "Krea2 VAE"
+    }
+  },
+  "186": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "26",
+        0
+      ],
+      "positive": [
+        "165",
+        0
+      ],
+      "negative": [
+        "15",
+        0
+      ],
+      "latent_image": [
+        "16",
+        0
+      ],
+      "seed": 123456789,
+      "steps": 8,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "Krea2 单采极清"
+    }
+  },
+  "14": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "186",
+        0
+      ],
+      "vae": [
+        "24",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Krea2 VAE解码"
+    }
+  },
+  "102": {
+    "class_type": "ResizeImageMaskNode",
+    "inputs": {
+      "input": [
+        "14",
+        0
+      ],
+      "resize_type": "scale by multiplier",
+      "resize_type.multiplier": 1.5,
+      "scale_method": "lanczos"
+    },
+    "_meta": {
+      "title": "1.5x 缩放准备"
+    }
+  },
+  "101": {
+    "class_type": "SeedVR2Preprocess",
+    "inputs": {
+      "resized_images": [
+        "102",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SeedVR2 预处理"
+    }
+  },
+  "103": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "seedvr2_ema_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "SeedVR2 VAE"
+    }
+  },
+  "99": {
+    "class_type": "VAEEncodeTiled",
+    "inputs": {
+      "pixels": [
+        "101",
+        0
+      ],
+      "vae": [
+        "103",
+        0
+      ],
+      "tile_size": 512,
+      "overlap": 128,
+      "temporal_size": 4096,
+      "temporal_overlap": 8
+    },
+    "_meta": {
+      "title": "SeedVR2 分块编码"
+    }
+  },
+  "107": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "SeedVR2 3B 模型"
+    }
+  },
+  "100": {
+    "class_type": "SeedVR2Conditioning",
+    "inputs": {
+      "model": [
+        "107",
+        0
+      ],
+      "vae_conditioning": [
+        "99",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SeedVR2 条件"
+    }
+  },
+  "96": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "107",
+        0
+      ],
+      "positive": [
+        "100",
+        0
+      ],
+      "negative": [
+        "100",
+        1
+      ],
+      "latent_image": [
+        "99",
+        0
+      ],
+      "seed": 959948902156062,
+      "steps": 1,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "SeedVR2 放大采样"
+    }
+  },
+  "98": {
+    "class_type": "VAEDecodeTiled",
+    "inputs": {
+      "samples": [
+        "96",
+        0
+      ],
+      "vae": [
+        "103",
+        0
+      ],
+      "tile_size": 512,
+      "overlap": 128,
+      "temporal_size": 4096,
+      "temporal_overlap": 8
+    },
+    "_meta": {
+      "title": "SeedVR2 分块解码"
+    }
+  },
+  "97": {
+    "class_type": "SeedVR2PostProcessing",
+    "inputs": {
+      "images": [
+        "98",
+        0
+      ],
+      "original_resized_images": [
+        "102",
+        0
+      ],
+      "color_correction_method": "adain"
+    },
+    "_meta": {
+      "title": "SeedVR2 色彩校准"
+    }
+  },
+  "110": {
+    "class_type": "ImageSmartSharpen+",
+    "inputs": {
+      "image": [
+        "97",
+        0
+      ],
+      "noise_radius": 7,
+      "preserve_edges": 0.75,
+      "sharpen": 5,
+      "ratio": 0.5
+    },
+    "_meta": {
+      "title": "智能锐化"
+    }
+  },
+  "199": {
+    "class_type": "easy cleanGpuUsed",
+    "inputs": {
+      "anything": [
+        "110",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "清显存（SeedVR2→Qwen2.1）"
+    }
+  },
+  "200": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Qwen2.1 主模型"
+    }
+  },
+  "203": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "200",
+        0
+      ],
+      "lora_name": "qwen2.1image\\Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r256.safetensors",
+      "strength_model": 1.0
+    },
+    "_meta": {
+      "title": "6步加速LoRA"
+    }
+  },
+  "201": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Qwen2.1 文本编码器"
+    }
+  },
+  "202": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "_meta": {
+      "title": "Qwen2.1 VAE"
+    }
+  },
+  "204": {
+    "class_type": "CR Prompt Text",
+    "inputs": {
+      "prompt": "画面由正中视觉中轴线自然对称划分为左右并列的双联展示区域。左右两部分共享同一面平整、连续无缝且绝对纯净的哑光中性浅灰色摄影棚背景纸，画面中央没有任何实体分割黑线、装饰边框、分割槽或排版辅助线，纯粹依靠构图本身的朝向差异形成左右呼应的视觉平衡。整幅作品呈现同一位成年模特的两种互补视角：左半幅为完整无缺、没有任何裁切的正面站立全身肖像，右半幅为同一人物的正侧面九十度站立全身肖像，侧脸轮廓、鼻梁与下颌线清晰可见。左右两视图在角色容貌骨相、妆容发型、服装面料与版型、配饰位置、色彩搭配以及摄影棚光影逻辑上保持绝对严谨的同一性，人物身高比例与视线高度完全一致，以专业角色设计设定板（character turnaround sheet）的严整语言交付。正面直射柔光，无硬阴影。"
+    },
+    "_meta": {
+      "title": "真人二视图提示词"
+    }
+  },
+  "205": {
+    "class_type": "ResolutionSelector",
+    "inputs": {
+      "aspect_ratio": "4:3 (Standard)",
+      "megapixels": 1.6,
+      "multiple": 32
+    },
+    "_meta": {
+      "title": "二视图分辨率（4:3 / 1.6MP）"
+    }
+  },
+  "206": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": [
+        "205",
+        0
+      ],
+      "height": [
+        "205",
+        1
+      ],
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "二视图空Latent"
+    }
+  },
+  "207": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+      "clip": [
+        "201",
+        0
+      ],
+      "vae": [
+        "202",
+        0
+      ],
+      "prompt": [
+        "204",
+        0
+      ],
+      "negative_prompt": "",
+      "resolution": 1024,
+      "images.image_1": [
+        "199",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Qwen2.1 参考图编码"
+    }
+  },
+  "208": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "203",
+        0
+      ],
+      "positive": [
+        "207",
+        0
+      ],
+      "negative": [
+        "207",
+        1
+      ],
+      "latent_image": [
+        "206",
+        0
+      ],
+      "seed": 681357123456789,
+      "steps": 6,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "Qwen2.1 二视图采样"
+    }
+  },
+  "209": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "208",
+        0
+      ],
+      "vae": [
+        "202",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Qwen2.1 VAE解码"
+    }
+  },
+  "210": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "209",
+        0
+      ],
+      "filename_prefix": "Krea2-二视图-%date:yyyyMMddhhmmss%"
+    },
+    "_meta": {
+      "title": "保存 真人二视图"
+    }
+  }
+}

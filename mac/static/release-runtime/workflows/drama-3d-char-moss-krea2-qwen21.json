@@ -1,0 +1,551 @@
+{
+  "10": {
+    "class_type": "PrimitiveStringMultiline",
+    "inputs": {
+      "value": ""
+    },
+    "_meta": {
+      "title": "3D漫剧定妆图提示词"
+    }
+  },
+  "11": {
+    "class_type": "ResolutionSelector",
+    "inputs": {
+      "aspect_ratio": "3:4 (Portrait Standard)",
+      "megapixels": 1.2,
+      "multiple": 16
+    },
+    "_meta": {
+      "title": "定妆图分辨率（3:4 / 1.2MP）"
+    }
+  },
+  "12": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": [
+        "11",
+        0
+      ],
+      "height": [
+        "11",
+        1
+      ],
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "空Latent（1.2MP）"
+    }
+  },
+  "13": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "moss_image_base_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "MOSS Base 模型"
+    }
+  },
+  "14": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "moss_image_sft_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "MOSS SFT 模型"
+    }
+  },
+  "15": {
+    "class_type": "MOSSMergePreset",
+    "inputs": {
+      "base_model": [
+        "13",
+        0
+      ],
+      "sft_model": [
+        "14",
+        0
+      ],
+      "preset": "Balanced",
+      "strength": 1,
+      "merge_info": "Balanced | strength 1.00\nvideo_embedder=0.20  text_proj=0.20  text_blocks=0.16/0.16\ntime_embedding=0.24  shared_modulation=0.20\nlayers: L00=0.15 L01=0.15 L02=0.15 L03=0.15 L04=0.15 L05=0.15 L06=0.15 L07=0.15 L08=0.20 L09=0.20 L10=0.20 L11=0.20 L12=0.20 L13=0.20 L14=0.30 L15=0.30 L16=0.30 L17=0.30 L18=0.30 L19=0.30 L20=0.30 L21=0.30 L22=0.45 L23=0.45 L24=0.45 L25=0.45 L26=0.45 L27=0.45 L28=0.45 L29=0.45 L30=0.60 L31=0.60 L32=0.60 L33=0.60 L34=0.60 L35=0.60 L36=0.72 L37=0.72 L38=0.72 L39=0.72 L40=0.72 L41=0.72\nfinal_norm=0.20  final_linear=0.35  video_head=0.20",
+      "m_video_embedder": 0.2,
+      "m_text_proj": 0.2,
+      "m_text_block0": 0.16,
+      "m_text_block1": 0.16,
+      "m_time": 0.24,
+      "m_shared": 0.2,
+      "m_L00": 0.15,
+      "m_L01": 0.15,
+      "m_L02": 0.15,
+      "m_L03": 0.15,
+      "m_L04": 0.15,
+      "m_L05": 0.15,
+      "m_L06": 0.15,
+      "m_L07": 0.15,
+      "m_L08": 0.2,
+      "m_L09": 0.2,
+      "m_L10": 0.2,
+      "m_L11": 0.2,
+      "m_L12": 0.2,
+      "m_L13": 0.2,
+      "m_L14": 0.3,
+      "m_L15": 0.3,
+      "m_L16": 0.3,
+      "m_L17": 0.3,
+      "m_L18": 0.3,
+      "m_L19": 0.3,
+      "m_L20": 0.3,
+      "m_L21": 0.3,
+      "m_L22": 0.45,
+      "m_L23": 0.45,
+      "m_L24": 0.45,
+      "m_L25": 0.45,
+      "m_L26": 0.45,
+      "m_L27": 0.45,
+      "m_L28": 0.45,
+      "m_L29": 0.45,
+      "m_L30": 0.6,
+      "m_L31": 0.6,
+      "m_L32": 0.6,
+      "m_L33": 0.6,
+      "m_L34": 0.6,
+      "m_L35": 0.6,
+      "m_L36": 0.72,
+      "m_L37": 0.72,
+      "m_L38": 0.72,
+      "m_L39": 0.72,
+      "m_L40": 0.72,
+      "m_L41": 0.72,
+      "m_final_norm": 0.2,
+      "m_final_linear": 0.35,
+      "m_head": 0.2
+    },
+    "_meta": {
+      "title": "MOSS Base+SFT 融合（Balanced）"
+    }
+  },
+  "16": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+      "type": "moss_image",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "MOSS 文本编码器"
+    }
+  },
+  "17": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "16",
+        0
+      ],
+      "text": [
+        "10",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "MOSS 正向编码"
+    }
+  },
+  "18": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "16",
+        0
+      ],
+      "text": "2D flat anime, cel shading, thick black outlines, lineart, sketch, low quality, worst quality, blurry, deformed anatomy, bad proportions, extra limbs, fused fingers, cluttered background, multiple characters, text, watermark, signature"
+    },
+    "_meta": {
+      "title": "MOSS 负向编码（3D漫剧适配）"
+    }
+  },
+  "19": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    },
+    "_meta": {
+      "title": "MOSS VAE (Flux2)"
+    }
+  },
+  "20": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "15",
+        0
+      ],
+      "positive": [
+        "17",
+        0
+      ],
+      "negative": [
+        "18",
+        0
+      ],
+      "latent_image": [
+        "12",
+        0
+      ],
+      "seed": 1037965263327240,
+      "steps": 35,
+      "cfg": 2.5,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "MOSS 一采"
+    }
+  },
+  "21": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "20",
+        0
+      ],
+      "vae": [
+        "19",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "MOSS VAE解码"
+    }
+  },
+  "22": {
+    "class_type": "easy cleanGpuUsed",
+    "inputs": {
+      "anything": [
+        "21",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "清显存（MOSS→Krea2）"
+    }
+  },
+  "23": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "krea2_turbo_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Krea2 主模型"
+    }
+  },
+  "25": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Krea2 文本编码器"
+    }
+  },
+  "26": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "25",
+        0
+      ],
+      "text": [
+        "10",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Krea2 正向编码"
+    }
+  },
+  "27": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "26",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Krea2 零条件(负向)"
+    }
+  },
+  "28": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    },
+    "_meta": {
+      "title": "Krea2 VAE"
+    }
+  },
+  "29": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": [
+        "22",
+        0
+      ],
+      "vae": [
+        "28",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Krea2 VAE编码"
+    }
+  },
+  "30": {
+    "class_type": "LatentUpscaleBy",
+    "inputs": {
+      "samples": [
+        "29",
+        0
+      ],
+      "upscale_method": "bicubic",
+      "scale_by": 1.0
+    },
+    "_meta": {
+      "title": "二采倍率（1.0=保持1.2MP）"
+    }
+  },
+  "31": {
+    "class_type": "KSamplerAdvanced",
+    "inputs": {
+      "model": [
+        "23",
+        0
+      ],
+      "positive": [
+        "26",
+        0
+      ],
+      "negative": [
+        "27",
+        0
+      ],
+      "latent_image": [
+        "30",
+        0
+      ],
+      "add_noise": "enable",
+      "noise_seed": 265436360469533,
+      "steps": 8,
+      "cfg": 1.0,
+      "sampler_name": "er_sde",
+      "scheduler": "beta",
+      "start_at_step": 5,
+      "end_at_step": 99,
+      "return_with_leftover_noise": "disable"
+    },
+    "_meta": {
+      "title": "Krea2 二采精修"
+    }
+  },
+  "32": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "31",
+        0
+      ],
+      "vae": [
+        "28",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Krea2 VAE解码"
+    }
+  },
+  "34": {
+    "class_type": "easy cleanGpuUsed",
+    "inputs": {
+      "anything": [
+        "32",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "清显存（Krea2→Qwen2.1）"
+    }
+  },
+  "35": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Qwen2.1 主模型"
+    }
+  },
+  "36": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "35",
+        0
+      ],
+      "lora_name": "qwen2.1image\\Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r256.safetensors",
+      "strength_model": 1.0
+    },
+    "_meta": {
+      "title": "6步加速LoRA"
+    }
+  },
+  "37": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Qwen2.1 文本编码器"
+    }
+  },
+  "38": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "_meta": {
+      "title": "Qwen2.1 VAE"
+    }
+  },
+  "39": {
+    "class_type": "CR Prompt Text",
+    "inputs": {
+      "prompt": "3D漫剧CG渲染风格的人物二视图设定照，纯灰色无接缝背景。严格参照参考图中的人物与3D漫剧画风质感，保持面部五官、发型、体型、服装款式、颜色、材质、配饰及手持道具一致，保留原有站姿与手势。画面左侧 1/2 区域为人物的正面大头特写，居中完整呈现发型与面部细节；画面右侧 1/2 区域为同一人物的正面全身站立照，完整呈现头部至鞋底，上下留有适当边距，左右两个主体比例协调、彼此不重叠。参考图未展示的下半身服装、鞋履及局部结构，依据已有设计合理补全，保持统一。柔和均匀的专业影棚布光，细腻自然的3D皮肤质感与服装材质，细节清晰，高分辨率。画面干净，无文字、标签、色卡、标尺、分割线或水印。"
+    },
+    "_meta": {
+      "title": "3D漫剧二视图提示词"
+    }
+  },
+  "40": {
+    "class_type": "ResolutionSelector",
+    "inputs": {
+      "aspect_ratio": "4:3 (Standard)",
+      "megapixels": 1.6,
+      "multiple": 32
+    },
+    "_meta": {
+      "title": "二视图分辨率（4:3 / 1.6MP）"
+    }
+  },
+  "41": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": [
+        "40",
+        0
+      ],
+      "height": [
+        "40",
+        1
+      ],
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "二视图空Latent"
+    }
+  },
+  "42": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+      "clip": [
+        "37",
+        0
+      ],
+      "vae": [
+        "38",
+        0
+      ],
+      "prompt": [
+        "39",
+        0
+      ],
+      "negative_prompt": "",
+      "resolution": 1024,
+      "images.image_1": [
+        "34",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Qwen2.1 参考图编码"
+    }
+  },
+  "43": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "36",
+        0
+      ],
+      "positive": [
+        "42",
+        0
+      ],
+      "negative": [
+        "42",
+        1
+      ],
+      "latent_image": [
+        "41",
+        0
+      ],
+      "seed": 681357123456789,
+      "steps": 6,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "Qwen2.1 二视图采样"
+    }
+  },
+  "44": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "43",
+        0
+      ],
+      "vae": [
+        "38",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Qwen2.1 VAE解码"
+    }
+  },
+  "45": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "44",
+        0
+      ],
+      "filename_prefix": "3D漫剧-二视图-%date:yyyyMMddhhmmss%"
+    },
+    "_meta": {
+      "title": "保存 3D漫剧二视图"
+    }
+  }
+}

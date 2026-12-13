@@ -1,0 +1,68 @@
+{
+  "title": "短剧·真人人物定妆图（Krea2单采+SeedVR2放大+Qwen2.1二视图）",
+  "fields": [
+    {
+      "id": "f_prompt",
+      "node": "165",
+      "input": "text",
+      "name": "真人角色提示词",
+      "type": "textarea",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": [],
+      "bind_prompt": true
+    },
+    {
+      "id": "f_seed",
+      "node": "186",
+      "input": "seed",
+      "name": "Krea2单采随机种子",
+      "type": "number",
+      "default": 123456789,
+      "min": 0,
+      "max": 4294967295,
+      "step": 1,
+      "options": [],
+      "random_enabled": true,
+      "bind_prompt": null
+    },
+    {
+      "id": "f_turnaround_ratio",
+      "node": "205",
+      "input": "aspect_ratio",
+      "name": "二视图画幅比例（可选）",
+      "type": "dropdown",
+      "default": "4:3 (Standard)",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": [
+        "1:1 (Square)",
+        "2:3 (Portrait Photo)",
+        "3:2 (Photo)",
+        "3:4 (Portrait Standard)",
+        "4:3 (Standard)",
+        "9:16 (Portrait Widescreen)",
+        "16:9 (Widescreen)",
+        "21:9 (Ultrawide)"
+      ],
+      "bind_prompt": null
+    },
+    {
+      "id": "f_turnaround_prompt",
+      "node": "204",
+      "input": "prompt",
+      "name": "二视图排版提示词（可选）",
+      "type": "textarea",
+      "default": "画面由正中视觉中轴线自然对称划分为左右并列的双联展示区域。左右两部分共享同一面平整、连续无缝且绝对纯净的哑光中性浅灰色摄影棚背景纸，画面中央没有任何实体分割黑线、装饰边框、分割槽或排版辅助线，纯粹依靠构图本身的朝向差异形成左右呼应的视觉平衡。整幅作品呈现同一位成年模特的两种互补视角：左半幅为完整无缺、没有任何裁切的正面站立全身肖像，右半幅为同一人物的正侧面九十度站立全身肖像，侧脸轮廓、鼻梁与下颌线清晰可见。左右两视图在角色容貌骨相、妆容发型、服装面料与版型、配饰位置、色彩搭配以及摄影棚光影逻辑上保持绝对严谨的同一性，人物身高比例与视线高度完全一致，以专业角色设计设定板（character turnaround sheet）的严整语言交付。正面直射柔光，无硬阴影。",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": [],
+      "bind_prompt": null
+    }
+  ],
+  "mini_cards": {}
+}

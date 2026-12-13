@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -107,12 +108,15 @@ def default_presets() -> Dict[str, Dict[str, Any]]:
             "lora": os.path.join("loras", "minimax_h3", "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"),
             "lora_weight": "1.0",
             "lora_mode": "fold",
+            "lora2": "",
+            "lora2_weight": "0.4",
+            "lora2_mode": "fold",
             "sampler": "euler",
             "cfg": 1.0,
             "shift": "6/3",
             "knots": FL2VA_TURBO_KNOTS,
             "steps": None,
-            "vram_budget": "13gb",
+            "vram_budget": "14500mb",
             "spark": "on",
             "audio": "generate",
             "size_tier": "standard",
@@ -130,12 +134,15 @@ def default_presets() -> Dict[str, Dict[str, Any]]:
             "lora": "",
             "lora_weight": "1.0",
             "lora_mode": "fold",
+            "lora2": "",
+            "lora2_weight": "0.4",
+            "lora2_mode": "fold",
             "sampler": "euler",
             "cfg": 1.0,
             "shift": "6/3",
             "knots": "",
             "steps": 12,
-            "vram_budget": "13gb",
+            "vram_budget": "14500mb",
             "spark": "on",
             "audio": "generate",
             "size_tier": "standard",
@@ -155,20 +162,22 @@ def _detect_first_existing(candidates: List[str], fallback: str) -> str:
 
 def default_config(runtime_dir: str) -> Dict[str, Any]:
     rt = os.path.abspath(runtime_dir)
+    bundled_tela = os.path.join(rt, "tools", "tela", "bin", "tela.exe" if sys.platform.startswith("win") else "tela")
+    bundled_ffmpeg_bin = os.path.join(rt, "tools", "ffmpeg", "bin")
     tela_from_path = shutil.which("tela") or shutil.which("tela.exe") or ""
     ffmpeg_from_path = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe") or ""
     ffmpeg_dir_from_path = os.path.dirname(ffmpeg_from_path) if ffmpeg_from_path else ""
     return {
-        "tela_exe": _detect_first_existing([DEFAULT_TELA_EXE, tela_from_path], DEFAULT_TELA_EXE),
+        "tela_exe": _detect_first_existing([bundled_tela, DEFAULT_TELA_EXE, tela_from_path], bundled_tela if os.path.isfile(bundled_tela) else DEFAULT_TELA_EXE),
         "models_dir": _detect_first_existing([DEFAULT_MODELS_DIR], DEFAULT_MODELS_DIR),
-        "ffmpeg_bin": _detect_first_existing([DEFAULT_FFMPEG_BIN, ffmpeg_dir_from_path], DEFAULT_FFMPEG_BIN),
+        "ffmpeg_bin": _detect_first_existing([bundled_ffmpeg_bin, DEFAULT_FFMPEG_BIN, ffmpeg_dir_from_path], DEFAULT_FFMPEG_BIN),
         "cache_dir": os.path.join(rt, "data", "tela-cache"),
         "output_dir": os.path.join(rt, "output", "tela-jobs"),
         "default_model": TELA_MODEL_FL2VA,
         "size_tier": "standard",
         "custom_size": "",
         "audio": "generate",
-        "vram_budget": "13gb",
+        "vram_budget": "14500mb",
         "spark": "on",
         "presets": default_presets(),
     }
@@ -335,20 +344,24 @@ def build_render_args(
         q_str = str(q or "").strip()
         if q_str:
             args.extend(["--quant", q_str])
-    vram_budget = str(preset.get("vram_budget") or cfg.get("vram_budget") or "13gb").strip()
+    vram_budget = str(preset.get("vram_budget") or cfg.get("vram_budget") or "14500mb").strip()
     if vram_budget:
         args.extend(["--vram-budget", vram_budget])
     spark = str(preset.get("spark") or cfg.get("spark") or "on").strip()
     if spark:
         args.extend(["--spark", spark])
 
-    lora_raw = str(preset.get("lora") or "").strip()
-    if lora_raw and lora_raw.lower() != "none":
-        lora_path = _resolve_lora_path(models_dir, lora_raw)
-        lora_weight = str(preset.get("lora_weight") or "1.0").strip()
-        lora_mode = str(preset.get("lora_mode") or "fold").strip()
-        lora_spec = f"{lora_path}:{lora_weight}" + (f":{lora_mode}" if lora_mode else "")
-        args.extend(["--lora", lora_spec])
+    lora_specs: List[str] = []
+    for l_key, w_key, m_key in (("lora", "lora_weight", "lora_mode"), ("lora2", "lora2_weight", "lora2_mode")):
+        lora_raw = str(preset.get(l_key) or "").strip()
+        if lora_raw and lora_raw.lower() != "none":
+            lora_path = _resolve_lora_path(models_dir, lora_raw)
+            lora_weight = str(preset.get(w_key) or "1.0").strip()
+            lora_mode = str(preset.get(m_key) or "fold").strip()
+            lora_specs.append(f"{lora_path}:{lora_weight}" + (f":{lora_mode}" if lora_mode else ""))
+    if lora_specs:
+        for spec in lora_specs:
+            args.extend(["--lora", spec])
     else:
         args.extend(["--lora", "none"])
 
@@ -417,6 +430,183 @@ def parse_stage_from_line(line: str, current: str) -> str:
     return current
 
 
+def free_local_comfyui_memory(addresses: Optional[List[str]] = None, max_wait_sec: float = 8.0) -> Optional[Dict[str, Any]]:
+    """Before spawning native CUDA `tela.exe`, ask any running local ComfyUI to unload models & free VRAM/RAM."""
+    raw_list = addresses or [s.strip() for s in os.getenv("COMFYUI_INSTANCES", "127.0.0.1:8188").split(",") if s.strip()]
+    targets: List[str] = []
+    for item in raw_list:
+        s = re.sub(r"^https?://", "", str(item or "").strip()).rstrip("/")
+        if s and ":" in s and s not in targets:
+            targets.append(s)
+    if not targets:
+        targets = ["127.0.0.1:8188"]
+
+    for addr in targets:
+        try:
+            with urllib.request.urlopen(f"http://{addr}/system_stats", timeout=1.5) as resp:
+                before_stats = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            continue
+
+        devs = before_stats.get("devices") or []
+        dev0 = devs[0] if devs and isinstance(devs[0], dict) else {}
+        sys0 = before_stats.get("system") or {}
+        vram_before = round(float(dev0.get("vram_free") or 0) / (1024 ** 3), 2)
+        vram_total = round(float(dev0.get("vram_total") or 0) / (1024 ** 3), 2)
+        torch_vram_before = round(float(dev0.get("torch_vram_total") or 0) / (1024 ** 3), 2)
+        ram_before = round(float(sys0.get("ram_free") or 0) / (1024 ** 3), 2)
+
+        try:
+            req = urllib.request.Request(
+                f"http://{addr}/free",
+                data=json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.0):
+                pass
+        except Exception:
+            continue
+
+        vram_after = vram_before
+        ram_after = ram_before
+        already_free = vram_total > 0 and vram_before >= vram_total * 0.72
+        # 兼容 ComfyUI comfy-aimdo 动态显存（torch_vram_total 常为 0.03GB 但 vram_free 仅 4GB）：
+        # 必须等待 vram_free 真正回升且 vram/ram 同时连续稳定，才算卸载完成。
+        if torch_vram_before > 0.3 or not already_free:
+            deadline = time.time() + max(1.0, float(max_wait_sec or 8.0))
+            t0 = time.time()
+            last_v = vram_before
+            last_r = ram_before
+            stable = 0
+            while time.time() < deadline:
+                time.sleep(0.4)
+                try:
+                    with urllib.request.urlopen(f"http://{addr}/system_stats", timeout=1.5) as resp:
+                        st = json.loads(resp.read().decode("utf-8"))
+                    d = (st.get("devices") or [{}])[0]
+                    s_info = st.get("system") or {}
+                    vram_after = round(float(d.get("vram_free") or 0) / (1024 ** 3), 2)
+                    ram_after = round(float(s_info.get("ram_free") or 0) / (1024 ** 3), 2)
+                    released = (
+                        vram_after >= vram_before + 0.5
+                        or (vram_total > 0 and vram_after >= vram_total * 0.72)
+                    )
+                    if released and (time.time() - t0) >= 0.7 and abs(vram_after - last_v) <= 0.15 and abs(ram_after - last_r) <= 0.6:
+                        stable += 1
+                        if stable >= 2:
+                            break
+                    else:
+                        stable = 0
+                    last_v = vram_after
+                    last_r = ram_after
+                except Exception:
+                    break
+
+        return {
+            "address": addr,
+            "vram_before_gb": vram_before,
+            "vram_after_gb": vram_after,
+            "vram_total_gb": vram_total,
+            "ram_before_gb": ram_before,
+            "ram_after_gb": ram_after,
+        }
+    return None
+
+
+def detect_gpu_free_vram_gb(device_index: int = 0) -> Optional[float]:
+    """Query current free VRAM (GiB) via nvidia-smi so Tela preflight never fails on over-optimistic budgets."""
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", f"--id={int(device_index)}", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first = res.stdout.strip().splitlines()[0].strip()
+            mib = float(first)
+            if mib > 0:
+                return round(mib / 1024.0, 2)
+    except Exception:
+        pass
+    return None
+
+
+def _parse_budget_mb(raw: str) -> Optional[int]:
+    s = str(raw or "").strip().lower()
+    if s == "auto":
+        return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(g|gb|gib|m|mb|mib)?", s)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2) or "gb"
+    return int(round(val)) if unit.startswith("m") else int(round(val * 1024.0))
+
+
+def clamp_vram_budget_args(
+    render_args: List[str],
+    free_vram_gb: Optional[float],
+    headroom_mb: int = 384,
+) -> Tuple[List[str], Optional[str]]:
+    """Clamp `--vram-budget` in MiB precision (`free_mib - headroom_mb`, 64MiB aligned, min 6144mb) to maximize VRAM usage without preflight OOM."""
+    args = list(render_args or [])
+    try:
+        idx = args.index("--vram-budget")
+    except ValueError:
+        return args, None
+    if idx + 1 >= len(args):
+        return args, None
+    orig = str(args[idx + 1] or "").strip()
+    configured_mb = _parse_budget_mb(orig)
+    if configured_mb is None:
+        return args, None
+    # 小数 GB（如 14.5gb）统一规范为整数 MiB，避免 CLI 参数解析失败
+    normalized_mb = configured_mb
+    changed_reason = ""
+    if free_vram_gb is not None and free_vram_gb > 0:
+        free_mb = int(round(float(free_vram_gb) * 1024.0))
+        safe_mb = max(6144, ((free_mb - max(256, int(headroom_mb))) // 64) * 64)
+        if configured_mb > safe_mb:
+            normalized_mb = safe_mb
+            changed_reason = (
+                f"[canvas] 当前 GPU 可用显存 {free_vram_gb:.2f}GB（{free_mb}MiB），"
+                f"已按 MiB 精度将 --vram-budget 从 {orig} 自适应调整为 {normalized_mb}mb（≈{normalized_mb / 1024:.2f}GB），最大化利用显存并避免 preflight OOM"
+            )
+    if changed_reason:
+        args[idx + 1] = f"{normalized_mb}mb"
+        return args, changed_reason
+    if re.search(r"\.", orig):
+        args[idx + 1] = f"{normalized_mb}mb"
+        return args, f"[canvas] 已将 --vram-budget {orig} 规范为 {normalized_mb}mb"
+    return args, None
+
+
+def format_tela_failure_summary(log_lines: List[str], rc: int) -> str:
+    """Build a concise user-facing error summary that preserves `tela:` root-cause lines instead of process list tails."""
+    lines = [str(x or "").strip() for x in (log_lines or []) if str(x or "").strip()]
+    joined_all = "\n".join(lines)
+    is_oom = bool(re.search(r"out of memory|cuda.*oom|oom|--vram-budget", joined_all, re.I))
+    hint = "显存不足（已自动释放 ComfyUI 显存仍不足，请关闭其他占用显卡程序或调低分辨率/显存预算）。" if is_oom else ""
+    key_lines = [
+        line for line in lines
+        if re.search(r"^tela:|out of memory|cuda|error|failed|fatal|preflight|lower --vram-budget", line, re.I)
+    ]
+    if key_lines:
+        picked: List[str] = []
+        for line in key_lines:
+            if line not in picked:
+                picked.append(line)
+            if len(picked) >= 3:
+                break
+        detail = " | ".join(picked)
+    else:
+        detail = " | ".join(lines[-4:])
+    return f"Tela 渲染失败（退出码 {rc}）。{hint} {detail[:300]}".strip()
+
+
 def _kill_process_tree(proc: Optional[subprocess.Popen]) -> None:
     if not proc or proc.poll() is not None:
         return
@@ -468,7 +658,18 @@ class TelaRunner:
                 with open(self.config_path, "r", encoding="utf-8") as f:
                     saved = json.load(f)
                 if isinstance(saved, dict):
-                    return _merge_config(base, saved)
+                    merged = _merge_config(base, saved)
+                    # 跨电脑/移动硬盘迁移自适应：若已保存的旧电脑绝对路径在当前机器不存在，自动回退到画布内置 tools/tela、tools/ffmpeg 与当前运行目录
+                    if merged.get("tela_exe") and not os.path.isfile(merged["tela_exe"]) and base.get("tela_exe") and os.path.isfile(base["tela_exe"]):
+                        merged["tela_exe"] = base["tela_exe"]
+                    if merged.get("ffmpeg_bin") and not os.path.isdir(merged["ffmpeg_bin"]) and base.get("ffmpeg_bin") and os.path.isdir(base["ffmpeg_bin"]):
+                        merged["ffmpeg_bin"] = base["ffmpeg_bin"]
+                    for dir_key in ("cache_dir", "output_dir"):
+                        val = str(merged.get(dir_key) or "").strip()
+                        drive = os.path.splitdrive(val)[0] if val else ""
+                        if not val or (drive and not os.path.exists(drive + os.sep)):
+                            merged[dir_key] = base[dir_key]
+                    return merged
         except Exception:
             pass
         return base
@@ -623,7 +824,8 @@ class TelaRunner:
         model_id = model if model in TELA_MODELS else (cfg.get("default_model") or TELA_MODEL_FL2VA)
         preset = json.loads(json.dumps((cfg.get("presets") or default_presets()).get(model_id) or default_presets()[TELA_MODEL_FL2VA]))
         if isinstance(options, dict):
-            for k in ("checkpoint", "text_encoder", "lora", "lora_weight", "lora_mode", "sampler",
+            for k in ("checkpoint", "text_encoder", "lora", "lora_weight", "lora_mode",
+                      "lora2", "lora2_weight", "lora2_mode", "sampler",
                       "cfg", "shift", "knots", "steps", "vram_budget", "spark", "size_tier", "custom_size", "ref_modifier"):
                 if options.get(k) not in (None, ""):
                     preset[k] = options[k]
@@ -752,6 +954,7 @@ class TelaRunner:
         elapsed_sec = round(max(0.0, (ended - started) / 1000.0), 1)
         stage_labels = {
             "queued": "排队等待本地 GPU",
+            "freeing_vram": "自动卸载 ComfyUI 显存/内存",
             "loading": "加载模型权重",
             "sampling": "Tela 采样生成中",
             "decoding": "视频/音频 VAE 解码",
@@ -809,8 +1012,31 @@ class TelaRunner:
             if not job or job["status"] != "queued" or job_id in self._cancelled:
                 return
             job["status"] = "running"
-            job["stage"] = "loading"
+            job["stage"] = "freeing_vram"
             job["started_at"] = now_ms()
+        self._save_jobs()
+
+        # 启动独立 CUDA 进程 tela.exe 前，自动通知本机 ComfyUI 卸载模型并释放显存/内存，避免 OOM
+        freed_info = free_local_comfyui_memory()
+        live_free_gb = detect_gpu_free_vram_gb(0)
+        if live_free_gb is None and freed_info:
+            live_free_gb = freed_info.get("vram_after_gb")
+        effective_args, budget_note = clamp_vram_budget_args(job["render_args"], live_free_gb)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job:
+                job["render_args"] = effective_args
+                if freed_info:
+                    msg = (
+                        f"[canvas] 已自动卸载 ComfyUI({freed_info['address']}) 模型："
+                        f"可用显存 {freed_info['vram_before_gb']}→{freed_info['vram_after_gb']}GB，"
+                        f"可用内存 {freed_info['ram_before_gb']}→{freed_info['ram_after_gb']}GB"
+                    )
+                    job["log_tail"] = (job.get("log_tail") or [])[-39:] + [msg]
+                if budget_note:
+                    job["log_tail"] = (job.get("log_tail") or [])[-39:] + [budget_note]
+                if job_id not in self._cancelled:
+                    job["stage"] = "loading"
         self._save_jobs()
 
         cfg = self.load_config()
@@ -849,9 +1075,7 @@ class TelaRunner:
                 self._mark_cancelled(job_id)
                 return
             if rc != 0 or not os.path.isfile(job["raw_output"]):
-                tail = " | ".join((job.get("log_tail") or [])[-5:])
-                hint = "显存不足（可调低分辨率或显存预算）" if re.search(r"out of memory|cuda.*oom|oom", tail, re.I) else ""
-                raise RuntimeError(f"Tela 渲染失败（退出码 {rc}）。{hint} {tail[:260]}".strip())
+                raise RuntimeError(format_tela_failure_summary(job.get("log_tail") or [], rc))
 
             # FFmpeg trim & H.264/AAC faststart export
             with self._lock:

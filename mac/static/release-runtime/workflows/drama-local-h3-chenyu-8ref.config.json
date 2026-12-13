@@ -1,0 +1,111 @@
+{
+  "name": "晨羽同款 H3（本地 ComfyUI · 0–8图带音频直出）",
+  "description": "复刻晨羽 H3 可选 0–8 张参考图架构：本地 ComfyUI 运行 MiniMax H3 Hybrid + Turbo v4 加速 LoRA（10 步直出带音频 MP4），未传参考图的槽位自动裁剪不报错。",
+  "type": "video",
+  "outputNode": "156",
+  "fields": [
+    {
+      "id": "f_prompt",
+      "name": "视频提示词",
+      "node": "138",
+      "input": "value",
+      "type": "textarea",
+      "default": ""
+    },
+    {
+      "id": "f_seconds",
+      "name": "视频时长（秒）",
+      "node": "132",
+      "input": "value",
+      "type": "number",
+      "default": 12
+    },
+    {
+      "id": "f_ratio",
+      "name": "画幅比例",
+      "node": "115",
+      "input": "aspect_ratio",
+      "type": "select",
+      "default": "9:16 (Portrait Widescreen)",
+      "options": [
+        "16:9 (Widescreen)",
+        "9:16 (Portrait Widescreen)",
+        "1:1 (Square)",
+        "4:3 (Classic)",
+        "3:4 (Portrait)"
+      ]
+    },
+    {
+      "id": "f_seed",
+      "name": "随机种子",
+      "node": "129",
+      "input": "noise_seed",
+      "type": "number",
+      "default": 747942055829073
+    },
+    {
+      "id": "f_ref0",
+      "name": "参考图 1（Picture 1）",
+      "node": "301",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref1",
+      "name": "参考图 2（Picture 2）",
+      "node": "302",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref2",
+      "name": "参考图 3（Picture 3）",
+      "node": "303",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref3",
+      "name": "参考图 4（Picture 4）",
+      "node": "304",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref4",
+      "name": "参考图 5（Picture 5）",
+      "node": "305",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref5",
+      "name": "参考图 6（Picture 6）",
+      "node": "306",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref6",
+      "name": "参考图 7（Picture 7）",
+      "node": "307",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref7",
+      "name": "参考图 8（Picture 8）",
+      "node": "308",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    }
+  ]
+}

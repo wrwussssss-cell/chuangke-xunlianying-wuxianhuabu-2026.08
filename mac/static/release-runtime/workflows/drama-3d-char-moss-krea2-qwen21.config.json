@@ -1,0 +1,81 @@
+{
+  "title": "短剧·3D漫剧人物定妆图（MOSS+Krea2双采+Qwen2.1二视图）",
+  "fields": [
+    {
+      "id": "f_prompt",
+      "node": "10",
+      "input": "value",
+      "name": "3D漫剧角色提示词",
+      "type": "textarea",
+      "default": "",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": [],
+      "bind_prompt": true
+    },
+    {
+      "id": "f_seed",
+      "node": "20",
+      "input": "seed",
+      "name": "MOSS一采随机种子",
+      "type": "number",
+      "default": 1037965263327240,
+      "min": 0,
+      "max": 4294967295,
+      "step": 1,
+      "options": [],
+      "random_enabled": true,
+      "bind_prompt": null
+    },
+    {
+      "id": "f_negative",
+      "node": "18",
+      "input": "text",
+      "name": "负向提示词",
+      "type": "textarea",
+      "default": "2D flat anime, cel shading, thick black outlines, lineart, sketch, low quality, worst quality, blurry, deformed anatomy, bad proportions, extra limbs, fused fingers, cluttered background, multiple characters, text, watermark, signature",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": [],
+      "bind_prompt": null
+    },
+    {
+      "id": "f_turnaround_ratio",
+      "node": "40",
+      "input": "aspect_ratio",
+      "name": "二视图画幅比例（可选）",
+      "type": "dropdown",
+      "default": "4:3 (Standard)",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": [
+        "1:1 (Square)",
+        "2:3 (Portrait Photo)",
+        "3:2 (Photo)",
+        "3:4 (Portrait Standard)",
+        "4:3 (Standard)",
+        "9:16 (Portrait Widescreen)",
+        "16:9 (Widescreen)",
+        "21:9 (Ultrawide)"
+      ],
+      "bind_prompt": null
+    },
+    {
+      "id": "f_turnaround_prompt",
+      "node": "39",
+      "input": "prompt",
+      "name": "二视图排版提示词（可选）",
+      "type": "textarea",
+      "default": "3D漫剧CG渲染风格的人物二视图设定照，纯灰色无接缝背景。严格参照参考图中的人物与3D漫剧画风质感，保持面部五官、发型、体型、服装款式、颜色、材质、配饰及手持道具一致，保留原有站姿与手势。画面左侧 1/2 区域为人物的正面大头特写，居中完整呈现发型与面部细节；画面右侧 1/2 区域为同一人物的正面全身站立照，完整呈现头部至鞋底，上下留有适当边距，左右两个主体比例协调、彼此不重叠。参考图未展示的下半身服装、鞋履及局部结构，依据已有设计合理补全，保持统一。柔和均匀的专业影棚布光，细腻自然的3D皮肤质感与服装材质，细节清晰，高分辨率。画面干净，无文字、标签、色卡、标尺、分割线或水印。",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": [],
+      "bind_prompt": null
+    }
+  ],
+  "mini_cards": {}
+}
