@@ -110,6 +110,11 @@ audio{max-width:100%;width:100%}.detail-panel #removeVoice{justify-self:start}
 .video-task-meter span{min-width:3ch;font-variant-numeric:tabular-nums}
 @media(prefers-reduced-motion:reduce){.video-task-meter progress:indeterminate{appearance:none;background:var(--line)}}
 #segmentList .row[data-state="changed"] small,#promptState.changed{color:#f2c175}
+#segmentList .row[data-state="running"] small{color:#6ee7b7}
+#segmentList .row[data-prompting="true"]{border-color:#38bdf8;box-shadow:0 0 0 2px rgba(56,189,248,.48),inset 0 0 0 1px rgba(125,211,252,.65);background:rgba(14,116,144,.18);animation:segment-prompt-pulse 1.2s ease-in-out infinite alternate}
+#segmentList .row[data-prompting="true"] small{color:#7dd3fc;font-weight:600}
+.segment-prompting-badge{position:absolute;top:5px;right:6px;z-index:2;padding:1px 6px;border-radius:999px;background:rgba(56,189,248,.92);color:#04131f;font-size:10px;font-weight:700;letter-spacing:.2px;pointer-events:none}
+@keyframes segment-prompt-pulse{from{box-shadow:0 0 0 2px rgba(56,189,248,.35),inset 0 0 0 1px rgba(125,211,252,.45)}to{box-shadow:0 0 0 3px rgba(56,189,248,.8),inset 0 0 0 1px rgba(186,230,253,.95)}}
 #segmentList .row[data-state="failed"] small{color:#ffb6a8}
 #expandedText textarea{min-height:50vh}#newAssetSegments label{display:flex;align-items:center;gap:7px}#newAssetSegments input{width:auto}
 #newAssetSegments label{align-items:flex-start;padding:6px 8px;border:1px solid transparent;border-radius:8px}
@@ -232,6 +237,8 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 .reference-rail #references>select{border-style:dashed}
 .prompt-desk .bar button,.prompt-desk .prompt-revision>button{padding:5px 8px;font-size:12px}
 .prompt-desk #videoPrompt{height:clamp(170px,25vh,340px);min-height:120px;line-height:1.7}
+.prompt-desk #videoPrompt[readonly]{cursor:default;background:rgba(12,16,23,.65);border-color:rgba(148,163,184,.2)}
+.prompt-desk #videoPrompt:not([readonly]){border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .prompt-desk #segmentSource{height:clamp(108px,14vh,195px);min-height:85px;line-height:1.7}
 .prompt-desk #generateVideo{font-size:14px;padding:10px}
 .preview-column{min-width:0;gap:12px}
@@ -416,7 +423,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <div class="actions"><div id="segmentEpisodeSelect"></div><div id="segmentFilters" class="actions" aria-label="按段落状态筛选"></div></div>
     <div class="actions"><div class="view-switch actions"><button id="stripView" type="button" aria-pressed="true">逐段</button><button id="wallView" type="button" aria-pressed="false">镜头墙</button></div><button id="clearSelection" type="button" hidden>清除勾选</button><button id="removedSegments" type="button" hidden>已删除段落</button></div>
   </div>
-  <div class="actions segment-batch"><button id="batchPrompt" type="button">逐段编排本集</button><button id="batchVideo" type="button">生成本集视频</button><button id="produceEpisode" class="primary" type="button">制作本集</button><button id="pauseBatch" type="button" hidden>当前任务后暂停</button><button id="openAuto" type="button">多集制作</button><button id="openTasks" type="button">任务记录</button><button id="openDelivery" type="button">交付</button></div>
+  <div class="actions segment-batch"><label class="inline-model-picker" style="display:inline-flex;align-items:center;gap:6px;font-size:12px">视频提示词模型<select id="videoPromptPlanner" style="width:auto;max-width:220px"></select></label><button id="refreshPromptModels" type="button" title="从 API 设置刷新最新可用文字模型">刷新模型</button><button id="batchPrompt" type="button">逐段编排本集</button><button id="batchVideo" type="button">生成本集视频</button><button id="produceEpisode" class="primary" type="button">制作本集</button><button id="pauseBatch" type="button" hidden>当前任务后暂停</button><button id="openAuto" type="button">多集制作</button><button id="openTasks" type="button">任务记录</button><button id="openDelivery" type="button">交付</button></div>
   <p id="segmentGate" class="gate" role="status" hidden></p>
   <div id="segmentEditor" class="segment-workspace" hidden>
     <aside class="segment-panel reference-rail stack"><div class="bar"><h3>本段参考</h3><small id="refCount"></small></div><div id="references"></div>
@@ -472,6 +479,10 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <header class="bar auto-dialog-head"><div><h2 id="fullAutoHeading">全自动制作</h2><small id="autoRunTime" hidden></small></div><button data-close-dialog="fullAutoDialog" type="button" autofocus>收起</button></header>
     <div class="auto-progress-scroll" id="autoProgressScroll">
       <div class="auto-dialog-status"><strong id="autoDialogStatus" role="status"></strong><p id="autoDialogError" role="status" hidden></p></div>
+      <div class="config" style="margin-bottom:8px;padding:10px 12px;border:1px solid var(--line,#2a3242);border-radius:10px;background:rgba(255,255,255,.02)">
+        <label>拆段 / 资产文字模型<select id="autoPlannerSelect"></select></label>
+        <label>视频提示词模型<select id="autoVideoPromptPlanner"></select></label>
+      </div>
       <div id="autoSetupView">
         <div class="stack" style="gap:6px;margin-bottom:10px;padding:10px 12px;border:1px solid var(--line,#2a3242);border-radius:10px;background:rgba(255,255,255,.02)">
           <label class="action-choice"><input id="autoReviewSuspicious" type="checkbox" checked> 生图前发现可疑资产（如意识状态、动作短语误拆、远程人物）时暂停让我确认（推荐）</label>
@@ -672,5 +683,5 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
 <script src="/static/js/drama-b/bridge.js?v=2026.12.11.1.1795964603"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.14.3"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.14.5"></script>
 </body></html>

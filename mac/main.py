@@ -6517,31 +6517,30 @@ def gemini_cli_model(model="", fallback=""):
     value = str(model or fallback or "").strip()
     return value or "auto"
 
+def is_gemini_cli_envelope(raw):
+    if not isinstance(raw, dict):
+        return False
+    envelope_keys = {"conversation_id", "session_id", "stats", "usage", "num_turns", "duration_seconds"}
+    has_envelope_meta = any(key in raw for key in envelope_keys) or (
+        isinstance(raw.get("status"), str) and raw.get("status").upper() in {"SUCCESS", "ERROR", "FAILED", "OK"}
+    )
+    return has_envelope_meta and any(isinstance(raw.get(k), str) for k in ("response", "text", "content", "output", "message"))
+
 def gemini_cli_text_from_raw(raw, fallback_text=""):
     if isinstance(raw, str):
         return raw.strip()
     if isinstance(raw, dict):
-        for key in ("response", "text", "content", "message", "output"):
-            value = raw.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        candidates = []
-        for value in raw.values():
-            if isinstance(value, str) and value.strip():
-                candidates.append(value.strip())
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, dict):
-                        text = gemini_cli_text_from_raw(item)
-                        if text:
-                            candidates.append(text)
-                    elif isinstance(item, str) and item.strip():
-                        candidates.append(item.strip())
-        if candidates:
-            return "\n".join(candidates).strip()
+        # 仅在确认为 CLI 外层 JSON 信封（含 conversation_id/status/usage 等元数据）时拆包 response，
+        # 绝不把模型自身返回的结构化业务 JSON（如短剧拆段 {"episodes":[...]} / {"segments":[...]}）拆碎成纯文本！
+        if is_gemini_cli_envelope(raw):
+            for key in ("response", "text", "content", "message", "output"):
+                value = raw.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return str(fallback_text or "").strip()
+        return str(fallback_text or json.dumps(raw, ensure_ascii=False)).strip()
     if isinstance(raw, list):
-        parts = [gemini_cli_text_from_raw(item) for item in raw]
-        return "\n".join(part for part in parts if part).strip()
+        return str(fallback_text or json.dumps(raw, ensure_ascii=False)).strip()
     return str(fallback_text or "").strip()
 
 def gemini_cli_parse_stdout(out_text):
@@ -6550,27 +6549,40 @@ def gemini_cli_parse_stdout(out_text):
         return {}, ""
     try:
         raw = json.loads(text)
-        return raw, gemini_cli_text_from_raw(raw, text)
+        if is_gemini_cli_envelope(raw):
+            return raw, gemini_cli_text_from_raw(raw, text)
+        # 模型直接输出了完整 JSON，原样保留给下游结构化解析
+        return {"raw_json": raw}, text
     except Exception:
         pass
     parsed = jimeng_extract_json(text)
-    if isinstance(parsed, (dict, list)) and parsed != {"text": text}:
+    if is_gemini_cli_envelope(parsed):
         return parsed, gemini_cli_text_from_raw(parsed, text)
     return {"text": text}, text
 
-async def run_gemini_cli(prompt, model="", timeout=None, allow_tools=False):
+async def run_gemini_cli(prompt, model="", timeout=None, allow_tools=False, effort=""):
     exe = gemini_cli_executable()
     if not exe:
         raise HTTPException(status_code=400, detail="未找到 Antigravity CLI。请先安装 Google Antigravity CLI，并完成 agy 登录。")
     timeout_seconds = timeout or gemini_cli_timeout()
+    prompt_text = str(prompt or "")
+    use_stdin = False
+    isolated_dir = None
     if is_antigravity_cli(exe):
-        args = [exe, "--print-timeout", f"{int(timeout_seconds)}s"]
+        # 通过 stdin 传提示词，彻底避开 Windows 32KB 命令行长度上限（25,000+ 字长小说不会截断/报错）；
+        # 同时使用 --disable-slash-commands 与 --output-format json 稳定拆包，并在非工具模式下用空临时目录隔离，
+        # 避免加载画布工作区 AGENTS.md 拖慢响应或污染 JSON 输出。
+        args = [exe, "--disable-slash-commands", "--output-format", "json", "--print-timeout", f"{int(timeout_seconds)}s"]
         selected = gemini_cli_model(model)
         if selected and selected != "auto":
             args.extend(["--model", selected])
+        if effort in {"none", "low", "medium", "high", "xhigh", "max"}:
+            args.extend(["--effort", effort])
         if allow_tools:
             args.append("--dangerously-skip-permissions")
-        args.extend(["-p", str(prompt or "")])
+        else:
+            isolated_dir = tempfile.mkdtemp(prefix="agy_isolated_")
+        use_stdin = True
     else:
         args = [
             exe,
@@ -6582,16 +6594,18 @@ async def run_gemini_cli(prompt, model="", timeout=None, allow_tools=False):
         ]
         if allow_tools:
             args.extend(["--approval-mode", "yolo"])
-        args.extend(["--prompt", str(prompt or "")])
+        args.extend(["--prompt", prompt_text])
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
-            cwd=BASE_DIR,
+            cwd=isolated_dir or BASE_DIR,
+            stdin=asyncio.subprocess.PIPE if use_stdin else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        stdin_bytes = prompt_text.encode("utf-8") if use_stdin else None
+        stdout, stderr = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_seconds)
     except asyncio.TimeoutError as exc:
         if proc and proc.returncode is None:
             try:
@@ -6602,6 +6616,12 @@ async def run_gemini_cli(prompt, model="", timeout=None, allow_tools=False):
         raise HTTPException(status_code=504, detail=f"{gemini_cli_display_name(exe)} 执行超时。可设置 GEMINI_CLI_TIMEOUT 增大等待时间。") from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=f"未找到 {gemini_cli_display_name(exe)}：{exe}") from exc
+    finally:
+        if isolated_dir:
+            try:
+                shutil.rmtree(isolated_dir, ignore_errors=True)
+            except Exception:
+                pass
     out_text, err_text = codex_decode_output(stdout, stderr)
     raw, text = gemini_cli_parse_stdout(out_text)
     if proc.returncode != 0:
@@ -6738,12 +6758,23 @@ async def gemini_cli_chat_text(payload, history_messages=None):
         image_paths, temp_paths = await gemini_cli_reference_paths(image_values)
         if image_paths:
             prompt = f"{prompt}\n\n可参考的本地图片路径：\n" + "\n".join(image_paths)
-        prompt = f"{prompt}\n\n请直接回答用户，输出纯文本，不要修改项目文件。"
+        system_prompt = str(getattr(payload, "system_prompt", "") or "")
+        wants_json = bool(getattr(payload, "structured_plan", False)) or bool(
+            re.search(r"只返回\s*JSON|严格返回\s*JSON|返回\s*JSON\s*对象|输出\s*JSON", system_prompt, re.I)
+        )
+        if wants_json:
+            prompt = f"{prompt}\n\n请严格只输出一个完整合法的 JSON 对象，不要使用 Markdown 代码块，不要输出前后解释文字，不要调用工具或修改任何文件。"
+        else:
+            prompt = f"{prompt}\n\n请直接回答用户，输出纯文本，不要修改项目文件。"
+        effort = ""
+        if wants_json:
+            effort = "medium" if getattr(payload, "allow_thinking", False) else "low"
         raw = await run_gemini_cli(
             prompt,
             model=getattr(payload, "model", "") or GEMINI_CLI_DEFAULT_CHAT_MODELS[0],
             timeout=gemini_cli_timeout(),
             allow_tools=False,
+            effort=effort,
         )
         text = str(raw.get("text") or "").strip()
         return text or f"{gemini_cli_display_name()} 返回了空回复。", raw
