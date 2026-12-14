@@ -44,7 +44,12 @@
                 </span>
             </a>
 
-            <div class="layout">
+            <div id="providerLoadNotice" role="status" style="padding:16px;border:1px solid #cbd5e1;border-radius:12px;margin-bottom:14px" hidden>
+                <span id="providerLoadMessage"></span>
+                <a id="providerLogin" href="/" target="_blank" rel="noopener" style="margin-left:12px;text-decoration:underline" hidden>重新登录</a>
+                <button type="button" id="providerRetry" onclick="loadProviders()" style="margin-left:12px;font-weight:700">重新加载</button>
+            </div>
+            <div class="layout" inert>
                 <aside class="sidebar">
                     <div class="side-section-title" data-i18n="api.providersTitle">平台列表</div>
                     <div id="providerList" class="provider-list"></div>
@@ -596,6 +601,6 @@
         </div>
     </div>
 
-    <script src="/static/js/api-settings.js?v=2026.11.22.3.1796101310"></script>
+    <script src="/static/js/api-settings.js?v=2026.12.14.4"></script>
 </body>
 </html>

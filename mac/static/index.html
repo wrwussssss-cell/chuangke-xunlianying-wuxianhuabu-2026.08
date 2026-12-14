@@ -1667,7 +1667,7 @@
             <iframe id="frame-online" data-src="/static/online.html?v=2026.12.11.1.1796982549" scrolling="yes"></iframe>
             <iframe id="frame-gpt-chat" data-src="/static/gpt-chat.html?v=2026.12.11.1.1796982549" scrolling="yes"></iframe>
             <iframe id="frame-asset-manager" data-src="/static/asset-manager.html?v=2026.12.13.3" scrolling="yes"></iframe>
-            <iframe id="frame-api-settings" data-src="/static/api-settings.html?v=2026.12.11.1.1796982549" scrolling="yes"></iframe>
+            <iframe id="frame-api-settings" data-src="/static/api-settings.html?v=2026.12.14.4" scrolling="yes"></iframe>
             <iframe id="frame-comfyui-settings" data-src="/static/comfyui-settings.html?v=2026.12.11.1.1796982549" scrolling="yes"></iframe>
             <iframe id="frame-canvas" data-src="/static/canvas-list.html?v=2026.12.11.1.1796982549" scrolling="yes"></iframe>
 
@@ -2687,6 +2687,13 @@
                 );
                 document.getElementById('github-entry-btn')?.classList.remove('update-available');
                 btn?.classList.remove('show');
+                try {
+                    sessionStorage.setItem('canvas_pending_update', JSON.stringify({
+                        version:data.version,
+                        instance:data.instance_id || appInfo.instance_id,
+                        created:Date.now()
+                    }));
+                } catch {}
                 if(restarting) waitForBackendAndReload(data.instance_id || appInfo.instance_id, data.version);
             } catch(e) {
                 const msg = (e && e.name === 'AbortError')
@@ -2773,20 +2780,35 @@
             const version = info.running_version;
             if(!version || version !== info.version || info.restart_required) return;
             try {
-                const response = await fetch('/api/update-backups', { cache:'no-store', signal:AbortSignal.timeout(3000) });
-                if(!response.ok) return;
-                const { backups } = await response.json();
-                const latest = backups?.[0];
-                if(latest?.kind !== 'update' || latest.target_version !== version ||
-                    !latest.name || !latest.from_version || compareVersions(version, latest.from_version) <= 0) return;
-                const receipt = `${latest.name}:${version}`;
-                const key = 'studio_last_update_confirmation';
+                let pending = null;
+                try { pending = JSON.parse(sessionStorage.getItem('canvas_pending_update')); } catch {}
+                const completed = pending?.version === version && info.instance_id &&
+                    info.instance_id !== pending.instance && Date.now() - pending.created < 24 * 60 * 60 * 1000;
+                let receipt;
+                if(completed) {
+                    receipt = `instance:${info.instance_id}`;
+                } else {
+                    const response = await fetch('/api/update-backups', { cache:'no-store', signal:AbortSignal.timeout(3000) });
+                    if(!response.ok) return;
+                    const { backups } = await response.json();
+                    const latest = backups?.[0];
+                    if(latest?.kind !== 'update' || latest.target_version !== version ||
+                        !latest.name || !latest.from_version || compareVersions(version, latest.from_version) <= 0 ||
+                        Date.now() - Number(latest.created_at) * 1000 > 24 * 60 * 60 * 1000) return;
+                    receipt = `${latest.name}:${version}`;
+                }
+                const key = 'studio_update_banner_receipt';
                 try {
-                    if(localStorage.getItem(key) === receipt) return;
+                    const prior = localStorage.getItem(key);
+                    if(prior === receipt || (!completed && prior === `instance:${info.instance_id}`)) return;
                     localStorage.setItem(key, receipt);
+                    if(completed) sessionStorage.removeItem('canvas_pending_update');
                 } catch {}
-                alert(updateUiText(`更新成功！当前版本 ${versionLabel(version)}。`,
-                    `Update successful! You are now running ${versionLabel(version)}.`));
+                document.getElementById('canvas-update-complete-text').textContent = updateUiText(
+                    `更新成功，当前运行 ${versionLabel(version)}`,
+                    `Update successful. Running ${versionLabel(version)}.`
+                );
+                document.getElementById('canvas-update-complete').hidden = false;
             } catch {}
         }
 
@@ -2855,6 +2877,10 @@
             }
         }
     </script>
+    <aside id="canvas-update-complete" hidden style="position:fixed;top:16px;right:16px;z-index:10000;max-width:calc(100vw - 32px);padding:12px 14px;border-radius:10px;background:#123629;color:#eafbf3;box-shadow:0 4px 16px #0003;">
+        <span id="canvas-update-complete-text" role="status" aria-live="polite"></span>
+        <button type="button" onclick="this.parentElement.hidden=true" aria-label="关闭更新提示" style="margin-left:12px;color:inherit;background:transparent;border:0;cursor:pointer;">×</button>
+    </aside>
 </body>
 
 </html>

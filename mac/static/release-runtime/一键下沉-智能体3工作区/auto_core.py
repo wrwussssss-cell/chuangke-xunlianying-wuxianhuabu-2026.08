@@ -36,7 +36,7 @@ def canvas_client(timeout):
     app, cookie = active
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        cookies={"infinite_canvas_auth": cookie},
+        cookies={getattr(app.state, "canvas_auth_cookie", "infinite_canvas_auth"): cookie},
         timeout=timeout,
     )
 

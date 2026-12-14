@@ -10,9 +10,9 @@ set "PYEXE=%~dp0python\python.exe"
 if not exist "%PYEXE%" set "PYEXE=python"
 
 set "LAN_IP=127.0.0.1"
-for /f "usebackq delims=" %%I in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$ip=(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.IPv4Address } | Select-Object -First 1 -ExpandProperty IPv4Address).IPAddress; if(-not $ip){$ip=(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Sort-Object InterfaceMetric | Select-Object -First 1 -ExpandProperty IPAddress)}; if($ip){$ip}else{'127.0.0.1'}"`) do set "LAN_IP=%%I"
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object Status -eq Up | Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object IPAddress -NotLike '169.254.*' | Select-Object -First 1 -ExpandProperty IPAddress"`) do set "LAN_IP=%%I"
 if not defined PORT set "PORT=3001"
-set "APP_URL=http://127.0.0.1:%PORT%/"
+set "APP_URL=http://localhost:%PORT%/"
 set "CANVAS_HEALTH_URL=http://127.0.0.1:%PORT%/api/auth/status"
 set "LAN_URL=http://%LAN_IP%:%PORT%/"
 

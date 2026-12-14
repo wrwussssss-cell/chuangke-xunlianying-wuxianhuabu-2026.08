@@ -32,7 +32,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Literal
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock, Thread
+from threading import Lock, Thread, RLock
 import httpx
 from PIL import Image, ImageOps
 from io import BytesIO
@@ -87,6 +87,7 @@ CANVAS_USER_COOKIE = "infinite_canvas_user_id"
 
 AUTH_USER_CONTEXT = ContextVar("auth_user_id", default="")
 AUTH_COOKIE = "infinite_canvas_auth"
+app.state.canvas_auth_cookie = AUTH_COOKIE
 AUTH_LOCAL_USERNAME = "local-owner"
 AUTH_PUBLIC_PATHS = {"/", "/auth.html", "/api/auth/status", "/api/auth/register", "/api/auth/login", "/api/auth/logout", "/favicon.ico"}
 
@@ -455,7 +456,7 @@ apply_storage_settings()
 QUEUE = []
 QUEUE_LOCK = Lock()
 HISTORY_LOCK = Lock()
-GLOBAL_CONFIG_LOCK = Lock()
+GLOBAL_CONFIG_LOCK = RLock()
 CONVERSATION_LOCK = Lock()
 CANVAS_LOCK = Lock()
 LOAD_LOCK = Lock()
@@ -1577,23 +1578,47 @@ def normalize_provider(item):
     }
 
 def load_api_providers():
-    defaults = default_api_providers()
-    if not os.path.exists(API_PROVIDERS_FILE):
-        return merge_default_api_providers(defaults)
+    path = Path(API_PROVIDERS_FILE)
     try:
-        with open(API_PROVIDERS_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        providers = [normalize_provider(item) for item in raw if isinstance(item, dict)]
-        return merge_default_api_providers(providers or defaults, inject_missing=not bool(providers))
-    except Exception as e:
-        print(f"加载 API 平台配置失败: {e}")
-        return merge_default_api_providers(defaults)
+        raw = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return merge_default_api_providers(default_api_providers())
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "平台配置读取失败，已暂停保存，请检查配置文件。") from exc
+    try:
+        if not isinstance(raw, list) or not raw or not all(isinstance(p, dict) for p in raw):
+            raise ValueError("invalid provider list")
+        providers = [normalize_provider(item) for item in raw]
+        return merge_default_api_providers(providers, inject_missing=False)
+    except Exception as exc:
+        raise HTTPException(503, "平台配置不完整，已暂停保存，请检查配置文件。") from exc
+
+
+def provider_revision():
+    try:
+        with open(API_PROVIDERS_FILE, "rb") as f:
+            stamp = str(os.fstat(f.fileno()).st_mtime_ns).encode()
+            return hashlib.sha256(stamp + b":" + f.read()).hexdigest()
+    except FileNotFoundError:
+        return "initial"
+    except OSError as exc:
+        raise HTTPException(503, "无法核对平台配置版本。") from exc
+
 
 def save_api_providers(providers):
     os.makedirs(DATA_DIR, exist_ok=True)
     with GLOBAL_CONFIG_LOCK:
-        with open(API_PROVIDERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(providers, f, ensure_ascii=False, indent=2)
+        target = Path(API_PROVIDERS_FILE)
+        temp = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
+        try:
+            with temp.open("x", encoding="utf-8") as f:
+                json.dump(providers, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+
 
 def default_runninghub_static_provider():
     return {
@@ -2575,6 +2600,12 @@ def replace_updated_root_file(temporary_path: str, target: str) -> None:
         with open(temporary_path, "r+b") as file:
             original = file.read()
             normalized = re.sub(rb"\r*\n|\r+", b"\r\n", original.removeprefix(b"\xef\xbb\xbf"))
+            # Migrate historical internal backups on update and rollback.
+            if os.path.basename(target) == "启动服务.bat" and b'if not defined PORT set "PORT=3000"' in normalized:
+                normalized = normalized.replace(
+                    b'set "APP_URL=http://198.18.0.1:%PORT%/"',
+                    b'set "APP_URL=http://localhost:%PORT%/"',
+                )
             if normalized != original:
                 file.seek(0)
                 file.write(normalized)
@@ -2591,23 +2622,21 @@ def safe_static_dir() -> str:
     return target
 
 def schedule_self_restart(delay_seconds: int = 3) -> bool:
-    """派生脱离父进程的小脚本，等几秒后启动启动服务脚本，并干掉当前 PID。"""
+    """替换当前服务进程，让浏览器在同一地址等待服务恢复。"""
     delay = max(1, int(delay_seconds or 3))
     pid = os.getpid()
     try:
         if os.name == "nt":
-            launcher = os.path.join(BASE_DIR, "启动服务.bat")
-            if not os.path.exists(launcher):
-                launcher = os.path.join(BASE_DIR, "start.bat")
-            if not os.path.isfile(launcher):
-                logging.error("Cannot restart Canvas: no Windows launcher in %s", BASE_DIR)
+            if not os.path.isfile(sys.executable) or not os.path.isfile(os.path.join(BASE_DIR, "main.py")):
+                logging.error("Cannot restart Canvas: missing interpreter or main.py in %s", BASE_DIR)
                 return False
-            bat_path = os.path.join(BASE_DIR, "_self_restart.bat")
+            restart_script = f"_self_restart_{pid}.bat"
+            bat_path = os.path.join(BASE_DIR, restart_script)
             env = os.environ.copy()
             env.update({
-                "CANVAS_RESTART_DIRECTORY": BASE_DIR,
-                "CANVAS_RESTART_LAUNCHER": launcher,
+                "CANVAS_RESTART_PYTHON": sys.executable,
                 "CANVAS_RESTART_LOG": os.path.join(BASE_DIR, "_self_restart.log"),
+                "CANVAS_RESTART_SERVICE_LOG": os.path.join(BASE_DIR, f"_self_restart_{pid}.log"),
             })
             # Keep the script ASCII. cmd can misread Chinese paths embedded in a
             # batch file even after chcp 65001. The child inherits Unicode paths.
@@ -2617,23 +2646,23 @@ def schedule_self_restart(delay_seconds: int = 3) -> bool:
                 "echo [%date% %time%] restart scheduled >> \"%CANVAS_RESTART_LOG%\"\r\n"
                 f"powershell -NoProfile -Command \"Start-Sleep -Seconds {delay}\"\r\n"
                 "echo [%date% %time%] stopping old process >> \"%CANVAS_RESTART_LOG%\"\r\n"
-                f"taskkill /F /PID {pid} >nul 2>&1\r\n"
-                "powershell -NoProfile -Command \"Start-Sleep -Seconds 2\"\r\n"
-                "if not exist \"%CANVAS_RESTART_LAUNCHER%\" (\r\n"
-                "  echo [%date% %time%] launcher missing >> \"%CANVAS_RESTART_LOG%\"\r\n"
-                "  exit /b 1\r\n"
-                ")\r\n"
-                "echo [%date% %time%] starting Windows launcher >> \"%CANVAS_RESTART_LOG%\"\r\n"
-                "start \"ComfyUI-API-Modelscope\" /D \"%CANVAS_RESTART_DIRECTORY%\" \"%ComSpec%\" /d /c \"\"%CANVAS_RESTART_LAUNCHER%\"\"\r\n"
+                f"taskkill /F /PID {pid} >> \"%CANVAS_RESTART_LOG%\" 2>&1\r\n"
+                "if errorlevel 1 exit /b 1\r\n"
+                "powershell -NoProfile -Command \"Start-Sleep -Seconds 1\"\r\n"
+                "echo [%date% %time%] starting Canvas service >> \"%CANVAS_RESTART_LOG%\"\r\n"
+                "\"%CANVAS_RESTART_PYTHON%\" -u main.py >> \"%CANVAS_RESTART_SERVICE_LOG%\" 2>&1\r\n"
                 "del \"%~f0\"\r\n"
             )
             with open(bat_path, "w", encoding="utf-8", newline="") as f:
                 f.write(script)
             subprocess.Popen(
-                [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", "_self_restart.bat"],
+                [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", restart_script],
                 cwd=BASE_DIR,
                 env=env,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
         else:
@@ -2957,7 +2986,7 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
         if os.name == "nt":
             launcher_name = "启动服务.bat"
             local_launcher = Path(BASE_DIR) / launcher_name
-            if local_launcher.is_file() and b"http://198.18.0.1:" in local_launcher.read_bytes():
+            if local_launcher.is_file() and b'if not defined PORT set "PORT=3000"' in local_launcher.read_bytes():
                 for rel in (launcher_name, "static/desktop/check-canvas-port.ps1"):
                     original = Path(BASE_DIR) / rel
                     if original.is_file():
@@ -15344,10 +15373,27 @@ async def ai_models():
 
 @app.get("/api/providers")
 async def api_providers():
-    return {"providers": public_api_providers()}
+    with GLOBAL_CONFIG_LOCK:
+        return JSONResponse({"providers": public_api_providers(), "revision": provider_revision()},
+                            headers={"Cache-Control": "no-store"})
+
 
 @app.put("/api/providers")
-async def save_providers(payload: List[ApiProviderPayload]):
+async def save_providers(payload: List[ApiProviderPayload], request: Request):
+    # Validate the whole snapshot before modifying workflows, keys or platform data.
+    with GLOBAL_CONFIG_LOCK:
+        if request.headers.get("x-providers-revision") != provider_revision():
+            raise HTTPException(409, "平台配置已变化或页面版本过旧，请刷新后再保存。")
+        current = {p["id"] for p in load_api_providers()} - {TRAINING_CAMP_PROVIDER_ID}
+        incoming = {p.id.strip().lower() for p in payload} - {TRAINING_CAMP_PROVIDER_ID}
+        removed = current - incoming
+        confirmed = request.headers.get("x-remove-provider", "")
+        if removed and (removed != {confirmed} or not incoming):
+            raise HTTPException(409, "平台列表不完整，已阻止覆盖，请重新加载。")
+        return persist_provider_settings(payload)
+
+
+def persist_provider_settings(payload):
     providers = []
     env_updates = {}
     for item in payload:
@@ -15408,7 +15454,7 @@ async def save_providers(payload: List[ApiProviderPayload]):
     if env_updates:
         update_env_values(env_updates)
         reload_env_globals()   # 立即将最新 env 值同步回模块全局变量，无需重启
-    return {"providers": [public_provider(p) for p in merge_default_api_providers(providers, inject_missing=False)]}
+    return {"providers": public_api_providers(), "revision": provider_revision()}
 
 # --- ModelScope Token (从 env 读取，不再支持通过 UI 修改) ---
 

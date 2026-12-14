@@ -36,7 +36,7 @@ def engines(request: Request):
         account = request.app.state.drama_account()
         if not account:
             raise ApiError("AUTH_REQUIRED", "请先登录画布。", 401)
-        CANVAS_REQUEST.set((request.app, request.cookies.get("infinite_canvas_auth", "")))
+        CANVAS_REQUEST.set((request.app, request.cookies.get(getattr(request.app.state, "canvas_auth_cookie", "infinite_canvas_auth"), "")))
     owner = owner_key(account)
     if owner not in _ENGINES:
         gen = GenerationEngine(owner)

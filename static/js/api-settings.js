@@ -3688,15 +3688,21 @@ async function addCliProvider(kind){
         setStatus(`${preset.name} 已添加，使用本机登录态，无需填写 API Key。`);
     }
 }
-function deleteProvider(){
+async function deleteProvider(){
     const item = provider();
     if(!item) return;
     if(isFixedProvider(item)){ alert(tr('api.defaultNoDelete') || '默认平台不能删除'); return; }
     if(providers.length <= 1){ alert(tr('api.keepOne')); return; }
+    if(!confirm('确认删除平台「' + item.name + '」？')) return;
+    const before = providers;
     providers = providers.filter(p => p.id !== item.id);
     selectedId = providers[0]?.id || '';
     renderEditor();
-    saveProviders();
+    if(!await saveProviders(item.id)){
+        providers = before;
+        selectedId = item.id;
+        renderEditor();
+    }
 }
 async function saveRhKeyOnly(kind){
     const item = provider();
@@ -3813,20 +3819,64 @@ function removeModel(kind, index){
     renderModels(kind);
     if(kind === 'image') renderMsLoras();
 }
+let providersReady = false;
+let providerRevision = '';
+function showProviderRecovery(expired, text){
+    const login = document.getElementById('providerLogin');
+    const oldEntry = location.hostname === '198.18.0.1' && location.port === '3000';
+    login.href = oldEntry ? 'http://localhost:3000/' : '/';
+    login.hidden = !expired && !oldEntry;
+    login.textContent = oldEntry ? '打开本机画布' : '重新登录';
+    document.getElementById('providerLoadMessage').textContent = oldEntry
+        ? '旧地址依赖 VPN。请在本机画布登录后打开 API 设置。' : text;
+    document.getElementById('providerLoadNotice').hidden = false;
+    const retry = document.getElementById('providerRetry');
+    retry.disabled = false;
+    retry.hidden = oldEntry;
+}
 async function loadProviders(){
-    setStatus(tr('api.loading'));
+    const layout = document.querySelector('.layout');
+    const notice = document.getElementById('providerLoadNotice');
+    const retry = document.getElementById('providerRetry');
+    const login = document.getElementById('providerLogin');
+    const message = document.getElementById('providerLoadMessage');
+    providersReady = false;
+    layout.inert = true;
+    retry.disabled = true;
+    login.hidden = true;
+    message.textContent = tr('api.loading');
+    notice.hidden = false;
+    let expired = false;
+    let incompatible = false;
     try {
-        const data = await fetch('/api/providers').then(r => r.json());
-        providers = data.providers || [];
+        const response = await fetch('/api/providers', {cache:'no-store'});
+        expired = response.status === 401;
+        if(!response.ok) throw new Error('HTTP ' + response.status);
+        const data = await response.json();
+        if(!Array.isArray(data.providers) || !data.providers.length) throw new Error('Missing providers');
+        incompatible = !data.revision;
+        if(incompatible) throw new Error('请重启画布服务并刷新页面，当前服务尚未支持配置保护。');
+        providerRevision = data.revision;
+        providers = data.providers;
         selectedId = sortedProviders()[0]?.id || '';
         renderEditor();
         openRecommendApi();
+        providersReady = true;
+        layout.inert = false;
+        notice.hidden = true;
+        if(location.hostname === '198.18.0.1' && location.port === '3000'){
+            showProviderRecovery(false, '');
+        }
         setStatus('');
     } catch(err) {
-        setStatus(tr('api.loadFailed'));
+        showProviderRecovery(expired, incompatible ? err.message : expired
+            ? '登录已失效。请在新标签页登录，返回后点击重新加载。'
+            : '未能读取平台配置，已暂停保存。请检查画布服务和配置文件后重试。');
+        setStatus('');
     }
 }
-async function saveProviders(){
+async function saveProviders(removeId = ''){
+    if(!providersReady) return false;
     syncEditor();
     providers.forEach(item => {
         item.id = normalizeId(item.id);
@@ -3884,9 +3934,11 @@ async function saveProviders(){
     }
     setStatus(tr('api.saving'));
     try {
+        const headers = {'Content-Type':'application/json', 'X-Providers-Revision':providerRevision};
+        if(removeId) headers['X-Remove-Provider'] = removeId;
         const res = await fetch('/api/providers', {
             method:'PUT',
-            headers:{'Content-Type':'application/json'},
+            headers,
             body:JSON.stringify(providers.filter(item => item.id !== TRAINING_CAMP_ID).map(item => ({
                 id:item.id,
                 name:item.name,
@@ -3919,8 +3971,19 @@ async function saveProviders(){
                 clear_volcengine_secret_access_key:item._clearVolcengineSecretKey === true
             })))
         });
+        if([401,409,503].includes(res.status)){
+            const expired = res.status === 401;
+            const detail = expired ? '登录已失效，请重新登录后再保存。'
+                : (await res.json()).detail || '平台配置已变化，请重新加载。';
+            showProviderRecovery(expired, detail + ' 本次未保存，重新加载会清除未保存的编辑。');
+            setStatus(detail);
+            return false;
+        }
         if(!res.ok) throw new Error((await res.json()).detail || tr('api.saveFailed'));
         const data = await res.json();
+        if(!data.revision) throw new Error('请重启画布服务并刷新页面，当前服务尚未支持配置保护。');
+        providerRevision = data.revision;
+        document.getElementById('providerLoadNotice').hidden = true;
         providers = data.providers || providers;
         providers.forEach(item => {
             delete item.api_key;
