@@ -1,0 +1,111 @@
+{
+  "name": "【1025创客训练营】AI短剧官流 0.6MP 一采直出（默认 · 0–8图）",
+  "description": "由【1025创客训练营】AI短剧官流转换的短剧默认本地 ComfyUI 视频工作流：minimax_h3_ref2va_int8_convrot + MysticXXX(0.5) + Turbo v4 pruned_comfyui 加速 LoRA(1.0) · 0.6MP · 12步 · 0–8张可选参考图带音频直出 H.264 MP4。",
+  "type": "video",
+  "outputNode": "156",
+  "fields": [
+    {
+      "id": "f_prompt",
+      "name": "视频提示词",
+      "node": "138",
+      "input": "value",
+      "type": "textarea",
+      "default": ""
+    },
+    {
+      "id": "f_seconds",
+      "name": "视频时长（秒）",
+      "node": "132",
+      "input": "value",
+      "type": "number",
+      "default": 12
+    },
+    {
+      "id": "f_ratio",
+      "name": "画幅比例",
+      "node": "115",
+      "input": "aspect_ratio",
+      "type": "select",
+      "default": "9:16 (Portrait Widescreen)",
+      "options": [
+        "16:9 (Widescreen)",
+        "9:16 (Portrait Widescreen)",
+        "1:1 (Square)",
+        "4:3 (Classic)",
+        "3:4 (Portrait)"
+      ]
+    },
+    {
+      "id": "f_seed",
+      "name": "随机种子",
+      "node": "129",
+      "input": "noise_seed",
+      "type": "number",
+      "default": 747942055829073
+    },
+    {
+      "id": "f_ref0",
+      "name": "参考图 1（Picture 1）",
+      "node": "301",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref1",
+      "name": "参考图 2（Picture 2）",
+      "node": "302",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref2",
+      "name": "参考图 3（Picture 3）",
+      "node": "303",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref3",
+      "name": "参考图 4（Picture 4）",
+      "node": "304",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref4",
+      "name": "参考图 5（Picture 5）",
+      "node": "305",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref5",
+      "name": "参考图 6（Picture 6）",
+      "node": "306",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref6",
+      "name": "参考图 7（Picture 7）",
+      "node": "307",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    },
+    {
+      "id": "f_ref7",
+      "name": "参考图 8（Picture 8）",
+      "node": "308",
+      "input": "image",
+      "type": "image",
+      "default": "__OPTIONAL_REF_IMAGE__"
+    }
+  ]
+}

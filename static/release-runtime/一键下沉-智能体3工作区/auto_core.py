@@ -184,7 +184,14 @@ class GenerationEngine:
             if job.get("dispatchState") == "dispatching":
                 # 派发中进程退出：不能假定上游未收到，按原回执核查，禁止自动重提。
                 job["dispatchState"] = "dispatch-failed"
-            if job.get("externalJobId") or job.get("receipt"):
+            is_local_comfy = str((job.get("route") or {}).get("providerKind") or "").lower() == "comfyui"
+            if is_local_comfy:
+                # 本地 ComfyUI 任务的 canvas_comfy_* 仅存于内存，服务重启后必然 404 且无云端计费风险；
+                # 直接标为 COMFY_TASK_EXPIRED 失败，前端全自动/重试可自动清理旧占位并重新提交，杜绝死循环卡住。
+                job["status"] = "failed"
+                job["error"] = {"code": "COMFY_TASK_EXPIRED", "message": "画布服务已重启，原本地 ComfyUI 任务占位已自动清理，可重新生成。"}
+                job["recoveryNote"] = "服务重启：本地 ComfyUI 内存任务已失效，已自动清理旧占位。"
+            elif job.get("externalJobId") or job.get("receipt"):
                 job["status"] = "restorable"
                 job["recoveryNote"] = "服务重启：原任务有回执，按原线路查询取回，不重新提交。"
             else:
@@ -751,7 +758,19 @@ class GenerationEngine:
             if kind == "comfyui":
                 r = await client.get(f"{CANVAS_BASE_URL}/api/canvas-comfy-tasks/{ext}")
                 if r.status_code == 404:
-                    raise ApiError("UPSTREAM_TASK_NOT_FOUND", "画布上已找不到原 ComfyUI 任务，请人工核对回执。", 404)
+                    with LOCK:
+                        live = self.jobs[job_id]
+                        live["status"] = "failed"
+                        live["statusLabel"] = STATUS_LABELS["failed"]
+                        live["error"] = {"code": "COMFY_TASK_EXPIRED", "message": "本地 ComfyUI 任务已随画布重启失效，已自动清理旧占位，可自动重提交。"}
+                        live["recoveryNote"] = "本地 ComfyUI 原任务已失效，已自动清理旧占位。"
+                        live["updatedAt"] = now_ms()
+                        live.setdefault("timeline", []).append({"at": now_ms(), "status": "failed", "note": "本地 ComfyUI 任务已失效，自动清理"})
+                        self.save_jobs()
+                    return {"jobId": job_id, "status": "failed", "progress": deep(live.get("progress")),
+                            "error": deep(live.get("error")), "resultMedia": [],
+                            "originalRoute": deep(original_route), "externalJobId": ext, "queryResult": "expired",
+                            "mediaChecks": [], "message": live["error"]["message"]}
                 body = self._json_or_empty(r)
                 state = str(body.get("status") or "")
                 result = body.get("result") or {}
@@ -821,9 +840,13 @@ class GenerationEngine:
                 live["resultMedia"] = accessible_media
                 live["retrieved"] = True
                 live["error"] = None
-            elif (chenyu or tela) and state in ("queued", "running"):
+            elif (chenyu or tela or kind == "comfyui") and state in ("queued", "running"):
                 live["status"] = "running"
                 live["recoveryNote"] = "原任务仍在生成，已恢复进度查询。"
+            elif kind == "comfyui" and state == "succeeded" and not accessible_media:
+                live["status"] = "failed"
+                live["error"] = {"code": "COMFY_EMPTY_OUTPUT", "message": "本地 ComfyUI 任务已结束但未产出有效媒体，已自动清理旧占位，可重新生成。"}
+                live["recoveryNote"] = live["error"]["message"]
             else:
                 live["status"] = "restorable"
                 live["recoveryNote"] = ("原任务已完成，但媒体地址不可访问，暂不标成功。" if state == "succeeded"
@@ -842,6 +865,8 @@ class GenerationEngine:
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{ext}")
             elif tela and state in ("queued", "running"):
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/tela/{ext}")
+            elif kind == "comfyui" and state in ("queued", "running"):
+                self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-comfy-tasks/{ext}")
         message = ("已按原线路取回，媒体可访问。" if live["status"] == "succeeded" else
                    live.get("recoveryNote") or "原任务尚未完成，未提交新任务。")
         return {"jobId": job_id, "status": live["status"], "progress": deep(live.get("progress")),
@@ -999,6 +1024,7 @@ class GenerationEngine:
             try:
                 async with canvas_client(timeout=20) as client:
                     r = await client.get(url)
+                    status_code = r.status_code
                     body = self._json_or_empty(r)
                     state = str(body.get("status") or "")
                     media = self._media_for_job(body.get("result") or body, self.jobs.get(job_id) or {})
@@ -1015,12 +1041,20 @@ class GenerationEngine:
                 live = self.jobs.get(job_id)
                 if not live or live["status"] in TERMINAL:
                     return
+                is_comfy = str((live.get("route") or {}).get("providerKind") or "").lower() == "comfyui"
                 self._record_progress(live, body)
-                if state == "succeeded":
+                if status_code == 404 and is_comfy:
+                    live["status"] = "failed"
+                    live["error"] = {"code": "COMFY_TASK_EXPIRED", "message": "本地 ComfyUI 任务已随画布重启失效，已自动清理旧占位，可自动重提交。"}
+                elif state == "succeeded":
                     if media:
                         live["resultMedia"] = media
-                    live["status"] = "succeeded" if media else "restorable"
-                    if not media:
+                        live["status"] = "succeeded"
+                    elif is_comfy:
+                        live["status"] = "failed"
+                        live["error"] = {"code": "COMFY_EMPTY_OUTPUT", "message": "本地 ComfyUI 任务已结束但未产出有效媒体，已自动清理旧占位，可重新生成。"}
+                    else:
+                        live["status"] = "restorable"
                         live["recoveryNote"] = "原任务已完成，但媒体地址不可访问，暂不标成功。"
                 elif state in ("failed", "error", "cancelled"):
                     live["status"] = "failed"

@@ -39,7 +39,10 @@ function apiVideoProvider(){
 }
 function videoConcurrency(localLimit = 1){
     const provider = apiVideoProvider();
-    return provider ? videoLimit(provider) : localLimit;
+    if(provider) return videoLimit(provider);
+    const route = effectiveConfig('video');
+    if(isTelaVideoRoute(route) || route?.providerKind === 'comfyui') return 1;
+    return localLimit;
 }
 // Scheduling preferences stay outside the route fingerprint used to recover existing jobs.
 function withVideoLimit(settings,provider,count){
@@ -7069,7 +7072,7 @@ const DRAMA_COMFY_IMAGE_PRESET_IDS = [
     'drama-3d-char-moss-krea2-qwen21.json',
     'drama-live-char-krea2-seedvr2-qwen21.json',
 ];
-const DRAMA_COMFY_VIDEO_PRESET_ID = 'drama-local-h3-chenyu-8ref.json';
+const DRAMA_COMFY_VIDEO_PRESET_ID = 'drama-h3-official-08-singlepass.json';
 const DRAMA_COMFY_PRESETS = {
     'drama-moss-scene-prop.json':{
         kind:'image',
@@ -7098,10 +7101,21 @@ const DRAMA_COMFY_PRESETS = {
         outputNode:'210',
         turnaroundSingleStage:true,
     },
+    'drama-h3-official-08-singlepass.json':{
+        kind:'video',
+        role:'videoH3Official08',
+        label:'★ 【1025官流】AI短剧 0.6MP 一采直出（默认 · 本地 ComfyUI · 0–8图）',
+        shortLabel:'1025官流 0.6MP 一采直出',
+        bind:{prompt:'f_prompt',seconds:'f_seconds',ratio:'f_ratio',seed:'f_seed',
+            ref0:'f_ref0',ref1:'f_ref1',ref2:'f_ref2',ref3:'f_ref3',
+            ref4:'f_ref4',ref5:'f_ref5',ref6:'f_ref6',ref7:'f_ref7'},
+        outputNode:'156',
+        turnaroundSingleStage:false,
+    },
     'drama-local-h3-chenyu-8ref.json':{
         kind:'video',
         role:'videoH3',
-        label:'★ 晨羽同款 H3（本地 ComfyUI · 0–8图带音频直出）',
+        label:'晨羽同款 H3（本地 ComfyUI · 0.6MP · 0–8图带音频直出）',
         shortLabel:'晨羽同款 H3',
         bind:{prompt:'f_prompt',seconds:'f_seconds',ratio:'f_ratio',seed:'f_seed',
             ref0:'f_ref0',ref1:'f_ref1',ref2:'f_ref2',ref3:'f_ref3',
@@ -7132,6 +7146,9 @@ function dramaComfyPresetRoute(name){
         outputNode:preset.outputNode,
         ...(preset.turnaroundSingleStage ? {turnaroundSingleStage:true} : {}),
     };
+}
+function defaultDramaVideoConfig(){
+    return dramaComfyPresetRoute(DRAMA_COMFY_VIDEO_PRESET_ID);
 }
 function defaultDramaAuto3WayConfig(){
     return {
@@ -7597,13 +7614,22 @@ function renderWorkflowList(){
     if(showAuto3Way){
         options.push(choice('★ 短剧三流自动匹配（场景/物品 MOSS · 3D漫剧人物 · 真人人物）',DRAMA_COMFY_AUTO_3WAY_ID));
     }
-    options.push(...workflowList.map(item => choice(DRAMA_COMFY_PRESETS[item.name]?.label || item.title,item.name)));
+    const sortedWorkflows = [...workflowList].sort((a,b)=>{
+        if(kind === 'video'){
+            const rank = item=>item.name === DRAMA_COMFY_VIDEO_PRESET_ID ? 0
+                : DRAMA_COMFY_PRESETS[item.name]?.kind === 'video' ? 1 : 2;
+            const d = rank(a)-rank(b);
+            if(d !== 0) return d;
+        }
+        return 0;
+    });
+    options.push(...sortedWorkflows.map(item => choice(DRAMA_COMFY_PRESETS[item.name]?.label || item.title,item.name)));
     $('workflowName').replaceChildren(...options);
-    if(previous && [...$('workflowName').options].some(item => item.value === previous.name)){
+    if(previous?.providerKind === 'comfyui' && [...$('workflowName').options].some(item => item.value === previous.name)){
         $('workflowName').value = previous.name;
     } else if(!previous && showAuto3Way){
         $('workflowName').value = DRAMA_COMFY_AUTO_3WAY_ID;
-    } else if(!previous && kind === 'video' && [...$('workflowName').options].some(item => item.value === DRAMA_COMFY_VIDEO_PRESET_ID)){
+    } else if(kind === 'video' && [...$('workflowName').options].some(item => item.value === DRAMA_COMFY_VIDEO_PRESET_ID)){
         $('workflowName').value = DRAMA_COMFY_VIDEO_PRESET_ID;
     }
     loadWorkflowFields();
@@ -8126,11 +8152,18 @@ async function poll(task,kind,onProgress){
             let job = (await readStatus(path)).data;
             onProgress?.(job);
             if(job.status === 'restorable' && !recovered){
-                job = (await api(path+'/recover',post({mode:'retrieve'}))).data;
+                try {
+                    job = (await api(path+'/recover',post({mode:'retrieve'}))).data;
+                } catch(recErr){
+                    if(recErr?.status === 404 && String(job.route?.providerKind || '').toLowerCase() === 'comfyui'){
+                        throw Object.assign(new Error('本地 ComfyUI 旧任务占位已失效，正在自动清理并重提交。'),{terminal:true,code:'COMFY_TASK_EXPIRED'});
+                    }
+                    throw recErr;
+                }
                 onProgress?.(job);
                 recovered = true;
             }
-            if(job.status === 'failed') throw Object.assign(new Error(job.error?.message || '生成失败。'),{terminal:true});
+            if(job.status === 'failed') throw Object.assign(new Error(job.error?.message || '生成失败。'),{terminal:true,code:job.error?.code || ''});
             if(job.status === 'succeeded'){
                 const media = (job.resultMedia || []).find(item => item.mimeType?.startsWith(kind + '/') && localMedia(item.url));
                 if(media) return media.url;
@@ -8159,6 +8192,7 @@ async function poll(task,kind,onProgress){
     throw new Error('任务仍在运行，可以稍后再次查看进度。');
 }
 let assetPromptChain = Promise.resolve();
+let lastComfyImageWorkflowId = '';
 function serializeAssetPrompt(action){
     const runTask = assetPromptChain.catch(()=>{}).then(action);
     assetPromptChain = runTask.catch(()=>{});
@@ -8236,6 +8270,14 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
                 update('active','提交中');
                 message(identityRefs.length ? '正在基于「'+identityRef.name+'」图生图锁脸生成「'+asset.name+'」…' : '正在生成「'+asset.name+'」的参考图…');
                 try {
+                    if(mapping.providerKind === 'comfyui'){
+                        const nextWorkflowId = String(mapping.name || mapping.workflowId || '').trim();
+                        if(lastComfyImageWorkflowId && nextWorkflowId && lastComfyImageWorkflowId !== nextWorkflowId){
+                            update('active','切换模型释放显存');
+                            await freeComfyuiMemory(true);
+                        }
+                        if(nextWorkflowId) lastComfyImageWorkflowId = nextWorkflowId;
+                    }
                     if(mapping.providerKind === 'gpt-image') await publishProduction();
                     task = await submit('image',request.prompt,{mapping,ratio:request.ratio,refs:request.refs || [],seed:request.seed,negativePrompt:request.negativePrompt || '',idempotencyKey:request.key,
                         target:{kind:'asset',targetId:asset.id,label:request.label}});
@@ -8380,9 +8422,10 @@ async function batchAssetImages(){
         set('assetBatchProgress','');
     }
     let freedNote = '';
-    if(effectiveConfig('image')?.providerKind === 'comfyui' && result.completed > 0){
+    if(effectiveConfig('image')?.providerKind === 'comfyui' && result.completed > 0 && isTelaVideoRoute(effectiveConfig('video'))){
         const freed = await freeComfyuiMemory(true);
-        if(freed?.ok) freedNote = ' 已自动卸载 ComfyUI 模型并释放显存/内存（可用显存 '+freed.vram_free_gb+' GB）。';
+        lastComfyImageWorkflowId = '';
+        if(freed?.ok) freedNote = ' 已为 Tela 自动释放 ComfyUI 显存/内存（可用显存 '+freed.vram_free_gb+' GB）。';
     }
     const summary = (pauseBatch ? '本集资产出图已暂停。' : '本集资产出图结束。')+'已完成 '+result.completed+'/'+queue.length+' 项。'+freedNote;
     const failures = [...recognition,...result.failures];
@@ -8538,8 +8581,9 @@ async function startSegmentVideo(work,segment){
         throw error;
     }
 }
-async function executeVideoWork(work,segment){
+async function executeVideoWork(work,segment,retriedExpired = false){
     let task = segment.task;
+    const hadExistingTask = Boolean(task);
     let updated;
     try {
         if(!task){
@@ -8568,6 +8612,18 @@ async function executeVideoWork(work,segment){
             elapsedMs,finishedAt:Date.now(),routeLabel,snapshot:snap};
         updated = updateVideoSegment(work,current=>({...clearedVideoRequest,lastError:'',outputs:[...current.outputs,item],adopted:item.id}));
     } catch(error){
+        const isExpiredLocalComfy = hadExistingTask && !retriedExpired &&
+            project.id === work.projectId && effectiveConfig('video')?.providerKind === 'comfyui' &&
+            (error?.code === 'COMFY_TASK_EXPIRED' || error?.code === 'COMFY_EMPTY_OUTPUT');
+        if(isExpiredLocalComfy){
+            // 本地 ComfyUI 旧占位因重启/空产出失效：自动清掉旧 task 并立即重提交，彻底杜绝「画布上已找不到原 ComfyUI 任务」卡死
+            const saved = updateVideoSegment(work,{...clearedVideoRequest,lastError:''});
+            if(!saved) return;
+            work.started = Date.now();
+            const freshEp = saved.episodes.find(item=>item.id === work.episodeId);
+            const freshSeg = freshEp.segments.find(item=>item.id === work.segmentId);
+            return executeVideoWork(work,freshSeg,true);
+        }
         const failed = error.terminal || (task && error.status === 404 && !task.unified);
         updateVideoSegment(work,{...(failed ? clearedVideoRequest : {}),lastError:error.message});
         throw error;
@@ -9502,10 +9558,11 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                         progress(label+' · 核对剧本与资产','assets');
                         issues.push(...await runFullAutoImages(episode.id,label,concurrency,progress,blockedImages));
                         if(queuedImgs > 0 && effectiveConfig('image')?.providerKind === 'comfyui'){
-                            progress(label+' · 释放 ComfyUI 显存与内存','assets');
+                            progress(label+' · 生图完成，切换视频模型前释放显存','assets');
                             const freed = await freeComfyuiMemory(true);
+                            lastComfyImageWorkflowId = '';
                             if(freed?.ok){
-                                addAutoLog(activity,episode.title+' · 生图完成，已自动卸载 ComfyUI 显存/内存（可用显存 '+freed.vram_free_gb+'/'+freed.vram_total_gb+' GB，可用内存 '+freed.ram_free_gb+'/'+freed.ram_total_gb+' GB）');
+                                addAutoLog(activity,episode.title+' · 生图完成，切换视频模型前已释放 ComfyUI 显存/内存（可用显存 '+freed.vram_free_gb+'/'+freed.vram_total_gb+' GB，后续 ComfyUI 连续生视频期间不再释放显存）');
                             }
                         }
                     }
@@ -11041,6 +11098,10 @@ function wire(){
         if(event.data?.type !== 'studio-drama-focus' || busy) return;
         const selected = readProject(decode(prefix + 'current', null));
         config = decode(prefix+'workflows',{});
+        if(!config.video){
+            config = {...config,video:defaultDramaVideoConfig()};
+            store(prefix+'workflows',config);
+        }
         const homeVisible = !$('projectHome').hidden;
         if(!selected){
             if(homeVisible || allowLeave()) openHome();
@@ -11061,6 +11122,10 @@ async function init(){
         if(!auth.authenticated || !auth.username) throw new Error('请先登录画布。');
         prefix = 'studio.drama.' + encodeURIComponent(auth.username) + '.';
         config = decode(prefix+'workflows',{});
+        if(!config.video){
+            config = {...config,video:defaultDramaVideoConfig()};
+            store(prefix+'workflows',config);
+        }
         projectView = decode(prefix+'projectView','cards');
         await refreshStudioLibrary();
         const selected = readProject(decode(prefix + 'current',null));

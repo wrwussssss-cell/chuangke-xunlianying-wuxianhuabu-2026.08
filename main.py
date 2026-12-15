@@ -2389,6 +2389,8 @@ UPDATE_WORKFLOW_RUNTIME_FILES = {
     "workflows/drama-live-char-krea2-seedvr2-qwen21.config.json",
     "workflows/drama-local-h3-chenyu-8ref.json",
     "workflows/drama-local-h3-chenyu-8ref.config.json",
+    "workflows/drama-h3-official-08-singlepass.json",
+    "workflows/drama-h3-official-08-singlepass.config.json",
 }
 RELEASE_RUNTIME_FOLDER = "release-runtime"
 
@@ -4052,10 +4054,25 @@ def save_to_history(record):
 
 def get_comfy_history(comfy_address, prompt_id):
     try:
-        with urllib.request.urlopen(f"http://{comfy_address}/history/{prompt_id}") as response:
+        with urllib.request.urlopen(f"http://{comfy_address}/history/{prompt_id}", timeout=10) as response:
             return json.loads(response.read())
     except Exception as e:
         return {}
+
+def get_comfy_queue_prompt_ids(comfy_address):
+    try:
+        with urllib.request.urlopen(f"http://{comfy_address}/queue", timeout=5) as response:
+            data = json.loads(response.read())
+        if not isinstance(data, dict):
+            return None
+        ids = set()
+        for bucket in ("queue_running", "queue_pending"):
+            for item in (data.get(bucket) or []):
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1]:
+                    ids.add(str(item[1]))
+        return ids
+    except Exception:
+        return None
 
 def safe_user_id(user_id, request: Request):
     candidate = (user_id or "").strip()
@@ -21497,6 +21514,7 @@ def generate(req: GenerateRequest):
             raise Exception(comfy_prompt_error_message(e.code, error_body))
 
         history_data = None
+        missing_from_queue_streak = 0
         for i in range(COMFYUI_HISTORY_TIMEOUT):
             try:
                 res = get_comfy_history(target_backend, prompt_id)
@@ -21505,10 +21523,41 @@ def generate(req: GenerateRequest):
                     break
             except Exception:
                 pass
+            if i >= 5 and i % 5 == 0:
+                queue_ids = get_comfy_queue_prompt_ids(target_backend)
+                if queue_ids is not None and str(prompt_id) not in queue_ids:
+                    # 再复核一次 history，避免刚在两次请求间隙完成产生误判
+                    try:
+                        res = get_comfy_history(target_backend, prompt_id)
+                        if prompt_id in res:
+                            history_data = res[prompt_id]
+                            break
+                    except Exception:
+                        pass
+                    missing_from_queue_streak += 1
+                    if missing_from_queue_streak >= 2:
+                        raise Exception("ComfyUI 任务已被中断或已从队列移除（未产生输出）")
+                else:
+                    missing_from_queue_streak = 0
             time.sleep(1)
 
         if not history_data:
             raise Exception("ComfyUI 渲染超时")
+
+        history_status = history_data.get("status") if isinstance(history_data, dict) else None
+        if isinstance(history_status, dict) and str(history_status.get("status_str") or "").lower() == "error":
+            err_detail = ""
+            for msg in (history_status.get("messages") or []):
+                if isinstance(msg, list) and len(msg) >= 2 and msg[0] == "execution_error" and isinstance(msg[1], dict):
+                    ed = msg[1]
+                    nid = str(ed.get("node_id") or "").strip()
+                    ntype = str(ed.get("node_type") or "").strip()
+                    etype = str(ed.get("exception_type") or "Error").strip()
+                    emsg = str(ed.get("exception_message") or "").strip().splitlines()[0] if ed.get("exception_message") else ""
+                    node_label = f"节点 {nid} {ntype}".strip() if (nid or ntype) else "工作流节点"
+                    err_detail = f"ComfyUI 执行失败（{node_label}）：{etype}: {emsg}".strip(": ")
+                    break
+            raise Exception(err_detail or "ComfyUI 工作流执行出错，请检查 ComfyUI 控制台日志")
 
         local_images = []
         local_videos = []
