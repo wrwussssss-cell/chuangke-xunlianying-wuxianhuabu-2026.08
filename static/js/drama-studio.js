@@ -10733,8 +10733,9 @@ function wire(){
             const title = value('homeTitle').trim();
             if(!title) throw new Error('请填写项目名称。');
             const source = value('homeSource').trim();
-            const savedVideoPromptModel = load(prefix+'videoPromptPlanner','');
-    const next = {...create(),title,source,kind:value('homeKind'),planner:value('planner'),videoPromptPlanner:savedVideoPromptModel,...episodeSettings(true)};
+            const savedVideoPromptModel = decode(prefix+'videoPromptPlanner','');
+            const next = {...create(),title,source,kind:value('homeKind'),planner:value('planner'),
+                videoPromptPlanner:typeof savedVideoPromptModel === 'string' ? savedVideoPromptModel : '',...episodeSettings(true)};
             commit(next);
             $('quickProject').reset();
             refreshEpisodeSettings(true);
