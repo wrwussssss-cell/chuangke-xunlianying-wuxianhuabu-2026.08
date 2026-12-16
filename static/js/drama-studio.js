@@ -9237,7 +9237,7 @@ function renderFullAutoStatus(){
     const titles = {running:pauseBatch ? '全自动将在当前步骤后暂停' : '全自动正在运行',
         paused:record?.status === 'running' ? '全自动已中断，可继续' : '全自动已暂停',
         failed:record?.failures?.length ? '本次运行结束，'+record.failures.length+' 项待处理' : '全自动已中断，等待处理',
-        done:'全自动已完成'};
+        done:'上次全自动已完成'};
     set('autoProductionTitle',outdated ? '分集已更新，请重新选择要制作的集' : titles[state] || '');
     const attempt = Math.max(0,...autoRetries.values());
     const notice = state === 'running' ? attempt && '接口暂时不可用，正在自动重试（'+attempt+'/2）' : (record?.error || record?.failures?.[0]?.error || '');
@@ -10051,24 +10051,32 @@ function renderFullAutoDialog(){
     set('autoScopeProgress',project.episodes.length ? '全剧 · '+project.episodes.length+' 集' : '全剧 · 等待分集');
     renderAutoScope();
 }
-function openFullAuto(){
+function openFullAuto(viewProgress = false){
     if(busy && !autoWorking) return;
     if($('segmentActions').open) $('segmentActions').close();
     if($('fullAutoDialog').open) return;
-    const selectionKey = JSON.stringify([project.id,project.episodes.map(episode=>episode.id)]);
+    const record = project.autoProduction;
+    const completed = record?.status === 'done';
+    const selectionKey = JSON.stringify([project.id,project.episodes.map(episode=>episode.id),
+        record?.status,record?.updated,activeEpisode]);
     if(autoSelectionOutline !== selectionKey){
         autoSelectionOutline = selectionKey;
         autoEpisodeSelection.clear();
         const known = new Set(project.episodes.map(episode=>episode.id));
         const previous = (fullAutoScopeOutdated() || project.autoProduction?.status === 'done')
             ? [] : fullAutoEpisodeIds(project.autoProduction).filter(id=>known.has(id));
-        const fallbackId = known.has(activeEpisode) ? activeEpisode : project.episodes[0]?.id;
+        // 已完成记录只描述上次范围。优先选中该范围之外仍待制作的一集。
+        const lastScope = new Set(fullAutoEpisodeIds(record));
+        const waiting = completed ? project.episodes.filter(ep=>!lastScope.has(ep.id) &&
+            (!episodeComplete(ep) || ep.segments.some(fullAutoNeedsVideo))) : [];
+        const fallbackId = waiting.find(ep=>ep.id === activeEpisode)?.id || waiting[0]?.id ||
+            (known.has(activeEpisode) ? activeEpisode : project.episodes[0]?.id);
         for(const id of previous.length ? previous : (fallbackId ? [fallbackId] : [])){
             if(known.has(id)) autoEpisodeSelection.add(id);
         }
     }
     $('autoDialogError').hidden = true;
-    autoSetup = false;
+    autoSetup = completed && viewProgress !== true;
     autoProblemsOnly = false;
     $('autoConcurrency').value = String(generationConcurrency(project.autoProduction?.concurrency ?? (usesChenyuVideo() ? 5 : 3)));
     $('autoVideoConcurrency').value = String(videoConcurrency());
@@ -10210,7 +10218,7 @@ function openProductionTasks(){
     const body = openSegmentActions('本项目任务记录');
     if(fullAutoPending() || project.autoProduction?.status === 'done'){
         body.append(node('h3','全自动制作'),node('p',fullAutoSummary(),'muted'));
-        if(!busy || autoWorking) body.append(dialogAction('查看全自动制作',openFullAuto));
+        if(!busy || autoWorking) body.append(dialogAction('查看全自动制作',()=>openFullAuto(true)));
     }
     const runs = project.productionRuns || [];
     const labels = {running:'进行中',paused:'已暂停',failed:'待重试',done:'已完成',stopped:'已停止',pending:'待制作'};
@@ -10839,8 +10847,8 @@ function wire(){
     for(const [home,editor] of [['homeStyle','style'],['homeRatio','ratio']]){
         $(home).replaceChildren(...Array.from($(editor).options, option=>option.cloneNode(true)));
     }
-    $('openFullAuto').addEventListener('click',openFullAuto);
-    $('viewFullAutoProgress').addEventListener('click',openFullAuto);
+    $('openFullAuto').addEventListener('click',()=>openFullAuto());
+    $('viewFullAutoProgress').addEventListener('click',()=>openFullAuto(true));
     $('pauseFullAuto').addEventListener('click',()=>{
         if(!autoWorking || Date.now() - autoStartedAt < 1500) return;
         if(pauseBatch && (activeLLMControllers.size > 0 || planning?.request)){
