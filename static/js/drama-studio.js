@@ -559,7 +559,7 @@ function refreshActions(){
     const waitingForImages = chenyu && episode?.segments.some(item=>chenyuReferences(item).length > CHENYU_REFERENCE_LIMIT);
     const readyLabel = waitingForImages ? '待选图' : pendingPrompts ? '待编排' : '提示词已就绪';
     set('segmentPhase',assetsOK ? readyLabel : '等待资产');
-    for(const id of ['backToProjects','save','import','configure']) $(id).disabled = busy;
+    for(const id of ['backToProjects','save','import','configure','addEpisode']) if($(id)) $(id).disabled = busy;
     $('openFullAuto').disabled = busy && !autoWorking;
     $('viewFullAutoProgress').disabled = busy && !autoWorking;
     if($('fullAutoDialog').open){
@@ -790,6 +790,18 @@ function renderPlan(){
         if(!episode.segments.length){
             const outline = project.generatedOutline?.[index];
             const source = outline?.source || (project.episodes.length === 1 ? project.source : '');
+            const epActions = node('div',null,'actions');
+            epActions.append(button('修改 / 重导本集剧情',()=>{ if(!busy) openEpisodeComposer(episode.id); }));
+            if(project.episodes.length > 1){
+                epActions.append(button('删除本集',()=>{
+                    if(busy) return;
+                    if(confirm('确定删除未拆段的「'+episodeLabel(episode,index)+'」吗？其他分集和资产不受影响。')){
+                        try { removeUnsplitEpisode(episode.id); }
+                        catch(error){ message(error.message || '删除分集失败。',true); }
+                    }
+                }));
+            }
+            el.append(epActions);
             el.append(node('p',project.awaitingEpisodeOutline ? '核对本集原文起止，确认分集后拆段。' : '本集待拆段。','muted'));
             if(outline?.summary) el.append(node('p',outline.summary,'muted'));
             if(outline?.payoff) el.append(node('p','本集兑现 · '+outline.payoff,'muted'));
@@ -904,12 +916,24 @@ function setVideoPromptPlanner(nextVal,{silent = false} = {}){
         message(val ? '已切换「视频提示词模型」为：'+plannerDisplayLabel(val) : '「视频提示词模型」已设为跟随文字模型（'+plannerDisplayLabel(value('planner'))+'）');
     }
 }
+let t8Disabled = false;
+function useStudioProviders(data){
+    if(!Array.isArray(data?.providers)) throw new Error('未能读取平台列表，请重新打开生成线路。');
+    t8Disabled = data.providers.some(item=>item.id === 't8' && item.enabled === false);
+    providerList = data.providers.filter(item=>item.enabled !== false);
+}
 async function loadModels(){
     try {
         const data = await api('/api/providers');
-        providerList = (data.providers || []).filter(p => p.enabled !== false);
+        useStudioProviders(data);
         const options = providerList.flatMap(p => (p.chat_models || [])
             .filter(model => typeof model === 'string' && model).map(model => choice(p.name + ' · ' + model, JSON.stringify([p.id,model]))));
+        const homePlanner = $('homePlanner');
+        const selected = homePlanner.value;
+        homePlanner.replaceChildren(...(options.length
+            ? options.map(option=>choice(option.textContent,option.value))
+            : [choice('暂未配置，可先创建项目','')]));
+        if(options.some(option=>option.value === selected)) homePlanner.value = selected;
         $('planner').replaceChildren(choice(options.length ? '选择拆解模型' : '请先在 API 设置配置文字模型',''),...options);
         let fallbackNotice = '';
         if(project.planner && options.some(o => o.value === project.planner)){
@@ -932,7 +956,10 @@ async function loadModels(){
         }
         syncVideoPromptPlannerUI();
         if(fallbackNotice) message(fallbackNotice);
-    } catch(error){ message('无法读取文字模型。' + error.message,true); }
+    } catch(error){
+        if(!value('homePlanner')) $('homePlanner').replaceChildren(choice('读取失败，可先创建项目',''));
+        message('无法读取文字模型。' + error.message,true);
+    }
     refreshActions();
 }
 const PLAN_VERSION = 8;
@@ -7311,7 +7338,7 @@ async function openConfig(){
     try {
         const [workflows,providers] = await Promise.allSettled([api('/api/workflows'),api('/api/providers')]);
         if(workflows.status === 'fulfilled') workflowList = workflows.value.workflows || [];
-        if(providers.status === 'fulfilled') providerList = (providers.value.providers || []).filter(item=>item.enabled !== false);
+        if(providers.status === 'fulfilled') useStudioProviders(providers.value);
         showGenerationRoute();
         if(value('generationRoute') === 'comfyui') void checkComfyAutoConnect();
         if((value('generationRoute') === 'comfyui' ? workflows : providers).status === 'rejected'){
@@ -7334,9 +7361,14 @@ const t8TextToImageModels = new Set([
 function isT8ImageProvider(provider){
     return provider?.id === 't8' || /^https?:\/\/api\.seedance\.nz(?:[/:]|$)/i.test(provider?.base_url || '');
 }
+const t8LowPrice = 'zhenzhen-image-g-v2-lowprice';
 function gptImageModels(provider){
     const t8 = isT8ImageProvider(provider);
-    return (provider?.image_models || []).filter(model=>{
+    // 旧版只保存视频或旧模型时，在短剧生图菜单补齐独立 T8 的可用模型，不回写用户平台。
+    const configured = provider?.image_models || [];
+    const models = provider?.id === 't8'
+        ? [...new Set([t8LowPrice,'zhenzhen-image-g-v2.5-lowprice',...configured])] : configured;
+    return models.filter(model=>{
         const label = provider.model_names?.[model] || model;
         const gpt = /gpt[\s._-]*image/i.test(model) || /gpt[\s._-]*image/i.test(label);
         const t8Gpt = t8 && t8TextToImageModels.has(model.toLowerCase());
@@ -7356,13 +7388,22 @@ function generationModels(provider){
     if(value('generationRoute') === 'gpt-image') return gptImageModels(provider);
     return provider?.[value('workflowKind') === 'video' ? 'video_models' : 'image_models'] || [];
 }
+function t8SetupNotice(provider){
+    if(value('generationRoute') !== 'gpt-image' || value('generationProvider') !== 't8') return '';
+    if(t8Disabled) return 'T8 API 已停用，请在 API 设置中启用后重新打开生成线路。';
+    if(!provider?.has_key) return '请在 API 设置中选择「T8 图片」并保存自己的 API Key，再重新打开生成线路。';
+    return '';
+}
 function renderModelList(preferred){
     const provider = providerList.find(item=>item.id === value('generationProvider'));
     const models = generationModels(provider);
     if(provider && value('workflowKind') === 'video') $('apiVideoConcurrency').value = String(videoLimit(provider.id));
-    $('generationModel').replaceChildren(...models.map(model=>choice(provider.model_names?.[model] || model,model)));
+    const notice = t8SetupNotice(provider);
+    $('generationModel').replaceChildren(...models.map(model=>choice(
+        provider.id === 't8' && t8TextToImageModels.has(model) ? model : provider.model_names?.[model] || model,model)));
     if(models.includes(preferred)) $('generationModel').value = preferred;
-    $('saveConfig').disabled = !models.length;
+    $('saveConfig').disabled = !models.length || !!notice;
+    $('setupT8').hidden = !notice;
     const smallOnly = ['vip-gpt','kie-training-camp'].includes(provider?.id);
     for(const item of $('gptResolution').options) item.disabled = smallOnly && item.value !== '1k';
     if(smallOnly) $('gptResolution').value = '1k';
@@ -7370,6 +7411,11 @@ function renderModelList(preferred){
     $('gptQuality').disabled = t8;
     $('gptQuality').title = t8 ? 'T8 使用平台默认质量' : '';
     if(t8) $('gptQuality').value = 'auto';
+    if(notice){ set('configStatus',notice); return; }
+    if(value('generationRoute') === 'gpt-image' && t8){
+        set('configStatus',smallOnly ? '训练营内部端口固定使用 G2.5、1K 和自动质量。' : 'T8 支持 1K、2K、4K，质量由平台自动决定。');
+        return;
+    }
     set('configStatus',provider?.id === 'chenyu' ? (provider.has_key ? '此工作流需要视频提示词，可按顺序提交 0～'+CHENYU_REFERENCE_LIMIT+' 张参考图。' :
         '请到 API 设置的「晨羽智云」保存 API Key。') : '');
 }
@@ -7570,6 +7616,7 @@ function renderGenerationRoute(){
     $('comfyGeneration').hidden = mode !== 'comfyui';
     if($('telaGeneration')) $('telaGeneration').hidden = !isTela;
     $('gptImageControls').hidden = !gpt;
+    $('setupT8').hidden = true;
     $('apiVideoConcurrencyField').hidden = mode !== 'api' || value('workflowKind') !== 'video';
     if(isTela){
         ++configRequest;
@@ -7586,12 +7633,18 @@ function renderGenerationRoute(){
     const available = providerList.filter(item=>(!gpt || item.id !== 'modelscope') && generationModels(item).length);
     const preferred = available.find(item=>item.id === previous?.providerId) ||
         available.find(item=>item.primary && item.has_key) || available.find(item=>item.has_key);
-    $('generationProvider').replaceChildren(...available.map(item=>choice(item.name,item.id)));
-    if(preferred) $('generationProvider').value = preferred.id;
+    const select = $('generationProvider');
+    select.replaceChildren(...available.map(item=>choice(gpt && item.id === 't8'
+        ? 'T8 API'+(item.has_key ? '' : '（待配置）') : item.name,item.id)));
+    if(gpt && !available.some(item=>item.id === 't8')){
+        select.append(choice(t8Disabled ? 'T8 API（已停用）' : 'T8 API（待配置）','t8'));
+    }
+    if(gpt && previous?.providerId === 't8') select.value = 't8';
+    else if(preferred) select.value = preferred.id;
     $('gptResolution').value = previous?.resolution || '1k';
     $('gptQuality').value = previous?.quality || 'auto';
     renderModelList(previous?.modelId);
-    if(!available.length) set('configStatus',gpt ? '请先到 API 设置启用带 GPT Image 文生图模型的平台。' : '请先到 API 设置配置这个用途的模型。');
+    if(!available.length && !gpt) set('configStatus','请先到 API 设置配置这个用途的模型。');
 }
 function renderDramaAutoSelects(previous){
     const defaults = defaultDramaAuto3WayConfig().routes;
@@ -7727,6 +7780,8 @@ async function saveConfig(){
     if(mode !== 'comfyui'){
         const provider = providerList.find(item=>item.id === value('generationProvider'));
         const model = value('generationModel');
+        const notice = t8SetupNotice(provider);
+        if(notice) throw new Error(notice);
         if(!provider || !generationModels(provider).includes(model)) throw new Error('请选择可用的平台和模型。');
         if(mode === 'gpt-image' && kind === 'video') throw new Error('GPT 生图节点用于图片生成。');
         const preferences = mode === 'gpt-image' ? {resolution:value('gptResolution'),quality:value('gptQuality')} : {};
@@ -8051,6 +8106,7 @@ function renderChenyuRefs(segment){
 }
 async function submitGptImage(mapping,prompt,options){
     const provider = providerList.find(item=>item.id === mapping.providerId);
+    if(mapping.providerId === 't8' && !provider?.has_key) throw new Error('请先在 API 设置中启用 T8 图片并保存 API Key。');
     if(!gptImageModels(provider).includes(mapping.modelId)) throw new Error('这个 GPT 生图平台或模型已停用，请重新选择图片线路。');
     const sizes = gptImageSizes[options.ratio] || gptImageSizes['1:1'];
     const resolution = Object.hasOwn(sizes,mapping.resolution) ? mapping.resolution : '1k';
@@ -10004,7 +10060,8 @@ function openFullAuto(){
         autoSelectionOutline = selectionKey;
         autoEpisodeSelection.clear();
         const known = new Set(project.episodes.map(episode=>episode.id));
-        const previous = fullAutoScopeOutdated() ? [] : fullAutoEpisodeIds(project.autoProduction).filter(id=>known.has(id));
+        const previous = (fullAutoScopeOutdated() || project.autoProduction?.status === 'done')
+            ? [] : fullAutoEpisodeIds(project.autoProduction).filter(id=>known.has(id));
         const fallbackId = known.has(activeEpisode) ? activeEpisode : project.episodes[0]?.id;
         for(const id of previous.length ? previous : (fallbackId ? [fallbackId] : [])){
             if(known.has(id)) autoEpisodeSelection.add(id);
@@ -10641,7 +10698,147 @@ async function loadText(file){
     refreshActions();
     message('已读入原稿。核对内容类型后可开始制作。');
 }
+function buildEpisodeOutlineSnapshot(proj = project){
+    return (proj.episodes || []).map((ep,index)=>{
+        const prior = proj.generatedOutline?.[index];
+        const fallbackSource = ep.segments?.length ? ep.segments.map(seg=>seg.source).join('\n\n')
+            : (proj.episodes.length === 1 ? proj.source : '');
+        return {
+            ...(prior || {}),
+            title:ep.title || prior?.title || ('第 '+(index+1)+' 集'),
+            source:String(prior?.source || fallbackSource || '').trim(),
+        };
+    });
+}
+function combineOutlineSources(outline){
+    return outline.map(item=>String(item?.source || '').trim()).filter(Boolean).join('\n\n');
+}
+function syncEpisodePlanAfterMutation(nextEpisodes,nextOutline,selectedId){
+    const jobs = makeJobs(nextOutline);
+    const partsByEpisode = new Map();
+    for(const job of jobs) partsByEpisode.set(job.index,(partsByEpisode.get(job.index) || 0)+1);
+    const episodes = nextEpisodes.map((ep,index)=>{
+        const total = partsByEpisode.get(index) || 1;
+        const alreadyDone = ep.segments?.length > 0 && (ep.confirmed || project.confirmed || !ep.partsTotal || ep.partsDone >= ep.partsTotal);
+        return {
+            ...ep,
+            partsTotal:total,
+            partsDone:alreadyDone ? total : Math.min(ep.partsDone || 0,total),
+        };
+    });
+    const nextSource = combineOutlineSources(nextOutline);
+    const draft = {...project,source:nextSource,episodes,generatedOutline:nextOutline,awaitingEpisodeOutline:false,planStale:false,
+        totalParts:jobs.length,nextPart:episodes.reduce((sum,ep)=>sum+(ep.partsDone || 0),0)};
+    const signature = planSignature(draft);
+    commit({...draft,signature});
+    if($('source')) $('source').value = project.source;
+    if(selectedId) chooseEpisode(selectedId);
+    scriptView = selectedId ? 'episode' : 'original';
+    renderPlan();
+    refreshActions();
+    renderProjectContext();
+}
+function appendProjectEpisode({title,source}){
+    if(busy) throw new Error('当前有任务正在运行，请先暂停或等待完成。');
+    if(draftChanged(false)) throw new Error('当前剧本原稿或设置还有未保存的修改，请先点击「保存项目」后再新增分集。');
+    const cleanSource = String(source || '').trim();
+    if(!cleanSource) throw new Error('请粘贴或导入新一集的剧情正文。');
+    if(cleanSource.length > 180000) throw new Error('单集正文不能超过 18 万字。');
+    let baseEpisodes = [...(project.episodes || [])];
+    let baseOutline = buildEpisodeOutlineSnapshot(project);
+    if(!baseEpisodes.length && project.source.trim()){
+        const ep1Title = '第 1 集';
+        baseEpisodes = [{id:uid(),title:ep1Title,synopsis:'',estimatedSeconds:0,segments:[],confirmed:false,assetsConfirmed:false,partsDone:0,partsTotal:1}];
+        baseOutline = [{title:ep1Title,source:project.source.trim()}];
+    }
+    const cleanTitle = clean(title,100) || ('第 '+(baseEpisodes.length+1)+' 集');
+    const newEpisode = {
+        id:uid(),title:cleanTitle,synopsis:'',estimatedSeconds:0,segments:[],
+        confirmed:false,assetsConfirmed:false,partsDone:0,partsTotal:1,
+    };
+    const nextEpisodes = [...baseEpisodes,newEpisode];
+    const nextOutline = [...baseOutline,{title:cleanTitle,source:cleanSource}];
+    syncEpisodePlanAfterMutation(nextEpisodes,nextOutline,newEpisode.id);
+    message('已新增「'+cleanTitle+'」（'+scriptLength(cleanSource)+' 字），原有分集、资产与视频均已保留。点击下方「继续拆解」或右上角「全自动」即可制作本集。');
+    return newEpisode;
+}
+function updateUnsplitEpisode(episodeId,{title,source}){
+    if(busy) throw new Error('当前有任务正在运行，请先暂停或等待完成。');
+    const index = project.episodes.findIndex(item=>item.id === episodeId);
+    if(index < 0) throw new Error('未找到要修改的分集。');
+    if(project.episodes[index].segments?.length) throw new Error('该分集已完成拆段，暂不支持直接替换正文。');
+    const cleanSource = String(source || '').trim();
+    if(!cleanSource) throw new Error('请填写或导入本集剧情正文。');
+    if(cleanSource.length > 180000) throw new Error('单集正文不能超过 18 万字。');
+    const cleanTitle = clean(title,100) || ('第 '+(index+1)+' 集');
+    const nextEpisodes = project.episodes.map((ep,i)=>i === index ? {...ep,title:cleanTitle,partsDone:0,planSceneCheckpoint:null,planFailure:null} : ep);
+    const nextOutline = buildEpisodeOutlineSnapshot(project).map((item,i)=>i === index ? {...item,title:cleanTitle,source:cleanSource} : item);
+    syncEpisodePlanAfterMutation(nextEpisodes,nextOutline,episodeId);
+    message('已更新「'+cleanTitle+'」的剧情正文（'+scriptLength(cleanSource)+' 字）。');
+}
+function removeUnsplitEpisode(episodeId){
+    if(busy) throw new Error('当前有任务正在运行，请先暂停或等待完成。');
+    const index = project.episodes.findIndex(item=>item.id === episodeId);
+    if(index < 0) return;
+    if(project.episodes[index].segments?.length) throw new Error('该分集已完成拆段，不能直接删除。');
+    if(project.episodes.length <= 1) throw new Error('项目至少需要保留 1 集。');
+    const removedTitle = episodeLabel(project.episodes[index],index);
+    const nextEpisodes = project.episodes.filter((_,i)=>i !== index);
+    const nextOutline = buildEpisodeOutlineSnapshot(project).filter((_,i)=>i !== index);
+    const nextSelected = nextEpisodes[Math.max(0,index-1)]?.id || '';
+    syncEpisodePlanAfterMutation(nextEpisodes,nextOutline,nextSelected);
+    message('已删除未拆段的「'+removedTitle+'」。');
+}
+function openEpisodeComposer(editEpisodeId = ''){
+    if(busy) return;
+    const dialog = $('addEpisodeDialog');
+    if(!dialog) return;
+    set('newEpisodeError','');
+    dialog.dataset.editEpisodeId = editEpisodeId || '';
+    const editingIndex = editEpisodeId ? project.episodes.findIndex(item=>item.id === editEpisodeId) : -1;
+    if(editingIndex >= 0){
+        const ep = project.episodes[editingIndex];
+        const outline = project.generatedOutline?.[editingIndex];
+        set('addEpisodeDialogTitle','修改 / 重导本集剧情');
+        set('confirmAddEpisode','保存本集剧情');
+        $('newEpisodeTitle').value = ep.title || ('第 '+(editingIndex+1)+' 集');
+        $('newEpisodeSource').value = outline?.source || '';
+    } else {
+        const nextNum = (project.episodes?.length || (project.source?.trim() ? 1 : 0)) + 1;
+        set('addEpisodeDialogTitle','新增一集');
+        set('confirmAddEpisode','添加到项目');
+        $('newEpisodeTitle').value = '第 '+nextNum+' 集';
+        $('newEpisodeSource').value = '';
+    }
+    set('newEpisodeLength',scriptLength(value('newEpisodeSource'))+' 字');
+    dialog.showModal();
+    $('newEpisodeSource').focus();
+}
+function importEpisodeFile(file){
+    return run(async()=>{
+        set('newEpisodeError','');
+        $('confirmAddEpisode').disabled = true;
+        try { await loadNewEpisodeFile(file); }
+        catch(error){ set('newEpisodeError',error.message || '读取分集文件失败。'); }
+        finally { $('confirmAddEpisode').disabled = false; }
+    });
+}
+async function loadNewEpisodeFile(file){
+    if(!/\.(txt|md|markdown)$/i.test(file.name) || file.size > 800000) throw new Error('请选择 TXT 或 Markdown 剧本文件。');
+    const raw = (await file.text()).trim();
+    if(!raw || raw.length > 180000) throw new Error('文件为空或超过 18 万字。');
+    $('newEpisodeSource').value = raw;
+    set('newEpisodeLength',scriptLength(raw)+' 字');
+    const fileStem = file.name.replace(/\.[^.]+$/,'').trim().slice(0,100);
+    if(fileStem && (!value('newEpisodeTitle').trim() || /^第\s*\d+\s*集$/u.test(value('newEpisodeTitle').trim()))){
+        $('newEpisodeTitle').value = fileStem;
+    }
+    message('已读入「'+file.name+'」（'+scriptLength(raw)+' 字），核对后点击下方按钮即可添加。');
+}
 function wire(){
+    for(const [home,editor] of [['homeStyle','style'],['homeRatio','ratio']]){
+        $(home).replaceChildren(...Array.from($(editor).options, option=>option.cloneNode(true)));
+    }
     $('openFullAuto').addEventListener('click',openFullAuto);
     $('viewFullAutoProgress').addEventListener('click',openFullAuto);
     $('pauseFullAuto').addEventListener('click',()=>{
@@ -10705,6 +10902,35 @@ function wire(){
         catch(error){ set('autoDialogError',error.message); $('autoDialogError').hidden = false; }
     });
     $('openOriginal').addEventListener('click',()=>{ scriptView = 'original'; renderPlan(); });
+    $('addEpisode')?.addEventListener('click',()=>openEpisodeComposer(''));
+    $('newEpisodeImport')?.addEventListener('click',()=>$('newEpisodeFile').click());
+    $('newEpisodeFile')?.addEventListener('change',()=>{
+        const file = $('newEpisodeFile').files[0]; $('newEpisodeFile').value = '';
+        if(file) importEpisodeFile(file);
+    });
+    $('newEpisodeSource')?.addEventListener('input',()=>set('newEpisodeLength',scriptLength(value('newEpisodeSource'))+' 字'));
+    $('newEpisodeSource')?.addEventListener('dragover',event=>{ if(event.dataTransfer?.types?.includes('Files')) event.preventDefault(); });
+    $('newEpisodeSource')?.addEventListener('drop',event=>{
+        const file = event.dataTransfer?.files?.[0];
+        if(!file) return;
+        event.preventDefault();
+        importEpisodeFile(file);
+    });
+    $('addEpisodeForm')?.addEventListener('submit',event=>{
+        event.preventDefault();
+        // 同步增改自行检查 busy。run 会先置忙，导致本次提交被自己拦截。
+        const dialog = $('addEpisodeDialog');
+        if(!dialog.open) return;
+        try {
+            const editId = dialog.dataset.editEpisodeId;
+            const payload = {title:value('newEpisodeTitle').trim(),source:value('newEpisodeSource').trim()};
+            if(editId) updateUnsplitEpisode(editId,payload);
+            else appendProjectEpisode(payload);
+            dialog.close();
+        } catch(error){
+            set('newEpisodeError',error.message || '保存分集失败。');
+        }
+    });
     $('expandOriginal').addEventListener('click',()=>expandText('剧本原文',null,value('source')));
     $('previewAssetImage').addEventListener('click',()=>{
         const asset = selectedAsset();
@@ -10734,7 +10960,8 @@ function wire(){
             if(!title) throw new Error('请填写项目名称。');
             const source = value('homeSource').trim();
             const savedVideoPromptModel = decode(prefix+'videoPromptPlanner','');
-            const next = {...create(),title,source,kind:value('homeKind'),planner:value('planner'),
+            const next = {...create(),title,source,kind:value('homeKind'),
+                style:value('homeStyle'),ratio:value('homeRatio'),planner:value('homePlanner'),
                 videoPromptPlanner:typeof savedVideoPromptModel === 'string' ? savedVideoPromptModel : '',...episodeSettings(true)};
             commit(next);
             $('quickProject').reset();
@@ -11059,6 +11286,11 @@ function wire(){
     $('batchVideo').addEventListener('click',()=>run(()=>batch('video')));
     $('produceEpisode').addEventListener('click',()=>run(produceEpisode));
     $('pauseBatch').addEventListener('click',()=>{ pauseBatch = true; $('pauseBatch').disabled = true; });
+    $('setupT8').addEventListener('click',()=>{
+        const entry = window.parent.document.querySelector('button[title="API 设置"]');
+        if(entry){ $('workflows').close(); entry.click(); }
+        else window.open('/static/api-settings.html','_blank','noopener');
+    });
     $('configure').addEventListener('click',openConfig);
     $('closeConfig').addEventListener('click',()=>$('workflows').close());
     $('workflowKind').addEventListener('change',showGenerationRoute);

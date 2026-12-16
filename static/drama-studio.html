@@ -313,7 +313,14 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <form id="quickProject" class="panel stack project-composer">
     <div class="bar"><h2>新建剧本项目</h2><div class="actions"><button id="homeImport" type="button">导入原稿</button><button class="primary" type="submit">创建项目</button></div></div>
     <input id="homeFile" type="file" accept=".txt,.md,.markdown" hidden>
-    <div class="project-fields"><label>项目名称<input id="homeTitle" required maxlength="100" placeholder="例如：A 项目"></label><label>内容类型<select id="homeKind"><option>剧本</option><option>小说</option></select></label></div><div class="project-fields" id="homeEpisodeOptions" hidden><label>小说分集方式<select id="homeNovelSplit"><option value="story">AI 按情节分集（每集 1–2 分钟）</option><option value="even">按字数平均分</option><option value="single">整段作为一集</option></select></label><label id="homeTargetField" hidden>集数<input id="homeTarget" type="number" min="2" max="200"></label></div>
+    <label>项目名称<input id="homeTitle" required maxlength="100" placeholder="例如：A 项目"></label>
+    <div class="config">
+        <label>内容类型<select id="homeKind"><option>剧本</option><option>小说</option></select></label>
+        <label>制作风格<select id="homeStyle"></select></label>
+        <label>成片比例<select id="homeRatio"></select></label>
+        <label>文字模型<select id="homePlanner"><option value="">正在读取文字模型…</option></select></label>
+    </div>
+    <div class="project-fields" id="homeEpisodeOptions" hidden><label>小说分集方式<select id="homeNovelSplit"><option value="story">AI 按情节分集（每集 1–2 分钟）</option><option value="even">按字数平均分</option><option value="single">整段作为一集</option></select></label><label id="homeTargetField" hidden>集数<input id="homeTarget" type="number" min="2" max="200"></label></div>
     <label>原稿<textarea id="homeSource" maxlength="180000" placeholder="粘贴这部剧的原稿，也可以拖入 TXT 或 Markdown。"></textarea></label>
     <p id="homeStatus" class="muted" role="status"></p>
 </form>
@@ -337,7 +344,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <p id="status" role="status"></p>
 <section id="script" class="script-workspace" aria-label="剧本工作区">
   <aside class="panel stack script-rail" aria-labelledby="scriptRailTitle">
-    <div class="bar"><h2 id="scriptRailTitle">分集</h2><small id="scriptEpisodeCount"></small></div>
+    <div class="bar"><h2 id="scriptRailTitle">分集</h2><div class="actions"><small id="scriptEpisodeCount"></small><button id="addEpisode" type="button">+ 新增一集</button></div></div>
     <button id="openOriginal" class="row" type="button" aria-pressed="true">剧本原文</button>
     <nav id="scriptEpisodeList" aria-label="分集列表"></nav>
   </aside>
@@ -345,7 +352,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <div id="scriptOriginal" class="stack">
       <div class="bar"><div><h2 id="scriptOriginalTitle">剧本原文</h2><small id="originalLength"></small></div><div class="actions"><button id="import" type="button">导入 TXT / Markdown</button><button id="draft" type="button" hidden>恢复旧草稿</button><button id="copySource" type="button">复制正文</button><button id="expandOriginal" type="button">放大阅读</button></div></div>
       <input id="textFile" type="file" accept=".txt,.md,.markdown" hidden>
-      <textarea id="source" aria-labelledby="scriptOriginalTitle" maxlength="180000" placeholder="粘贴剧本或小说，也可以把文本文件拖到这里。"></textarea>
+      <textarea id="source" aria-labelledby="scriptOriginalTitle" maxlength="1000000" placeholder="粘贴剧本或小说，也可以把文本文件拖到这里。"></textarea>
     </div>
     <div id="plan" class="stack"></div>
     <div class="script-settings stack">
@@ -592,6 +599,16 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     </div>
   </div>
 </dialog>
+<dialog id="addEpisodeDialog"><form id="addEpisodeForm" class="stack">
+  <div class="bar"><h2 id="addEpisodeDialogTitle">新增一集</h2><button data-close-dialog="addEpisodeDialog" type="button">关闭</button></div>
+  <p class="muted">新增的分集会追加到当前项目，原有分集的拆段、资产与成片全部保留，新剧集会自动复用本项目已有的人物、场景与道具资产。</p>
+  <label>分集名称<input id="newEpisodeTitle" maxlength="100" autocomplete="off" placeholder="例如：第 2 集"></label>
+  <div class="bar"><small id="newEpisodeLength" class="muted">0 字</small><div class="actions"><button id="newEpisodeImport" type="button">导入 TXT / Markdown</button></div></div>
+  <input id="newEpisodeFile" type="file" accept=".txt,.md,.markdown" hidden>
+  <label>本集剧情正文<textarea id="newEpisodeSource" maxlength="180000" style="min-height:260px" placeholder="粘贴新一集的剧本或小说正文，也可以点击上方「导入 TXT / Markdown」或直接把文本文件拖到这里。"></textarea></label>
+  <small id="newEpisodeError" class="error" role="alert"></small>
+  <div class="actions"><button data-close-dialog="addEpisodeDialog" type="button">取消</button><button id="confirmAddEpisode" class="primary" type="submit">添加到项目</button></div>
+</form></dialog>
 <dialog id="expandedText"><div class="stack">
   <div class="bar"><h2 id="expandedTitle"></h2><button data-close-dialog="expandedText" type="button">关闭</button></div>
   <label class="screen-reader" for="expandedBody">内容</label><textarea id="expandedBody"></textarea>
@@ -681,7 +698,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 </div>
 <div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label><label id="apiVideoConcurrencyField" hidden>视频并发数<select id="apiVideoConcurrency"><option value="3">3 路</option><option value="5">5 路</option><option value="10">10 路</option></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
-<p id="configStatus" role="status"></p><div class="actions"><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
+<p id="configStatus" role="status"></p><div class="actions"><button type="button" hidden id="setupT8">前往 API 设置</button><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
 <script src="/static/js/drama-b/bridge.js?v=2026.12.11.1.1795964603"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.16.2"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.16.3"></script>
 </body></html>
