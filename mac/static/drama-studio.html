@@ -365,7 +365,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <section id="assets" class="panel stack" hidden>
   <div class="bar"><div><h2>本集资产</h2><p id="assetProgress" class="muted"></p></div>
     <div id="assetEpisodeSelect"><label id="episodeField" class="episode-select"><span class="screen-reader">当前分集</span><select id="episode"></select></label></div>
-    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.13.3" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
+    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.17.1" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
   </div>
   <div class="actions"><small id="characterArchiveStatus" role="status"></small><button id="retryCharacterArchive" type="button" hidden>重试归档</button><a id="characterArchiveLink" target="_blank" rel="noopener">查看本项目人物 ↗</a></div>
   <p id="assetBatchProgress" class="muted" role="status"></p>
@@ -579,7 +579,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted"></small></div>
       <div class="actions">
         <button id="libraryPickerRefresh" type="button">刷新</button>
-        <a class="action" href="/static/asset-manager.html?v=2026.12.13.3" target="_blank" rel="noopener">打开素材库管理 ↗</a>
+        <a class="action" href="/static/asset-manager.html?v=2026.12.17.1" target="_blank" rel="noopener">打开素材库管理 ↗</a>
         <button data-close-dialog="libraryPickerDialog" type="button">关闭</button>
       </div>
     </div>
@@ -619,7 +619,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div class="config"><label>用途<select id="workflowKind"><option value="image">资产图</option><option value="storyboard">分镜图</option><option value="video">段落视频</option></select></label>
 <label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI（127.0.0.1:8188）</option><option value="tela">本机 Tela（RTX 4080 · FL2VA / Ref2VA）</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
 <div id="comfyGeneration" class="stack">
-  <div class="bar"><small class="muted">支持本机自动连接 ComfyUI、短剧三流自动匹配（场景/物品、3D漫剧人物、真人人物）与 8 图视频映射。</small><a class="action" href="/static/comfyui-settings.html" target="_blank" rel="noopener">打开工作流设置 ↗</a></div>
+  <div class="bar"><small class="muted">支持本机自动连接 ComfyUI、短剧三流自动匹配（场景/物品、3D漫剧人物、真人人物）与 8 图视频映射。</small><a class="action" href="/static/comfyui-settings.html?v=2026.12.17.1" target="_blank" rel="noopener">打开工作流设置 ↗</a></div>
   <div id="comfyConnectBar" class="stack" style="gap:6px;padding:8px 10px;border:1px solid var(--line,#2a3242);border-radius:8px;background:rgba(255,255,255,.02)">
     <div class="bar" style="gap:8px;flex-wrap:wrap">
       <small id="comfyConnectStatus" class="muted" role="status">正在检测本地 ComfyUI 连接…</small>
@@ -699,6 +699,6 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label><label id="apiVideoConcurrencyField" hidden>视频并发数<select id="apiVideoConcurrency"><option value="3">3 路</option><option value="5">5 路</option><option value="10">10 路</option></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button type="button" hidden id="setupT8">前往 API 设置</button><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
-<script src="/static/js/drama-b/bridge.js?v=2026.12.11.1.1795964603"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.16.4"></script>
+<script src="/static/js/drama-b/bridge.js?v=2026.12.17.1"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.17.1"></script>
 </body></html>

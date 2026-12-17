@@ -6308,6 +6308,33 @@ function switchSegment(id){
 function displayedSegments(){
     return (selectedEpisode()?.segments || []).filter(item=>segmentFilter === 'all' || segmentState(item) === segmentFilter);
 }
+function renderSegmentGate(episode,segment){
+    const gate = $('segmentGate');
+    gate.hidden = Boolean(videoSegmentReady(episode,segment));
+    gate.replaceChildren();
+    if(gate.hidden) return;
+    if(scriptApproved(episode)){
+        gate.textContent = autoWorking ? '全自动正在处理参考已就绪的段落。' : '确认本集参考素材后，就可以编排视频提示词。';
+        return;
+    }
+    if(!episode || episodeComplete(episode) || project.planStale){
+        gate.textContent = '完成拆解并确认本集剧本，再准备参考图。';
+        return;
+    }
+    const failure = episode.planFailure?.error;
+    const progress = episode.partsTotal ? '已拆 '+(episode.partsDone || 0)+'/'+episode.partsTotal+' 批，' : '';
+    const title = '第 '+(project.episodes.indexOf(episode)+1)+' 集';
+    gate.textContent = title+(failure ? '拆段中断。' : '待完成拆段。')+progress+
+        '已保存 '+episode.segments.length+' 段剧本。完成拆段后可继续编排提示词和生成视频。';
+    if(failure) gate.append(node('div',failure));
+    if(autoScopeIsSelectable()){
+        const resume = node('button','继续制作本集');
+        resume.type = 'button';
+        resume.id = 'resumeSelectedEpisode';
+        resume.addEventListener('click',()=>openFullAuto(false,episode.id));
+        gate.append(resume);
+    }
+}
 function renderSegments(){
     const episode = selectedEpisode();
     const list = episode?.segments || [];
@@ -6316,9 +6343,7 @@ function renderSegments(){
         activeSegment = frames[0]?.id || '';
     }
     const seg = selectedSegment();
-    $('segmentGate').hidden = videoSegmentReady(episode,seg);
-    set('segmentGate',autoWorking && scriptApproved(episode) ? '全自动正在处理参考已就绪的段落。' :
-        scriptApproved(episode) ? '确认本集参考素材后，就可以编排视频提示词。' : '完成拆解并确认本集剧本，再准备参考图。');
+    renderSegmentGate(episode,seg);
     renderSegmentList(list,frames,seg);
     if(!seg){
         $('movie').pause();
@@ -9239,9 +9264,12 @@ function renderFullAutoStatus(){
         failed:record?.failures?.length ? '本次运行结束，'+record.failures.length+' 项待处理' : '全自动已中断，等待处理',
         done:'上次全自动已完成'};
     set('autoProductionTitle',outdated ? '分集已更新，请重新选择要制作的集' : titles[state] || '');
+    const ids = state === 'done' ? fullAutoEpisodeIds(record) : [];
+    const numbers = project.episodes.flatMap((episode,i)=>ids.includes(episode.id) ? [i+1] : []);
+    const scope = numbers.length && numbers.length <= 5 ? '第 '+numbers.join('、')+' 集 · ' : '';
     const attempt = Math.max(0,...autoRetries.values());
     const notice = state === 'running' ? attempt && '接口暂时不可用，正在自动重试（'+attempt+'/2）' : (record?.error || record?.failures?.[0]?.error || '');
-    for(const [id,copy] of [['autoProductionDetail',!outdated && record?.detail],['autoProductionError',!outdated && notice]]){
+    for(const [id,copy] of [['autoProductionDetail',!outdated && record?.detail && scope+record.detail],['autoProductionError',!outdated && notice]]){
         $(id).hidden = !copy;
         set(id,copy || '');
     }
@@ -10051,7 +10079,7 @@ function renderFullAutoDialog(){
     set('autoScopeProgress',project.episodes.length ? '全剧 · '+project.episodes.length+' 集' : '全剧 · 等待分集');
     renderAutoScope();
 }
-function openFullAuto(viewProgress = false){
+function openFullAuto(viewProgress = false, episodeId = ''){
     if(busy && !autoWorking) return;
     if($('segmentActions').open) $('segmentActions').close();
     if($('fullAutoDialog').open) return;
@@ -10076,6 +10104,10 @@ function openFullAuto(viewProgress = false){
         }
     }
     $('autoDialogError').hidden = true;
+    if(episodeId && autoScopeIsSelectable() && project.episodes.some(episode=>episode.id === episodeId)){
+        autoEpisodeSelection.clear();
+        autoEpisodeSelection.add(episodeId);
+    }
     autoSetup = completed && viewProgress !== true;
     autoProblemsOnly = false;
     $('autoConcurrency').value = String(generationConcurrency(project.autoProduction?.concurrency ?? (usesChenyuVideo() ? 5 : 3)));
