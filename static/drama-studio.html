@@ -637,6 +637,25 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <label>3D 漫剧 · 人物定妆图<select id="comfyAutoChar3d"></select></label>
     <label>真人写实 · 人物定妆图<select id="comfyAutoCharLive"></select></label>
   </div>
+  <div id="comfyVideoOverridesPanel" class="stack" hidden style="gap:8px;padding:10px 12px;border:1px solid var(--line,#2a3242);border-radius:8px;background:rgba(255,255,255,.02)">
+    <div class="bar" style="gap:8px;flex-wrap:wrap">
+      <small id="comfyOvTitle" class="muted">视频分辨率、主模型与 LoRA 快捷覆盖（保存后每次生成自动生效，无需手改工作流）</small>
+      <button id="comfyRefreshOptionsBtn" type="button">刷新模型/LoRA列表</button>
+    </div>
+    <div class="config">
+      <label id="comfyOvMegapixelsWrap">分辨率（百万像素 MP）<select id="comfyOvMegapixels"><option value="">跟随工作流默认</option><option value="0.4">0.4 MP（极速省显存）</option><option value="0.5">0.5 MP（流畅）</option><option value="0.6">0.6 MP（推荐 · 4080 均衡）</option><option value="0.7">0.7 MP（较高清）</option><option value="0.8">0.8 MP（高清）</option><option value="1.0">1.0 MP（超清）</option></select></label>
+      <label id="comfyOvStepsWrap">采样步数<input id="comfyOvSteps" type="number" min="1" max="50" step="1" placeholder="跟随工作流默认"></label>
+    </div>
+    <label id="comfyOvUnetWrap">主模型（UNet）<select id="comfyOvUnet"></select></label>
+    <div id="comfyOvLora1Row" class="config">
+      <label><span id="comfyOvLora1Label">LoRA 1</span><select id="comfyOvLora1"></select></label>
+      <label>LoRA 1 权重（0 为关闭）<input id="comfyOvLora1Strength" type="number" min="0" max="2" step="0.05" placeholder="跟随工作流默认"></label>
+    </div>
+    <div id="comfyOvLora2Row" class="config">
+      <label><span id="comfyOvLora2Label">LoRA 2</span><select id="comfyOvLora2"></select></label>
+      <label>LoRA 2 权重（0 为关闭）<input id="comfyOvLora2Strength" type="number" min="0" max="2" step="0.05" placeholder="跟随工作流默认"></label>
+    </div>
+  </div>
   <div id="fieldMappings" class="stack"></div>
 </div>
 <div id="telaGeneration" class="stack" hidden>
@@ -700,5 +719,5 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button type="button" hidden id="setupT8">前往 API 设置</button><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
 <script src="/static/js/drama-b/bridge.js?v=2026.12.17.1"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.17.2"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.17.2-comfy4080"></script>
 </body></html>

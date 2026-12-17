@@ -7884,11 +7884,180 @@ function renderWorkflowList(){
     }
     loadWorkflowFields();
 }
+let comfyOptionsCache = null;
+async function loadComfyModelOptions(force = false){
+    const addr = value('comfyAddressInput').trim();
+    if(comfyOptionsCache?.address === addr && !force) return comfyOptionsCache;
+    try {
+        const qs = addr ? ('?address=' + encodeURIComponent(addr)) : '';
+        const res = await api('/api/comfyui/options' + qs);
+        if(res?.ok) comfyOptionsCache = res;
+        return res;
+    } catch {
+        return comfyOptionsCache?.address === addr ? comfyOptionsCache : {ok:false,unets:[],loras:[]};
+    }
+}
+function detectComfyVideoOverrideNodes(workflow){
+    const nodes = workflow?.workflow || {};
+    let resolution = null, steps = null, unet = null;
+    const loras = [];
+    for(const [nid, def] of Object.entries(nodes)){
+        if(!def || typeof def !== 'object') continue;
+        const ct = String(def.class_type || '');
+        const inp = def.inputs || {};
+        if(!resolution && ct === 'ResolutionSelector'){
+            resolution = {node:nid,input:'megapixels',defaultVal:inp.megapixels};
+        }
+        if(!unet && ct === 'UNETLoader'){
+            unet = {node:nid,input:'unet_name',defaultVal:String(inp.unet_name || '')};
+        }
+        if(!steps && ct === 'BasicScheduler' && Array.isArray(inp.steps) && inp.steps[0]){
+            const srcId = String(inp.steps[0]);
+            const srcDef = nodes[srcId];
+            if(srcDef?.class_type === 'INTConstant'){
+                steps = {node:srcId,input:'value',defaultVal:srcDef.inputs?.value};
+            }
+        }
+        if(['LoraLoaderModelOnly','LoraLoaderBypassModelOnly','LoraLoader'].includes(ct)){
+            loras.push({
+                node:nid,classType:ct,title:String(def._meta?.title || ('LoRA · 节点 '+nid)),
+                defaultName:String(inp.lora_name || ''),defaultStrength:inp.strength_model,
+            });
+        }
+    }
+    if(!steps && nodes['163']?.class_type === 'INTConstant'){
+        steps = {node:'163',input:'value',defaultVal:nodes['163'].inputs?.value};
+    }
+    loras.sort((a,b)=>{
+        const rank = item => item.classType === 'LoraLoaderModelOnly' ? 0 : 1;
+        return rank(a) - rank(b) || Number(a.node) - Number(b.node);
+    });
+    return {resolution,steps,unet,lora1:loras[0] || null,lora2:loras[1] || null};
+}
+function fillComfyModelSelect(selectEl, items, defaultVal, savedVal, allowOff = false){
+    if(!selectEl) return;
+    const opts = [choice('跟随工作流默认' + (defaultVal ? '（' + defaultVal + '）' : ''),'')];
+    if(allowOff) opts.push(choice('不使用（关闭此 LoRA · 权重置 0）','__OFF__'));
+    const seen = new Set(['','__OFF__']);
+    for(const val of items || []){
+        const s = String(val || '').trim();
+        if(!s || seen.has(s)) continue;
+        seen.add(s);
+        opts.push(choice(s,s));
+    }
+    if(savedVal && !seen.has(savedVal)) opts.push(choice(savedVal + '（已保存）',savedVal));
+    selectEl.replaceChildren(...opts);
+    selectEl.value = savedVal || '';
+}
+async function renderComfyVideoOverrides(workflow, previous, forceRefresh = false){
+    const panel = $('comfyVideoOverridesPanel');
+    if(!panel) return;
+    const detected = detectComfyVideoOverrideNodes(workflow);
+    const hasAny = Boolean(detected.resolution || detected.steps || detected.unet || detected.lora1 || detected.lora2);
+    panel.hidden = !hasAny;
+    if(!hasAny) return;
+    const ov = previous?.comfyOverrides || {};
+    const options = await loadComfyModelOptions(forceRefresh);
+    if(workflowDetail !== workflow || value('workflowKind') !== 'video' || panel.hidden) return;
+    if($('comfyOvMegapixelsWrap')) $('comfyOvMegapixelsWrap').hidden = !detected.resolution;
+    if($('comfyOvMegapixels') && detected.resolution){
+        const defOpt = $('comfyOvMegapixels').options[0];
+        if(defOpt) defOpt.textContent = '跟随工作流默认' + (detected.resolution.defaultVal ? '（' + detected.resolution.defaultVal + ' MP）' : '');
+        $('comfyOvMegapixels').value = ov.megapixels != null && ov.megapixels !== '' ? String(ov.megapixels) : '';
+    }
+    if($('comfyOvStepsWrap')) $('comfyOvStepsWrap').hidden = !detected.steps;
+    if($('comfyOvSteps') && detected.steps){
+        $('comfyOvSteps').placeholder = '跟随工作流默认' + (detected.steps.defaultVal ? '（' + detected.steps.defaultVal + ' 步）' : '');
+        $('comfyOvSteps').value = ov.steps != null && ov.steps !== '' ? String(ov.steps) : '';
+    }
+    if($('comfyOvUnetWrap')) $('comfyOvUnetWrap').hidden = !detected.unet;
+    if(detected.unet) fillComfyModelSelect($('comfyOvUnet'), options?.unets || [], detected.unet.defaultVal, ov.unet || '', false);
+    if($('comfyOvLora1Row')) $('comfyOvLora1Row').hidden = !detected.lora1;
+    if(detected.lora1){
+        if($('comfyOvLora1Label')) $('comfyOvLora1Label').textContent = 'LoRA 1（' + detected.lora1.title + '）';
+        fillComfyModelSelect($('comfyOvLora1'), options?.loras || [], detected.lora1.defaultName, ov.lora1 || '', true);
+        if($('comfyOvLora1Strength')){
+            $('comfyOvLora1Strength').placeholder = '默认 ' + (detected.lora1.defaultStrength ?? 1.0);
+            $('comfyOvLora1Strength').value = ov.lora1Strength != null && ov.lora1Strength !== '' ? String(ov.lora1Strength) : '';
+        }
+    }
+    if($('comfyOvLora2Row')) $('comfyOvLora2Row').hidden = !detected.lora2;
+    if(detected.lora2){
+        if($('comfyOvLora2Label')) $('comfyOvLora2Label').textContent = 'LoRA 2（' + detected.lora2.title + '）';
+        fillComfyModelSelect($('comfyOvLora2'), options?.loras || [], detected.lora2.defaultName, ov.lora2 || '', true);
+        if($('comfyOvLora2Strength')){
+            $('comfyOvLora2Strength').placeholder = '默认 ' + (detected.lora2.defaultStrength ?? 1.0);
+            $('comfyOvLora2Strength').value = ov.lora2Strength != null && ov.lora2Strength !== '' ? String(ov.lora2Strength) : '';
+        }
+    }
+    if($('comfyOvTitle')){
+        const countTip = options?.ok
+            ? ('已读取本机 ComfyUI：' + (options.unets?.length || 0) + ' 个主模型 / ' + (options.loras?.length || 0) + ' 个 LoRA')
+            : '未读取到 ComfyUI 模型列表（如刚更新代码请重启 启动服务.bat 或先启动 ComfyUI 后点右侧刷新）';
+        $('comfyOvTitle').textContent = '视频分辨率、主模型与 LoRA 快捷覆盖 · ' + countTip;
+    }
+}
+function collectComfyVideoOverrides(workflow){
+    const detected = detectComfyVideoOverrideNodes(workflow);
+    const hasAny = Boolean(detected.resolution || detected.steps || detected.unet || detected.lora1 || detected.lora2);
+    if(!hasAny) return null;
+    const mpRaw = value('comfyOvMegapixels').trim();
+    const stepsRaw = value('comfyOvSteps').trim();
+    const unet = value('comfyOvUnet').trim();
+    const lora1 = value('comfyOvLora1').trim();
+    const lora1StrengthRaw = value('comfyOvLora1Strength').trim();
+    const lora2 = value('comfyOvLora2').trim();
+    const lora2StrengthRaw = value('comfyOvLora2Strength').trim();
+    const out = {
+        megapixels: mpRaw ? Number(mpRaw) : null,
+        steps: stepsRaw ? Math.max(1, Math.round(Number(stepsRaw))) : null,
+        unet: unet || '',
+        lora1: lora1 || '',
+        lora1Strength: lora1StrengthRaw !== '' ? Number(lora1StrengthRaw) : null,
+        lora2: lora2 || '',
+        lora2Strength: lora2StrengthRaw !== '' ? Number(lora2StrengthRaw) : null,
+        nodes: {
+            resolution: detected.resolution?.node || '',
+            steps: detected.steps?.node || '',
+            unet: detected.unet?.node || '',
+            lora1: detected.lora1?.node || '',
+            lora2: detected.lora2?.node || '',
+        },
+    };
+    const active = out.megapixels != null || out.steps != null || Boolean(out.unet) || Boolean(out.lora1) || out.lora1Strength != null || Boolean(out.lora2) || out.lora2Strength != null;
+    return active ? out : null;
+}
+function buildComfyNodeOverridesPayload(mapping){
+    const ov = mapping?.comfyOverrides;
+    if(!ov || typeof ov !== 'object') return null;
+    const nodes = ov.nodes || {};
+    const out = {};
+    const setVal = (nid, key, val)=>{
+        if(!nid || val == null || val === '') return;
+        out[nid] = {...(out[nid] || {}), [key]: val};
+    };
+    if(ov.megapixels != null && Number.isFinite(Number(ov.megapixels))) setVal(nodes.resolution, 'megapixels', Number(ov.megapixels));
+    if(ov.steps != null && Number.isFinite(Number(ov.steps))) setVal(nodes.steps, 'value', Math.max(1, Math.round(Number(ov.steps))));
+    if(ov.unet) setVal(nodes.unet, 'unet_name', ov.unet);
+    const applyLora = (nid, nameVal, strengthVal)=>{
+        if(!nid) return;
+        if(nameVal === '__OFF__'){
+            setVal(nid, 'strength_model', 0);
+            return;
+        }
+        if(nameVal) setVal(nid, 'lora_name', nameVal);
+        if(strengthVal != null && Number.isFinite(Number(strengthVal))) setVal(nid, 'strength_model', Number(strengthVal));
+    };
+    applyLora(nodes.lora1, ov.lora1, ov.lora1Strength);
+    applyLora(nodes.lora2, ov.lora2, ov.lora2Strength);
+    return Object.keys(out).length ? out : null;
+}
 async function loadWorkflowFields(){
     const request = ++configRequest, name = value('workflowName'), kind = value('workflowKind');
     workflowDetail = null;
     $('fieldMappings').replaceChildren();
     if($('comfyDramaAutoPanel')) $('comfyDramaAutoPanel').hidden = true;
+    if($('comfyVideoOverridesPanel')) $('comfyVideoOverridesPanel').hidden = true;
     $('saveConfig').disabled = true;
     set('configStatus','');
     if(!name) return;
@@ -7923,6 +8092,8 @@ async function loadWorkflowFields(){
         field.id = 'outputNode'; field.value = previous?.outputNode || (!previous ? preset?.outputNode : '') || '';
         wrap.append(field); grid.append(wrap);
         $('fieldMappings').append(grid);
+        if(kind === 'video') await renderComfyVideoOverrides(workflow, previous, false);
+        if(request !== configRequest) return;
         $('saveConfig').disabled = false;
         if(preset) set('configStatus','已自动匹配「'+preset.label+'」的默认输入字段与输出节点，可直接保存。');
     } catch(error){ if(request === configRequest) set('configStatus',error.message); }
@@ -8017,8 +8188,10 @@ async function saveConfig(){
     const outputNode = value('outputNode').trim();
     if(outputNode && !Object.hasOwn(workflowDetail.workflow || {},outputNode)){ set('configStatus','找不到填写的输出节点。'); return; }
     const wfName = value('workflowName');
+    const comfyOverrides = kind === 'video' ? collectComfyVideoOverrides(workflowDetail) : null;
     finishGenerationConfig(kind,{
         providerKind:'comfyui',name:wfName,bind,outputNode,
+        ...(comfyOverrides ? {comfyOverrides} : {}),
         ...(DRAMA_COMFY_PRESETS[wfName]?.turnaroundSingleStage ? {turnaroundSingleStage:true} : {}),
     });
 }
@@ -8346,6 +8519,8 @@ async function submit(kind, prompt, options){
     if(providerKind === 'comfyui'){
         params.workflowBindings = mapping.bind;
         params.outputNode = mapping.outputNode;
+        const comfyOverrides = buildComfyNodeOverridesPayload(mapping);
+        if(comfyOverrides) params.comfyOverrides = comfyOverrides;
     }
     if(isTela){
         params.audio = (mapping.telaOptions?.audio || 'generate') !== 'none';
@@ -11514,6 +11689,12 @@ function wire(){
     });
     if($('comfyFreeMemoryBtn')) $('comfyFreeMemoryBtn').addEventListener('click',()=>{
         void freeComfyuiMemory(false);
+    });
+    if($('comfyRefreshOptionsBtn')) $('comfyRefreshOptionsBtn').addEventListener('click',()=>{
+        if(workflowDetail && value('workflowKind') === 'video'){
+            const prev = {comfyOverrides:collectComfyVideoOverrides(workflowDetail)};
+            void renderComfyVideoOverrides(workflowDetail, prev, true);
+        }
     });
     if($('telaModel')) $('telaModel').addEventListener('change',()=>fillTelaPresetFields(value('telaModel')));
     if($('telaSizeTier')) $('telaSizeTier').addEventListener('change',syncTelaSizeTierUI);

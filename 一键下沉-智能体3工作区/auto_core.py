@@ -944,6 +944,17 @@ class GenerationEngine:
                     value = COMFY_H3_RATIOS[str(value)]
             params.setdefault(node, {})[inp] = value
             bound.append(fid)
+        comfy_overrides = p.get("comfyOverrides")
+        if isinstance(comfy_overrides, dict):
+            for ov_node, ov_inputs in comfy_overrides.items():
+                if not isinstance(ov_inputs, dict):
+                    continue
+                nid = str(ov_node).strip()
+                if not nid:
+                    continue
+                for ov_k, ov_v in ov_inputs.items():
+                    if ov_v is not None and ov_v != "":
+                        params.setdefault(nid, {})[str(ov_k)] = ov_v
         payload = {
             "prompt": job["inputSnapshot"]["prompt"], "width": inputs["width"], "height": inputs["height"],
             "workflow_json": name, "params": params, "type": "drama-" + job["purpose"],

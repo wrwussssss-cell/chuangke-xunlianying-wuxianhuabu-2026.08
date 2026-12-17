@@ -236,11 +236,32 @@
     "inputs": {
       "lora_name": "minimax_h3\\MysticXXX_MMH3-V1.safetensors",
       "strength_model": 0.5,
-      "model": ["153", 0]
+      "model": ["284", 0]
     },
     "class_type": "LoraLoaderModelOnly",
     "_meta": {
       "title": "LoRA加载器（MysticXXX 0.5）"
+    }
+  },
+  "283": {
+    "inputs": {
+      "head_chunks": 2,
+      "model": ["153", 0]
+    },
+    "class_type": "MiniMaxLowVRAMAttention",
+    "_meta": {
+      "title": "MiniMax H3 Low VRAM Attention"
+    }
+  },
+  "284": {
+    "inputs": {
+      "chunks": 2,
+      "seq_threshold": 4096,
+      "model": ["283", 0]
+    },
+    "class_type": "MiniMaxChunkFeedForward",
+    "_meta": {
+      "title": "MiniMax H3 Chunk FeedForward"
     }
   },
   "301": {

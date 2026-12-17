@@ -1,6 +1,6 @@
 {
   "name": "【1025创客训练营】AI短剧官流 0.6MP 一采直出（默认 · 0–8图）",
-  "description": "由【1025创客训练营】AI短剧官流转换的短剧默认本地 ComfyUI 视频工作流：minimax_h3_ref2va_int8_convrot + MysticXXX(0.5) + Turbo v4 pruned_comfyui 加速 LoRA(1.0) · 0.6MP · 12步 · 0–8张可选参考图带音频直出 H.264 MP4。",
+  "description": "由【1025创客训练营】AI短剧官流转换的短剧默认本地 ComfyUI 视频工作流：minimax_h3_ref2va_int8_convrot + Low VRAM Attention(2) + Chunk FeedForward(2/4096) + MysticXXX(0.5) + Turbo v4 pruned_comfyui 加速 LoRA(1.0) · 0.6MP · 12步 · 0–8张可选参考图带音频直出 H.264 MP4。",
   "type": "video",
   "outputNode": "156",
   "fields": [

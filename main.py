@@ -21504,6 +21504,9 @@ def generate(req: GenerateRequest):
                         if sk in node_in and isinstance(node_in[sk], (int, float)):
                             node_in[sk] = random.randint(1, 4294967295)
 
+        if str(req.type or "").lower() in ("drama-video", "video"):
+            defragment_comfy_vram_cache(target_backend)
+
         p = {"prompt": workflow, "client_id": CLIENT_ID}
         data = json.dumps(p).encode('utf-8')
         try:
@@ -22399,6 +22402,64 @@ def free_comfyui_memory(payload: Optional[ComfyFreePayload] = None):
     wait_flag = True if payload is None else bool(payload.wait)
     max_wait = 8.0 if payload is None else float(payload.max_wait_sec or 8.0)
     return _free_comfyui_memory(addresses=addresses, wait_for_release=wait_flag, max_wait_sec=max_wait)
+
+
+def defragment_comfy_vram_cache(comfy_address: str) -> None:
+    """只清理 ComfyUI 中间张量缓存与 PyTorch 显存碎片（unload_models=False），绝不卸载已加载的模型权重。"""
+    try:
+        body = json.dumps({"unload_models": False, "free_memory": True}).encode("utf-8")
+        req_free = urllib.request.Request(
+            f"http://{comfy_address}/free",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_free, timeout=3):
+            pass
+    except Exception:
+        pass
+def _extract_comfy_combo_options(node_info: Any, input_key: str) -> List[str]:
+    if not isinstance(node_info, dict):
+        return []
+    inp = node_info.get("input") or {}
+    spec = (inp.get("required") or {}).get(input_key) or (inp.get("optional") or {}).get(input_key)
+    if not isinstance(spec, list) or not spec:
+        return []
+    if isinstance(spec[0], list):
+        return [str(x) for x in spec[0] if x is not None and str(x).strip()]
+    if spec[0] == "COMBO" and len(spec) >= 2 and isinstance(spec[1], dict) and isinstance(spec[1].get("options"), list):
+        return [str(x) for x in spec[1]["options"] if x is not None and str(x).strip()]
+    return []
+
+@app.get("/api/comfyui/options")
+def get_comfyui_model_options(address: str = ""):
+    configured = COMFYUI_INSTANCES or ["127.0.0.1:8188"]
+    addr = re.sub(r"^https?://", "", address.strip()).rstrip("/") or configured[0]
+    if addr not in configured:
+        return {"ok": False, "unets": [], "loras": [], "error": "请先连接已配置的 ComfyUI 实例。"}
+    def _fetch_node(cls_name: str):
+        with urllib.request.urlopen(f"http://{addr}/object_info/{cls_name}", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data.get(cls_name) if isinstance(data, dict) else None
+    try:
+        unets = _extract_comfy_combo_options(_fetch_node("UNETLoader"), "unet_name")
+        loras = []
+        for lora_cls in ("LoraLoaderModelOnly", "LoraLoaderBypassModelOnly", "LoraLoader"):
+            try:
+                loras = _extract_comfy_combo_options(_fetch_node(lora_cls), "lora_name")
+                if loras:
+                    break
+            except Exception:
+                continue
+        def _rank_h3(name: str):
+            low = name.lower()
+            is_h3 = 0 if ("minimax" in low or "h3" in low) else 1
+            return (is_h3, low)
+        unets = sorted(dict.fromkeys(unets), key=_rank_h3)
+        loras = sorted(dict.fromkeys(loras), key=_rank_h3)
+        return {"ok": True, "address": addr, "unets": unets, "loras": loras}
+    except Exception as e:
+        return {"ok": False, "address": addr, "unets": [], "loras": [], "error": str(e)}
 
 @app.get("/api/comfyui/instances")
 def get_comfyui_instances():
