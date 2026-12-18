@@ -1273,7 +1273,7 @@ async function loadSegmentRules(){
 
 async function loadWorkRules(kind,style = project.style){
     const name = kind === 'asset' ? 'asset' : 'video-prompt';
-    const version = '2026.12.18-director';
+    const version = '2026.12.18-shot-count';
     const response = await fetch('/static/drama-'+name+'-rules.md?v='+version);
     if(!response.ok) throw new Error('无法加载制作规则，请刷新后重试。');
     const rules = await response.text();
@@ -7195,6 +7195,19 @@ function promptContextForSegment(episode,seg,references){
         directorFlags:{hasDualScene,hasFlashback,hasPhoneOrVideoCall},
     };
 }
+// 按工作包 Shot 设计计算本段范围。只约束 AI 新编排，不改手工稿或已有成片。
+function directorShotRange(seg){
+    const seconds = Number(seg.seconds);
+    const source = String(seg.source || '');
+    if(!Number.isFinite(seconds) || seconds < 5) return null;
+    const directive = source.match(/^[ \t]*(?:【|\[)?(?:分镜要求|镜头要求|拍摄要求|运镜要求|导演要求|镜头数(?:量)?)[：:]\s*(?:本段)?(?:共|采用|使用|固定为|指定)?\s*(一镜到底|长镜头|单镜头|\d{1,2}\s*(?:个镜头|镜|个)?)(?=[\s，。；、】\]]|$)/mu);
+    if(directive){
+        const count = parseInt(directive[1],10) || 1;
+        return {min:count,max:count};
+    }
+    if(seg.authoredShots || seg.exception === 'shot-group') return null;
+    return {min:Math.ceil(seconds/3),max:seconds === 5 ? 3 : Math.floor(seconds/2)};
+}
 function videoShotQualityIssue(data,seg,references,dialogue = []){
     const staging = shotPlanVisual(data?.staging || '').replace(/^人物站位[：:]\s*/u,'');
     if(!staging) return '请交代起始空间和人物或主体的位置。';
@@ -7267,6 +7280,12 @@ function checkedDirectorDraft(data,material,seg,registered,pictures){
     const {references,visualFacts} = material;
     const issue = videoShotQualityIssue(data,seg,references,material.dialogue);
     if(issue) throw new Error(issue);
+    const range = material.shotRange;
+    const count = data.shots.filter(shot=>shotPlanVisual(shot?.visual || '')).length;
+    if(range && (count < range.min || count > range.max)){
+        const target = range.min === range.max ? range.min : range.min+'–'+range.max;
+        throw new Error('本段 '+seg.seconds+' 秒，需 '+target+' 镜，当前 '+count+' 镜。按同一动作的不同视角调整切点，保留原文和台词，勿增加事件。');
+    }
     const adapted = directorThought(data,material,seg);
     const {dialogue} = speechForSegment({...seg,directorNarration:adapted},references,registered);
     let plan = data;
@@ -7367,7 +7386,7 @@ async function writePrompt(targetSeg = null,targetEp = null){
     const visualFacts = sourceVisualFacts(seg.source);
     // 动作独占时间是相对于原对白的估算。心声可覆盖无对白表演，勿重复扣除动作时长。
     const mayNarrate = !seg.authoredShots && !/(?:全段|本段|全程|全片|全场)(?:保持|要求|禁止|不设|没有|无)?(?:静默|无声|默片|无旁白|无人声|禁用画外音)|禁止(?:旁白|画外音)/u.test(seg.source);
-    const material = {episode:episode.title,title:seg.title,seconds:seg.seconds,style:project.style,
+    const material = {episode:episode.title,title:seg.title,seconds:seg.seconds,shotRange:directorShotRange(seg),style:project.style,
         ratio:project.ratio,source:seg.source,offscreen,previousEnd:clean(previous?.end,500) || undefined,start:seg.start,
         continuity,end:seg.end,blocking:directorPath(seg.source,seg.blocking),
         thoughtBudget:mayNarrate ? Math.max(0,Math.min(48,Math.floor(seg.seconds*3.5))-originalChars) : 0,
