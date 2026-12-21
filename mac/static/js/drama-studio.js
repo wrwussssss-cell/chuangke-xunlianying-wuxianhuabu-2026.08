@@ -22,7 +22,25 @@ let autoSelectionOutline = '';
 let autoActivity = null, autoSetup = false, autoProblemsOnly = false, autoClock = null, autoEstimate = '';
 let planning = null;
 const PLAN_REQUEST_TIMEOUT = 150000;
-const VIDEO_LIMITS = [3,5,10];
+const IMAGE_LIMITS = [1,2,3,5];
+const VIDEO_LIMITS = [1,3,5,10];
+function imageLimit(providerId,count = config.imageLimits?.[providerId]){
+    return IMAGE_LIMITS.includes(Number(count)) ? Number(count) : 3;
+}
+function apiImageProvider(kind = 'image'){
+    const route = effectiveConfig(kind);
+    return route && (route.providerKind === 'api' || route.providerKind === 'gpt-image') ? route.providerId : '';
+}
+function imageConcurrency(fallback = 1,kind = 'image'){
+    const provider = apiImageProvider(kind);
+    if(provider) return imageLimit(provider);
+    const route = effectiveConfig(kind);
+    if(route?.providerKind === 'comfyui') return 1;
+    return generationConcurrency(fallback);
+}
+function withImageLimit(settings,provider,count){
+    return {...settings,imageLimits:{...settings.imageLimits,[provider]:imageLimit(provider,count)}};
+}
 function videoLimit(providerId,count = config.videoLimits?.[providerId]){
     return VIDEO_LIMITS.includes(Number(count)) ? Number(count) : providerId === 'chenyu' ? 5 : 3;
 }
@@ -560,6 +578,7 @@ function refreshActions(){
     const readyLabel = waitingForImages ? '待选图' : pendingPrompts ? '待编排' : '提示词已就绪';
     set('segmentPhase',assetsOK ? readyLabel : '等待资产');
     for(const id of ['backToProjects','save','import','configure','addEpisode']) if($(id)) $(id).disabled = busy;
+    if($('manageEpisodes')) $('manageEpisodes').disabled = busy || (project.episodes?.length || 0) <= 1;
     $('openFullAuto').disabled = busy && !autoWorking;
     $('viewFullAutoProgress').disabled = busy && !autoWorking;
     if($('fullAutoDialog').open){
@@ -752,6 +771,22 @@ function renderPlan(){
             } else fault.append(node('p','这条旧记录没有原文范围。从保存点继续后，若仍中断，这里会显示待核对的原文。','muted'));
             el.append(fault);
         }
+        if(episode.adaptedScript){
+            const adaptedNote = node('p','已由 AI 整理为标准可拍剧本（'+scriptLength(episode.adaptedScript)+' 字）','muted');
+            el.append(adaptedNote);
+            if(episode.originalSource && episode.originalSource.trim() !== episode.adaptedScript.trim()){
+                const origDetails = node('details');
+                origDetails.append(node('summary','查看本集原稿（'+scriptLength(episode.originalSource)+' 字）'),episodeReading(episode.originalSource));
+                el.append(origDetails);
+            }
+            if(episode.droppedText?.length){
+                const dropDetails = node('details');
+                const dropList = node('ul');
+                dropList.append(...episode.droppedText.map(item=>node('li',(item.reason ? '['+item.reason+'] ' : '')+item.text)));
+                dropDetails.append(node('summary','已剥离非剧情标题/备注（'+episode.droppedText.length+' 条）'),dropList);
+                el.append(dropDetails);
+            }
+        }
         if(episode.overview?.beats.length){
             const plan = node('details');
             plan.append(node('summary','整集事件与造型计划'));
@@ -779,13 +814,26 @@ function renderPlan(){
             }
             timing.append(list);
             el.append(timing,episodeReading(episode.segments.map(seg=>seg.source).join('\n\n')));
+            const splitActions = node('div',null,'actions');
             if(scriptApproved(episode)){
                 const openEpisode = button(assetsApproved(episode) ? '打开本集段落' : '准备本集资产',() => {
                     if(!busy){ chooseEpisode(episode.id); show(assetsApproved(episode) ? 'segments' : 'assets'); }
                 });
                 openEpisode.classList.add('episode-next');
-                el.append(openEpisode);
+                splitActions.append(openEpisode);
             }
+            if(project.episodes.length > 1){
+                splitActions.append(button('删除本集',()=>{
+                    if(busy) return;
+                    const doneVids = episode.segments.filter(seg=>seg.outputs?.length).length;
+                    const extra = doneVids ? '（含 '+episode.segments.length+' 段剧本与 '+doneVids+' 段已生成视频）' : '（含 '+episode.segments.length+' 段剧本）';
+                    if(confirm('确定删除「'+episodeLabel(episode,index)+'」'+extra+'吗？其他分集与项目共享资产不受影响。')){
+                        try { removeProjectEpisodes([episode.id]); }
+                        catch(error){ message(error.message || '删除分集失败。',true); }
+                    }
+                }));
+            }
+            if(splitActions.children.length) el.append(splitActions);
         }
         if(!episode.segments.length){
             const outline = project.generatedOutline?.[index];
@@ -1061,8 +1109,17 @@ async function productionOutline(input,settings,story){
     const reading = await productionText(input.source);
     const source = reading.source;
     let outline;
-    if(input.kind === '剧本') outline = scriptOutline(source);
-    else if(input.novelSplit === 'even') outline = evenlySplitNovel(source,input.targetEpisodes);
+    if(input.kind === '剧本'){
+        const local = scriptOutline(source);
+        const nonSpaceLen = source.replace(/\s/gu,'').length;
+        const hasPlanner = Boolean(value('planner') || project?.planner);
+        if(local.length === 1 && nonSpaceLen > 3500 && hasPlanner){
+            message('正在通读剧本并规划每集范围…');
+            outline = await episodeCuts(source,settings);
+        } else {
+            outline = local;
+        }
+    } else if(input.novelSplit === 'even') outline = evenlySplitNovel(source,input.targetEpisodes);
     else if(story){
         message('正在按情节规划每集的原文范围…');
         outline = await episodeCuts(source,settings);
@@ -1266,14 +1323,14 @@ const PLAN_PROMPT = [
 ].join('\n');
 
 async function loadSegmentRules(){
-    const response = await fetch('/static/drama-segment-rules.md?v=2026.12.18-director');
+    const response = await fetch('/static/drama-segment-rules.md?v=2026.12.21-clean');
     if(!response.ok) throw new Error('无法加载拆段规则。请刷新后重试。');
     return response.text();
 }
 
 async function loadWorkRules(kind,style = project.style){
     const name = kind === 'asset' ? 'asset' : 'video-prompt';
-    const version = '2026.12.18-shot-count';
+    const version = '2026.12.21-clean';
     const response = await fetch('/static/drama-'+name+'-rules.md?v='+version);
     if(!response.ok) throw new Error('无法加载制作规则，请刷新后重试。');
     const rules = await response.text();
@@ -1407,7 +1464,7 @@ function resolveNamedProtagonist(assets = []){
     const pool = baseCandidates.length ? baseCandidates : named;
     return [...pool].sort((a,b)=>(usage.get(characterIdentity(b)) || 0)-(usage.get(characterIdentity(a)) || 0))[0] || null;
 }
-const READABLE_PROP_NAME_RE = /(?:屏|屏幕|界面|窗口|邮件|聊天|消息|名片|验收单|图纸|纸条|信件|信封|日记|遗书|病历|化验单|判决书|通知书|证|照片|合照|相片|监控|录像|清单|菜单|海报|招牌|标牌|二维码|银行卡|信用卡|身份证|护照|车票|机票|请柬|合同书)/u;
+const READABLE_PROP_NAME_RE = /(?:屏|屏幕|界面|窗口|邮件|聊天|消息|名片|验收单|图纸|方案(?:文件|图纸|图)?|最终方案|计算书|设计图|立面图|纸条|信件|信封|日记|遗书|病历|化验单|判决书|通知书|证|照片|合照|相片|监控|录像|清单|菜单|海报|招牌|标牌|二维码|银行卡|信用卡|身份证|护照|车票|机票|请柬|合同书)/u;
 const CUSTOM_VISUAL_PROP_NAME_RE = /(?:剑|刀|枪|盾|印|令|玉|戒|链|坠|符|鼎|镜|匣|宝盒|木盒|铁盒|锁|钥匙|徽|章|盔|甲|机甲|芯片|U盘|硬盘|录音笔|仙人掌|盆栽|标本|古董|仪器|模型|雕像|怀表|手链|项链|耳环|胸针|戒指|吊坠)/u;
 const GENERIC_EVERYDAY_PROP_RE = /(?:(?:签字|中性|圆珠|钢|铅|水|红|黑|记号|马克|荧光)笔|(?:厚实的?|普通的?|一叠|一份|一摞)?(?:合同|文件|资料|报告|文件夹|档案袋|A4纸|白纸|打印件)|(?:一(?:袋|包|盒|罐|杯|瓶|碗|盘|双|支|张|把|块|根|份))?(?:燕麦片|麦片|零食|饼干|面包|蛋糕|泡面|方便面|外卖|麻辣烫|盒饭|便当|水果|苹果|香蕉|鸡蛋|牛奶|矿泉水|矿泉水瓶|饮料|奶茶|咖啡|纸杯|茶杯|水杯|马克杯|玻璃杯|酒杯|筷子|竹筷|勺子|塑料勺|碗|盘子|餐具|纸巾|抽纸|餐巾纸|湿巾|毛巾|牙刷|拖鞋|垃圾袋|塑料袋|外卖袋|衣架|拖把|扫把))$/u;
 const PROP_MODIFIER_RE = /^(?:一(?:袋|份|张|支|根|把|个|盆|杯|瓶|盒|包|叠|本|块|颗|枚|条|件)|阳台|客厅|卧室|书房|厨房|卫生间|桌面|桌上|桌角|办公桌|高大|巨大|大型|小型|厚实|普通|黑色|白色|红色|蓝色|绿色|金色|银色|透明|旧|新|那盆|这盆|那张|这张|那份|这份|一支|一把|的)+|(?:盆栽|摆件|的)+$/gu;
@@ -1861,19 +1918,33 @@ function isDisembodiedVoiceAsset(asset,speakerName = '',segment = null){
     if(isCaptionOrNarratorSpeaker(name)) return true;
     return /^(?:(?:AI|人工智能|金手指|任务|提示|电子|机械|广播|导航)?系统|旁白|画外音|系统音|系统提示音?|广播(?:声|员)?|报站(?:声|广播)?|机械音|电子音)$/iu.test(name);
 }
+function isStandardPlayableScript(source){
+    const text = String(source || '');
+    return /(?:^|\n)[ \t]*△/u.test(text) && /(?:^|\n)[ \t]*[^△#\n：:]{1,24}[：:][ \t]*\S/u.test(text);
+}
 function isRemoteCommunicationLine(segment,line,asset){
     const source = String(segment?.source || '');
     const rows = source.split(/\r?\n/u);
     const names = [line?.speaker,asset?.characterName,asset && legacyCharacterName(asset)].filter(Boolean);
     const relevantRows = rows.filter(row=>names.some(name=>row.includes(name)));
+    // 标准可拍剧本已明确标出「角色名（消息画外音/电话画外音/电话那头）：」，直接以剧本显式标签为准，不再靠裸词正则乱猜！
+    if(isStandardPlayableScript(source)){
+        const explicitRemoteTag = relevantRows.some(row=>
+            /^[^：:\n]{1,36}[（(](?:消息|电话|语音|视频通话|广播)[^）)]*[）)][：:]/u.test(row.trim()) ||
+            /（(?:消息画外音|电话画外音|电话那头|电话里|语音消息)）/u.test(row));
+        return Boolean(line?.phoneOnly || line?.offscreen === 'phone' || line?.offscreen === 'voice' ||
+            explicitRemoteTag ||
+            (line?.voiceover && /消息|语音|电话|通话/u.test(line?.keepVoiceover || '')));
+    }
     const body = anchorText(source);
     const spoken = anchorText(line?.text || '');
     const from = spoken ? body.indexOf(spoken) : -1;
     const before = from < 0 ? '' : body.slice(Math.max(0,from-140),from);
+    const speakerContext = [before.slice(-60),...relevantRows].join('\n');
+    const physicalInRoom = /(?:路过|桌边|停了一下|收拾|走人|隔壁工位|凑到.{0,8}耳边|接通|接起|接听|拿着电话|对着电话|走进|走入|推门|站在(?:旁边|桌前|门口|她身边|他身边|原地)|原地(?:震惊|愣住|一愣|僵住)|坐在(?:对面|旁边|桌边|沙发)|躺在(?:沙发|床上)|面对面|转身|抬头|转头|扭头|俯身|附耳|低下头|递给|拍了拍|拉住|拉着|当场|小声(?:说道|说|道|问)|压低声音)/u.test(speakerContext);
+    if(physicalInRoom && !line?.phoneOnly && !line?.offscreen && !(line?.voiceover && /消息|语音|电话|通话/u.test(line?.keepVoiceover || ''))) return false;
     const nearText = [before,...relevantRows].join('\n');
-    const physicalInRoom = /(?:凑到.{0,8}耳边|接通|接起|接听|对着电话|走进|走入|推门|站在(?:旁边|桌前|门口|她身边|他身边)|坐在(?:对面|旁边)|面对面|转身看|抬头看|递给|拍了拍)/u.test(relevantRows.join('\n'));
-    if(physicalInRoom && !line.phoneOnly && !line.offscreen) return false;
-    const remoteCue = /(?:项目群|群里|聊天窗|聊天记录|发来|发了|回复|打字|微信|发消息|收到消息|语音消息|语音条|六十秒语音|电话那头|电话里|来电|视频通话|打视频|连麦|听筒|免提|手机(?:里|上|屏幕))/u;
+    const remoteCue = /(?:项目群|群里|群聊|聊天窗|聊天记录|发来(?:一条|的)?(?:消息|语音|微信|短信)|(?:群里|微信|短信|手机|对话框|私信)[^。！？\n]{0,12}(?:发来|发了|回复|消息)|(?:一条|几条|弹出|收到|发条|发个)[^。！？\n]{0,6}(?:微信|短信|消息|语音)|发消息|收到消息|语音消息|语音条|六十秒语音|电话那头|电话另一头|电话里|听筒(?:里|中)?传来|免提(?:里|中)?传来|视频通话|打视频|连麦|手机(?:里|上|屏幕)(?:传来|弹出|显示))/u;
     return Boolean(line?.phoneOnly || line?.offscreen === 'phone' || line?.offscreen === 'voice' ||
         remoteCue.test(nearText) ||
         (line?.voiceover && /消息|语音|电话|通话/u.test(line?.keepVoiceover || '')));
@@ -3087,6 +3158,30 @@ function novelOutlineVolumes(source){
     if(start < units.length) volumes.push(units.slice(start));
     return volumes;
 }
+function mergeTinyNovelEpisodes(episodes,minChars = 550){
+    if(!Array.isArray(episodes) || episodes.length <= 1) return episodes;
+    const nonSpace = text=>String(text || '').replace(/\s+/gu,'').length;
+    const totalChars = episodes.reduce((sum,ep)=>sum+nonSpace(ep.source),0);
+    if(totalChars < 1500) return episodes;
+    const merged = episodes.map(ep=>({...ep}));
+    for(let i = merged.length - 1; i >= 0 && merged.length > 1; i--){
+        if(nonSpace(merged[i].source) >= minChars) continue;
+        const tiny = merged[i];
+        if(i > 0){
+            const prev = merged[i-1];
+            prev.source = [prev.source,tiny.source].filter(Boolean).join('\n\n');
+            if(tiny.summary) prev.summary = [prev.summary,tiny.summary].filter(Boolean).join(' ').slice(0,400);
+            if(tiny.payoff) prev.payoff = tiny.payoff;
+            if(tiny.hook) prev.hook = tiny.hook;
+        } else {
+            const next = merged[1];
+            next.source = [tiny.source,next.source].filter(Boolean).join('\n\n');
+            if(tiny.summary) next.summary = [tiny.summary,next.summary].filter(Boolean).join(' ').slice(0,400);
+        }
+        merged.splice(i,1);
+    }
+    return merged;
+}
 async function episodeCuts(source,settings){
     const volumes = novelOutlineVolumes(source);
     const episodes = [];
@@ -3099,9 +3194,9 @@ async function episodeCuts(source,settings){
         const lastLine = cursor+units.length;
         const numbered = units.map((line,n)=>(firstLine+n)+' · '+line.text).join('\n');
         const prompt = '你是小说短剧分集编辑。先完整读完本批有编号的原文，按原场次和事件顺序梳理主线、人物关系、关键事实及动作结果，再规划每集的原文起止。' +
-            '每集围绕完整的剧情推进，在本集主要事件已经兑现、关系有变化或悬念成立时收尾。保留铺垫、行动和结果的因果关系，直接问答、紧接的动作和反应、同一事件的揭示与承接尽量留在一起。' +
-            '尊重作者章节及章末落点。允许一集跨章，也允许同章在真正的情节落点分集。单次换场、独立动作或内部节拍先考虑放在同集的不同视频段里。' +
-            '工作包的约 1–2 分钟用于参考可拍内容的自然表演时长。以对白有效字数除以 3.5，并考虑不可并行动作、走位和停顿。原文字数、章数和请求分批不决定一集的长度。' +
+            '每集围绕一个完整的大事件推进，在主要冲突兑现、身份/关系发生重大转折或强悬念钩子成立时收尾。保留铺垫、行动和结果的因果链，不要把一个完整章节或连续事件拦腰切成两三个碎集。' +
+            '后续会将每集小说紧凑改编为 1–2 分钟的标准可拍剧本，因此每集通常承载一个完整章节级别的大事件（约 1,400–2,800 字，但原文字数、章数和请求分批不决定一集的长度，以完整事件推进与反转钩子为准）。' +
+            '严禁切出少于 600 字的微型分集！章尾几百字的反转、穿越醒来或系统绑定（如「欢迎来到高三」）必须并入前一集末尾作为集尾悬念钩子，绝不能单独切出一集。' +
             '本步只规划分集，不改写原文，也不拆视频段。自第 '+firstLine+' 行开始按顺序连续收集。' +
             (final ? '这是原稿末批，最后一集须覆盖第 '+lastLine+' 行。' :
                 '技术批尾不代表剧情结束，未收束的尾部留到下一批。若本批无完整收束，episodes 可为空。') +
@@ -3136,7 +3231,7 @@ async function episodeCuts(source,settings){
         cursor += prior;
         pending = units.slice(prior);
     }
-    return episodes;
+    return mergeTinyNovelEpisodes(episodes);
 }
 function makeJobs(outline){
     return outline.flatMap((episode,index)=>partsOf(episode.source).map((text,part)=>({text,index,part})));
@@ -3569,6 +3664,79 @@ async function refreshUnstartedScript(outline,state,selected){
     }
     return {outline:next,changed};
 }
+function adaptScriptHash(source,kind){
+    const text = String(source || '').trim();
+    return [kind || '剧本',text.length,text.slice(0,80),text.slice(-80)].join('::');
+}
+function normalizeDroppedText(raw){
+    if(!Array.isArray(raw)) return [];
+    return raw.map(item=>{
+        if(typeof item === 'string') return {text:clean(item,200),reason:'标题/备注'};
+        return {text:clean(item?.text,200),reason:clean(item?.reason,40) || '标题/备注'};
+    }).filter(item=>item.text);
+}
+async function adaptEpisodeScript(episode,outlineEntry,settings,context,kind = project.kind){
+    const rawSource = String(outlineEntry?.originalSource || episode?.originalSource || outlineEntry?.source || '').trim();
+    if(!rawSource) return null;
+    const hash = adaptScriptHash(rawSource,kind);
+    if(episode?.adaptedScript && episode.adaptedSourceHash === hash){
+        return {
+            script:episode.adaptedScript,
+            summary:episode.synopsis || '',
+            droppedText:episode.droppedText || [],
+            originalSource:rawSource,
+            hash,
+            reused:true,
+        };
+    }
+    const isNovel = kind === '小说';
+    const existingCharacters = (project.assets || [])
+        .filter(asset=>asset.kind === 'character' && !isBathingLookAsset(asset) && !isAbstractStateLook(asset.name,asset.appearance))
+        .map(asset=>({name:baseCharacterName(asset),gender:characterGender(asset) || '',description:clean(asset.description,120)}));
+    const existingScenes = (project.assets || [])
+        .filter(asset=>asset.kind === 'scene')
+        .map(asset=>asset.name);
+    const system = isNovel
+        ? '你是专业短剧编剧。把本集小说原文改编为干净的「标准可拍剧本」，目标成片时长约 1–2 分钟（约 5–12 个视频段，约 800–2200 字）。'+
+          '【输出格式铁律】1) 每个独立场景必须以标准场头起行：`1-1、场景名 日/夜 内/外`（如 `1-1、饭店·包间 夜 内`、`1-2、小区·电梯口 夜 内`）；'+
+          '2) 场头下一行写清本场人物：`人物：纯角色名1、纯角色名2`；'+
+          '3) 所有可拍的画面、动作、神态、闪切回忆、声音转场统一以 `△` 开头起行（如 `△包间里灯光明亮，顾倾把酒杯往桌上一放。`、`△（闪切）旧楼道里，年轻的白曦背对着他。`）；'+
+          '4) 所有口播对白统一用 `纯角色名：台词` 单独起行（如 `小陈：林工，你顺手一起改了吧。`）；主角必要内心独白用 `纯角色名内心声：独白`（如 `林昭内心声：三个月，下班从十一点拖到不知道几点。`）；微信/群聊消息用 `纯角色名（消息画外音）：台词`，电话对端用 `纯角色名（电话画外音）：台词`；严禁出现「颜枫疑惑道：」「林建国愣了：」等把动作短语当作说话人的写法；'+
+          '5) 紧凑改编：把冗长心理铺垫、环境流水账和重复描写浓缩为精炼可拍的 `△` 视觉动作，保留全部核心冲突、转折、金句对白、关键道具细节与准确数量（如具体数字、屏幕时间、邮件/纸条逐字内容）以及集尾钩子；'+
+          '6) 把章节标题、作者备注、分隔线等不可拍文字剥离到 droppedText。'+
+          '只输出合法 JSON 对象：{"script":"完整标准可拍剧本纯文本","summary":"本集一句话梗概","droppedText":[{"text":"被剥离的标题或备注","reason":"标题|备注"}]}。'
+        : '你是专业短剧剧本统筹。通读本集原剧本，将其忠实整理为干净统一的「标准可拍剧本」格式。'+
+          '【忠实标准化铁律】1) 严格保留原剧本全部台词、剧情节拍、人物关系、闪回与关键细节，严禁擅自删减或压缩对白；'+
+          '2) 统一补齐标准场头 `1-1、场景名 日/夜 内/外`、场头下 `人物：纯角色名1、纯角色名2`、`△画面动作`、以及 `纯角色名：台词`（内心声写 `纯角色名内心声：独白`，群聊消息写 `纯角色名（消息画外音）：台词`，电话对端写 `纯角色名（电话画外音）：台词`），彻底清除动作短语冒号说话人（如「颜枫疑惑道：」改为 `△颜枫疑惑。` + `颜枫：…`）；'+
+          '3) 将非剧情的封面标题、制作备注、分隔线等剥离到 droppedText。'+
+          '只输出合法 JSON 对象：{"script":"完整标准可拍剧本纯文本","summary":"本集一句话梗概","droppedText":[{"text":"被剥离的标题或备注","reason":"标题|备注"}]}。';
+    const windows = partsOf(rawSource,12000);
+    const scriptParts = [], droppedAll = [];
+    let summary = '';
+    for(let i = 0; i < windows.length; i++){
+        if(planning?.cancelled) throw new Error('已停止拆解。');
+        const label = windows.length > 1 ? '（第 '+(i+1)+'/'+windows.length+' 段）' : '';
+        message((isNovel ? '正在将「'+episode.title+'」改编为标准可拍剧本' : '正在通读整理「'+episode.title+'」为标准可拍剧本')+label+'…');
+        const payload = {
+            episodeTitle:episode.title,
+            kind,
+            part:windows.length > 1 ? (i+1)+'/'+windows.length : undefined,
+            existingCharacters:existingCharacters.length ? existingCharacters : undefined,
+            existingScenes:existingScenes.length ? existingScenes : undefined,
+            context:context || undefined,
+            source:windows[i],
+        };
+        const raw = await llm(system+settings,JSON.stringify(payload),context || '',true);
+        const parsed = typeof raw?.script === 'string' ? raw : (typeof raw?.adaptedScript === 'string' ? {...raw,script:raw.adaptedScript} : null);
+        const partScript = String(parsed?.script || '').trim();
+        if(!partScript || partScript.length < Math.min(20,windows[i].length)) return null;
+        scriptParts.push(partScript);
+        if(!summary && parsed?.summary) summary = clean(parsed.summary,240);
+        droppedAll.push(...normalizeDroppedText(parsed?.droppedText));
+    }
+    const adaptedScript = scriptParts.join('\n\n').trim();
+    return {script:adaptedScript,summary,droppedText:droppedAll,originalSource:rawSource,hash,reused:false};
+}
 async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly = false){
     const input = composer();
     if(!input.title || !input.source) throw new Error('请填写项目名和原稿。');
@@ -3633,48 +3801,87 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
     if(automatic && pauseBatch) return;
     const bibleBrief = storyBiblePromptBrief(project.storyBible);
     const chosen = new Set(episodeIds);
-    let lastEpisodeId;
-    for(const [index,job] of jobs.entries()){
+    outline = [...(project.generatedOutline || outline)];
+    for(let epIdx = 0; epIdx < project.episodes.length; epIdx++){
         if(automatic && pauseBatch) return;
-        let fixed = project.episodes[job.index];
-        if(job.part < fixed.partsDone || (chosen.size && !chosen.has(fixed.id))) continue;
-        if(fixed.id !== lastEpisodeId){
-            onEpisode?.(fixed,fixed.overview?.done ? '拆段' : '整集概览');
-            lastEpisodeId = fixed.id;
-        }
+        let fixed = project.episodes[epIdx];
+        if((chosen.size && !chosen.has(fixed.id)) || (fixed.segments.length && episodeComplete(fixed))) continue;
         const context = [...new Set([
             bibleBrief ? '全剧标准资产圣经（人物/场景/核心道具标准名、性别、实体形态与别名；必须严格使用标准名，严禁对同一地点/物品/人物另起同义新名）：\n'+bibleBrief : '',
             outline[0]?.context,
-            outline[job.index]?.context,
+            outline[epIdx]?.context,
         ].filter(Boolean))].join('\n\n');
-        const overview = await prepareEpisodeOverview(fixed,outline[job.index],settings,context);
+        // 步骤 1：无论小说还是剧本，先经 API 通读改编/整理为「标准可拍剧本」（场号+人物+△动作+纯角色对白）
+        if(!fixed.segments.length && !(fixed.partsDone > 0)){
+            onEpisode?.(fixed,input.kind === '小说' ? '改编标准剧本' : '整理标准剧本');
+            const adapted = await adaptEpisodeScript(fixed,outline[epIdx],settings,context,input.kind);
+            if(automatic && pauseBatch) return;
+            if(adapted?.script){
+                const nextEntry = {...outline[epIdx],originalSource:adapted.originalSource,source:adapted.script};
+                outline[epIdx] = nextEntry;
+                const newPartsTotal = Math.max(1,partsOf(adapted.script).length);
+                const nextEpisodes = project.episodes.map((ep,i)=>i === epIdx ? {
+                    ...ep,
+                    originalSource:adapted.originalSource,
+                    adaptedScript:adapted.script,
+                    adaptedSourceHash:adapted.hash,
+                    droppedText:adapted.droppedText,
+                    synopsis:ep.synopsis || adapted.summary || '',
+                    partsTotal:newPartsTotal,
+                    partsDone:0,
+                    overview:adapted.reused ? ep.overview : undefined,
+                } : ep);
+                const totalParts = nextEpisodes.reduce((sum,ep)=>sum+(ep.partsTotal || 1),0);
+                const nextPart = nextEpisodes.reduce((sum,ep)=>sum+(ep.partsDone || 0),0);
+                commit({...project,episodes:nextEpisodes,generatedOutline:outline,totalParts,nextPart,planStale:false});
+                fixed = project.episodes[epIdx];
+                renderPlan();
+            }
+        }
+        // 步骤 2：整集概览（权威角色表 + 关键物品表 + 事件与造型计划）
+        onEpisode?.(fixed,fixed.overview?.done ? '拆段' : '整集概览');
+        const overview = await prepareEpisodeOverview(fixed,outline[epIdx],settings,context);
         if(automatic && pauseBatch) return;
         fixed = {...fixed,overview};
-        const result = await planEpisodePart(settings,rules,job,fixed,index,jobs.length,context,jobs[index+1],automatic,onEpisode);
-        if(!result) return;
-        const finalPart = jobs[index+1]?.index !== job.index;
-        const questions = [...result.questions];
-        let detectedAssets = result.assets;
-        const episodes = project.episodes.map((episode,currentIndex) => {
-            if(currentIndex !== job.index) return episode;
-            const part = result.episodes[0];
-            const segments = separateCharacterLooks([...episode.segments,...part.segments].map(segment=>({...segment})),result.assets);
-            resolveSceneBoundaries(segments,outline[job.index].source);
-            const revised = {...episode,synopsis:[episode.synopsis,part.synopsis].filter(Boolean).join('\n'),
-                estimatedSeconds:episode.estimatedSeconds+part.estimatedSeconds,
-                partsDone:job.part+1,planSceneCheckpoint:null,planFailure:null,segments:joinShortSegments(segments,result.assets)};
-            if(!finalPart) return revised;
-            message('正在复核「'+episode.title+'」的整集段界、对白与资产…');
-            const reviewed = reviewEpisodePlan(revised,outline[job.index].source,result.assets);
-            questions.push(...reviewed.questions);
-            const evidence = linkStoryEvidence(reviewed.episode,detectedAssets,project.style);
-            detectedAssets = evidence.assets;
-            return evidence.episode;
-        });
-        commit({...project,assets:detectedAssets,episodes,
-            questions:[...new Set([...project.questions,...questions])],nextPart:episodes.reduce((sum,episode)=>sum+episode.partsDone,0),planStale:false});
-        renderPlan();
-        refreshActions();
+        // 步骤 3：按标准可拍剧本分批拆段
+        const epParts = partsOf(outline[epIdx].source);
+        const epJobs = epParts.map((text,part)=>({index:epIdx,title:fixed.title,text,part}));
+        const totalAllParts = project.episodes.reduce((sum,ep,i)=>sum+(i === epIdx ? epJobs.length : (ep.partsTotal || 1)),0);
+        for(let partIdx = fixed.partsDone || 0; partIdx < epJobs.length; partIdx++){
+            if(automatic && pauseBatch) return;
+            const job = epJobs[partIdx];
+            const nextJob = epJobs[partIdx+1];
+            const globalIndex = project.episodes.slice(0,epIdx).reduce((sum,ep)=>sum+(ep.partsTotal || 1),0) + partIdx;
+            const result = await planEpisodePart(settings,rules,job,fixed,globalIndex,totalAllParts,context,nextJob,automatic,onEpisode);
+            if(!result) return;
+            const finalPart = partIdx + 1 === epJobs.length;
+            const questions = [...result.questions];
+            let detectedAssets = result.assets;
+            const episodes = project.episodes.map((episode,currentIndex) => {
+                if(currentIndex !== epIdx) return episode;
+                const part = result.episodes[0];
+                const segments = separateCharacterLooks([...episode.segments,...part.segments].map(segment=>({...segment})),result.assets);
+                resolveSceneBoundaries(segments,outline[epIdx].source);
+                const revised = {...episode,synopsis:[episode.synopsis,part.synopsis].filter(Boolean).join('\n'),
+                    estimatedSeconds:episode.estimatedSeconds+part.estimatedSeconds,
+                    partsDone:partIdx+1,partsTotal:epJobs.length,planSceneCheckpoint:null,planFailure:null,segments:joinShortSegments(segments,result.assets)};
+                if(!finalPart) return revised;
+                message('正在复核「'+episode.title+'」的整集段界、对白与资产…');
+                const reviewed = reviewEpisodePlan(revised,outline[epIdx].source,result.assets);
+                questions.push(...reviewed.questions);
+                const evidence = linkStoryEvidence(reviewed.episode,detectedAssets,project.style);
+                detectedAssets = evidence.assets;
+                return evidence.episode;
+            });
+            const nextTotalParts = episodes.reduce((sum,ep)=>sum+(ep.partsTotal || 1),0);
+            commit({...project,assets:detectedAssets,episodes,generatedOutline:outline,
+                questions:[...new Set([...project.questions,...questions])],
+                nextPart:episodes.reduce((sum,episode)=>sum+episode.partsDone,0),
+                totalParts:nextTotalParts,planStale:false});
+            fixed = project.episodes[epIdx];
+            renderPlan();
+            refreshActions();
+        }
     }
     message('拆解已保存，共 '+(chosen.size || project.episodes.length)+' 集。核对原文和计划后可以确认。');
 }
@@ -5457,7 +5664,8 @@ async function requestAssetPrompt(asset,episode){
     const [people,scene,prop] = rules.split(/(?=^# 场景生图提示词|^## 四、道具提示词)/m);
     // 真人写实与 3D 漫剧的人物都交付 16:9 多视图定妆长稿；场景与道具分别只装载对应独立分项规则，避免与人物共同规范冲突。
     const sheetSection = project.style === '3D 漫剧'
-        ? people.match(/^## 其他画风的人物生图提示词[\s\S]*?(?=^## 颜值与肤色)/m)?.[0]
+        ? (people.match(/^## 其他画风的人物生图提示词[\s\S]*?(?=^## 颜值与肤色)/m)?.[0] ||
+            people.match(/^## 其他画风的人物生图提示词[\s\S]*/m)?.[0])
         : people.match(/^## 真人角色定妆图[\s\S]*/m)?.[0];
     const promptRules = asset.kind === 'scene' ? [scene] : asset.kind === 'prop' ? [prop] :
         sheet ? [sheetSection] :
@@ -5727,6 +5935,254 @@ async function prepareSegmentAssets(segment,looks,previous,rules,activeLooks = n
         return {assets:nextAssets,segment:revised};
     });
 }
+function findReusableAsset(nextAssets,entry,kind,roster = []){
+    const reuseId = clean(entry?.reuseAssetId || entry?.assetId || entry?.id,120);
+    if(reuseId){
+        const byId = nextAssets.find(item=>item.id === reuseId && item.kind === kind);
+        if(byId) return byId;
+    }
+    const rawName = clean(entry?.name,100);
+    if(!rawName) return null;
+    if(kind === 'character'){
+        const canonical = resolveRosterAlias(rawName,roster) || rawName;
+        const look = clean(entry?.appearance,160);
+        const needNewLook = Boolean(entry?.needNewLook && look && clean(entry?.evidence,240));
+        if(needNewLook){
+            return nextAssets.find(item=>item.kind === 'character' && characterKey(item.name) === characterKey(canonical)) || null;
+        }
+        return nextAssets.find(item=>item.kind === 'character' &&
+            (characterKey(item.name) === characterKey(canonical) || characterIdentity(item) === characterKey(canonical))) || null;
+    }
+    if(kind === 'prop'){
+        const dup = findDuplicatePropBase({kind:'prop',name:rawName},nextAssets);
+        if(dup) return dup;
+    }
+    return nextAssets.find(item=>item.kind === kind && item.name.trim().toLowerCase() === rawName.trim().toLowerCase()) || null;
+}
+function mergeEpisodeExtractedAssets(nextAssets,response,roster = [],keyProps = [],episodeSource = ''){
+    const byName = new Map();
+    const indexExisting = ()=>{
+        for(const asset of nextAssets){
+            byName.set(asset.kind+':'+asset.name.trim().toLowerCase(),asset);
+            if(asset.kind === 'character'){
+                byName.set('character:'+characterKey(asset.name),asset);
+                if(asset.characterName) byName.set('character:'+characterKey(asset.characterName),asset);
+            }
+        }
+    };
+    indexExisting();
+    const upsert = (entry,kind)=>{
+        let name = clean(entry?.name,100);
+        if(!name) return null;
+        if(kind === 'character'){
+            if(isPronounSpeakerName(name) || isNarrativeActionClause(name)) return null;
+            if(isAbstractStateLook(name,entry?.appearance)) return null;
+            const resolved = resolveRosterAlias(name,roster);
+            if(resolved && !entry?.needNewLook) name = resolved;
+            const actionBase = findActionPhraseBase({kind:'character',name},nextAssets);
+            if(actionBase && !entry?.needNewLook) name = actionBase.name;
+        }
+        if(kind === 'prop'){
+            const desc = clean(entry?.description,500);
+            const reason = clean(entry?.reason,200);
+            const hasKeyMatch = keyProps.some(kp=>kp.name === name || (kp.aliases || []).includes(name));
+            if(!hasKeyMatch && isGenericEverydayProp({kind:'prop',name,description:desc+' '+reason})) return null;
+        }
+        const existing = findReusableAsset(nextAssets,{...entry,name},kind,roster);
+        const gender = kind === 'character' ? normalizeAssetGender(entry?.gender) : '';
+        const desc = clean(entry?.description,500);
+        const voice = kind === 'character' ? clean(entry?.voice,1500) : '';
+        const englishName = kind === 'character' ? clean(entry?.englishName,80) : '';
+        if(existing){
+            const idx = nextAssets.indexOf(existing);
+            const updated = {
+                ...existing,
+                description:existing.description || desc,
+                ...(kind === 'character' ? {
+                    gender:existing.gender || gender || characterGender(existing),
+                    voice:existing.voice || voice,
+                    englishName:existing.englishName || englishName,
+                } : {}),
+            };
+            nextAssets[idx] = updated;
+            byName.set(kind+':'+name.trim().toLowerCase(),updated);
+            byName.set(kind+':'+updated.name.trim().toLowerCase(),updated);
+            if(kind === 'character'){
+                byName.set('character:'+characterKey(name),updated);
+                byName.set('character:'+characterKey(updated.name),updated);
+            }
+            return updated;
+        }
+        const created = newAsset({
+            kind,
+            name,
+            description:desc,
+            ...(kind === 'character' ? {
+                characterName:clean(entry?.characterName,100) || baseCharacterName({name}),
+                gender:gender || scriptPronounGender(episodeSource,name),
+                voice,
+                englishName,
+                appearance:entry?.needNewLook ? clean(entry?.appearance,160) : '',
+                appearanceEvidence:entry?.needNewLook ? clean(entry?.evidence,240) : '',
+            } : {}),
+        });
+        nextAssets.push(created);
+        byName.set(kind+':'+name.trim().toLowerCase(),created);
+        if(kind === 'character'){
+            byName.set('character:'+characterKey(name),created);
+            if(created.characterName) byName.set('character:'+characterKey(created.characterName),created);
+        }
+        return created;
+    };
+    for(const ch of (Array.isArray(response?.characters) ? response.characters : [])) upsert(ch,'character');
+    for(const sc of (Array.isArray(response?.scenes) ? response.scenes : [])) upsert(sc,'scene');
+    for(const pr of (Array.isArray(response?.props) ? response.props : [])) upsert(pr,'prop');
+    const resolveRef = (raw,kind)=>{
+        const text = clean(typeof raw === 'string' ? raw : (raw?.name || raw?.id || ''),100);
+        if(!text) return null;
+        const byId = nextAssets.find(item=>item.id === text && (!kind || item.kind === kind));
+        if(byId) return byId;
+        if(kind === 'character'){
+            const canon = resolveRosterAlias(text,roster) || text;
+            const hit = byName.get('character:'+characterKey(canon)) || byName.get('character:'+characterKey(text));
+            if(hit) return hit;
+        }
+        if(kind){
+            const hit = byName.get(kind+':'+text.trim().toLowerCase());
+            if(hit) return hit;
+        }
+        return nextAssets.find(item=>(!kind || item.kind === kind) && item.name.trim().toLowerCase() === text.trim().toLowerCase()) || null;
+    };
+    return {resolveRef};
+}
+async function extractEpisodeAssets(episode,rules,{targetIds,onProgress,canPause = false} = {}){
+    const roster = episode.overview?.characters || [];
+    const keyProps = episode.overview?.keyProps || [];
+    const targetEntries = episode.segments
+        .map((segment,index)=>({segment,index}))
+        .filter(item=>targetIds.has(item.segment.id));
+    if(!targetEntries.length) return [];
+    const batchSize = 25;
+    const batches = [];
+    for(let i = 0; i < targetEntries.length; i += batchSize) batches.push(targetEntries.slice(i,i+batchSize));
+    const episodeScript = episode.adaptedScript || episode.segments.map(seg=>seg.source).join('\n\n');
+    const failures = [];
+    for(let b = 0; b < batches.length; b++){
+        if(canPause && pauseBatch) break;
+        const batch = batches[b];
+        const step = batches.length > 1
+            ? '整集提取资产（第 '+(b+1)+'/'+batches.length+' 批 · 共 '+batch.length+' 段）'
+            : '整集一次性提取本集资产（共 '+batch.length+' 段）';
+        message(step);
+        onProgress?.(batch[0].segment.id,step);
+        const currentEp = project.episodes.find(item=>item.id === episode.id) || episode;
+        let nextAssets = seedRosterAssets(roster,[...project.assets]);
+        const registered = nextAssets.map(asset=>({
+            id:asset.id,kind:asset.kind,name:asset.name,
+            ...(asset.kind === 'character' ? {characterName:asset.characterName || baseCharacterName(asset),gender:characterGender(asset) || ''} : {}),
+            description:clean(asset.description,180),
+            hasImage:Boolean(activeVersion(asset)?.url),
+        }));
+        const payload = {
+            episodeTitle:currentEp.title,
+            style:project.style,
+            registered,
+            roster:roster.length ? roster : undefined,
+            keyProps:keyProps.length ? keyProps : undefined,
+            script:episodeScript.slice(0,14000),
+            segments:batch.map(item=>({
+                segmentIndex:item.index+1,
+                title:item.segment.title,
+                source:item.segment.source,
+                dialogue:segmentDialogue(item.segment).map(line=>({speaker:line.speaker,text:line.text})),
+            })),
+        };
+        const system = '你是短剧整集资产总监。只登记资产定义和关系，不写图片提示词。'+
+            '一次性通读本集标准可拍剧本与全部段落，输出本集去重后的完整资产清单（characters / scenes / props）以及每段用到的资产绑定（segmentBindings）。'+
+            '【复用与防错铁律】1) 优先复用 registered 中已有人物、场景和关键道具（填写 reuseAssetId 并沿用原名），严禁跨集重复建卡；'+
+            '2) characters 一律使用纯角色名（如「颜枫」「顾倾」「陈夕」），严禁把第一人称代词（我/他/她）、意识状态或动作短语（如「颜枫疑惑」「林建国愣了」）建为人物；常规剧情复用主角色，仅重生/穿越/年龄体态变化/关键换装/洗浴温泉才标 needNewLook=true 并写清 appearance 与原文 evidence；'+
+            '3) scenes 标清昼夜或明显差异时段（如「饭店包间（夜）」「公司办公区（日）」）；'+
+            '4) props 严格执行重要物品 3 条硬标准（必看可读信息载体 / 跨段重复出现的关键信物线索 / 强定制非通用外观），宁少勿滥，普通签字笔、无特定可读文字的普通合同、普通零食饮料餐具等日用品绝不登记为物品资产；'+
+            '5) segmentBindings 为每个 segmentIndex 列出本段实际出镜的 1 个主场景 scene、实际出镜/发声的 characters 数组、实际用到的关键 props 数组（名称必须与 characters/scenes/props 或 registered 完全一致）。'+
+            '\n只输出合法 JSON 对象：{"characters":[{"reuseAssetId":"","name":"","characterName":"","gender":"男|女|未知","description":"","voice":"","englishName":"","needNewLook":false,"appearance":"","evidence":""}],"scenes":[{"reuseAssetId":"","name":"","description":""}],"props":[{"reuseAssetId":"","name":"","description":"","reason":""}],"segmentBindings":[{"segmentIndex":1,"scene":"","characters":[],"props":[]}]}\n\n'+rules;
+        let response;
+        try {
+            response = await llm(system,JSON.stringify(payload),'',true);
+        } catch(error){
+            failures.push({item:batch[0].segment,error,step});
+            continue;
+        }
+        const hasEpisodeSchema = Array.isArray(response?.segmentBindings) ||
+            Array.isArray(response?.characters) || Array.isArray(response?.scenes) || Array.isArray(response?.props);
+        if(!hasEpisodeSchema && batch.length === 1 && (Array.isArray(response?.assets) || Array.isArray(response?.references))){
+            // 兼容单段旧格式回包（例如既有单元测试桩返回 { assets, references }）
+            const seg = currentEp.segments[batch[0].index];
+            const collected = collectDetectedAssets(nextAssets,response.assets || [],seg.source,[],seg.assets || [],[],null,roster,keyProps);
+            nextAssets = collected.assets.map(asset=>{
+                const def = (response.assets || []).find(item=>item?.name === asset.name && (!item.kind || item.kind === asset.kind));
+                if(!def) return asset;
+                return {...asset,description:asset.description || clean(def.description,500),
+                    voice:asset.voice || (asset.kind === 'character' ? clean(def.voice,1500) : '')};
+            });
+            const ids = [...(seg.assets || [])];
+            for(const refName of (response.references || [])){
+                const hit = nextAssets.find(item=>item.name === refName || (item.kind === 'character' && characterIdentity(item) === characterKey(refName)));
+                if(hit && !ids.includes(hit.id)) ids.push(hit.id);
+            }
+            const nextSeg = trackLegacyInputs(seg,{...seg,assets:ids,assetPlanPending:false,sceneReviewPending:false},nextAssets);
+            const changed = JSON.stringify(nextSeg.assets) !== JSON.stringify(seg.assets);
+            commit({...project,assets:nextAssets,episodes:project.episodes.map(item=>item.id === episode.id ? {
+                ...item,episodeAssetsExtracted:true,assetsConfirmed:changed ? false : item.assetsConfirmed,
+                segments:item.segments.map(part=>part.id === seg.id ? nextSeg : part),
+            } : item)});
+            if(stage === 'assets') renderAssets();
+            continue;
+        }
+        if(!hasEpisodeSchema){
+            failures.push({item:batch[0].segment,error:new Error('整集资产识别未返回有效资产列表。'),step});
+            continue;
+        }
+        const {resolveRef} = mergeEpisodeExtractedAssets(nextAssets,response,roster,keyProps,episodeScript);
+        const bindingsByIndex = new Map((response.segmentBindings || []).map(item=>[Number(item.segmentIndex),item]));
+        let anyChanged = false;
+        const updatedSegments = currentEp.segments.map((seg,segIdx)=>{
+            if(!batch.some(item=>item.index === segIdx)) return seg;
+            const binding = bindingsByIndex.get(segIdx+1);
+            const nextIds = [];
+            const pushUnique = asset=>{ if(asset && !nextIds.includes(asset.id)) nextIds.push(asset.id); };
+            if(binding){
+                for(const name of (binding.characters || [])) pushUnique(resolveRef(name,'character'));
+                const sc = resolveRef(binding.scene,'scene');
+                pushUnique(sc);
+                for(const name of (binding.props || [])) pushUnique(resolveRef(name,'prop'));
+            }
+            // 保留已核实的故事证据道具（如签名验收单/匿名邮件），避免漏丢
+            for(const oldId of (seg.assets || [])){
+                const oldAsset = nextAssets.find(item=>item.id === oldId);
+                if(oldAsset?.storyEvidence) pushUnique(oldAsset);
+            }
+            const finalIds = nextIds.length ? nextIds : [...(seg.assets || [])];
+            ensureBathingSafeLooksForSegment(finalIds,nextAssets,seg.source);
+            const sceneAsset = finalIds.map(id=>nextAssets.find(item=>item.id === id)).find(item=>item?.kind === 'scene');
+            const revised = trackLegacyInputs(seg,{
+                ...seg,
+                assets:finalIds,
+                ...(sceneAsset ? {sceneId:sceneAsset.id} : {}),
+                assetPlanPending:false,
+                sceneReviewPending:false,
+            },nextAssets);
+            if(JSON.stringify(revised.assets) !== JSON.stringify(seg.assets)) anyChanged = true;
+            return revised;
+        });
+        const epWithEvidence = linkStoryEvidence({...currentEp,segments:updatedSegments,episodeAssetsExtracted:true},nextAssets,project.style);
+        commit({...project,assets:epWithEvidence.assets,episodes:project.episodes.map(item=>item.id === episode.id ? {
+            ...epWithEvidence.episode,
+            assetsConfirmed:anyChanged ? false : item.assetsConfirmed,
+        } : item)});
+        if(stage === 'assets') renderAssets();
+    }
+    return failures;
+}
 async function prepareEpisodeAssets(episode,{onProgress,force = false,canPause = false} = {}){
     const linked = linkStoryEvidence(episode,project.assets,project.style);
     if(linked.episode !== episode){
@@ -5755,38 +6211,7 @@ async function prepareEpisodeAssets(episode,{onProgress,force = false,canPause =
     const targets = new Set(episode.segments.filter(segment=>force || segmentAssetRecognitionNeeded(segment)).map(segment=>segment.id));
     if(!targets.size) return [];
     const rules = (await loadWorkRules('asset')).split(/^## (?:真人角色定妆图|其他画风的人物生图提示词)/m)[0];
-    const failures = [];
-    let offset = 0;
-    for(const [index,original] of episode.segments.entries()){
-        if(canPause && pauseBatch) break;
-        const start = offset;
-        offset += anchorText(original.source).length;
-        if(!targets.has(original.id)) continue;
-        const current = project.episodes.find(item=>item.id === episode.id);
-        const segment = current.segments[index];
-        const step = '第 '+(index+1)+'/'+episode.segments.length+' 段 · '+segment.title+' · 识别本段资产';
-        message(step);
-        onProgress?.(segment.id,step);
-        let result;
-        try {
-            const epIndex = project.episodes.findIndex(item=>item.id === episode.id);
-            const priorSegments = [
-                ...(epIndex > 0 ? project.episodes.slice(0,epIndex).flatMap(ep=>ep.segments || []) : []),
-                ...current.segments.slice(0,index),
-            ];
-            const activeLooks = activeCharacterLooks(priorSegments,project.assets);
-            result = await prepareSegmentAssets(segment,planLooksForRange(episode.overview,start,offset),current.segments[index-1],rules,activeLooks,episode.overview?.characters || [],episode.overview?.keyProps || []);
-        } catch(error){
-            failures.push({item:segment,error,step});
-            continue;
-        }
-        const changed = JSON.stringify(result.segment.assets) !== JSON.stringify(segment.assets);
-        commit({...project,assets:result.assets,episodes:project.episodes.map(item=>item.id === episode.id ? {...item,
-            assetsConfirmed:changed ? false : item.assetsConfirmed,
-            segments:item.segments.map(part=>part.id === segment.id ? result.segment : part)} : item)});
-        if(stage === 'assets') renderAssets();
-    }
-    return failures;
+    return extractEpisodeAssets(episode,rules,{targetIds:targets,onProgress,canPause});
 }
 function assetFailureSummary(failures){
     return failures.map(({item,error,step})=>' '+(step || item.name)+'：'+error.message).join('；');
@@ -7333,21 +7758,28 @@ async function reviewDirectorDraft(system,material,options,seg,registered,pictur
         correction = {draft:result.draft,issues};
     }
 }
-async function writePrompt(targetSeg = null,targetEp = null){
+async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
     const episode = targetEp ? (project.episodes.find(item=>item.id === targetEp.id) || targetEp) : selectedEpisode();
     const rawTarget = targetSeg ? (episode?.segments.find(item=>item.id === targetSeg.id) || targetSeg) : selectedSegment();
-    requireAssets(rawTarget,episode);
+    const allowWithoutImages = Boolean(promptOpts?.allowWithoutImages);
+    if(allowWithoutImages){
+        if(!scriptApproved(episode) || !rawTarget) throw new Error('请先完成并确认本集剧本。');
+        if(segmentAssetRecognitionNeeded(rawTarget)) throw new Error('请先完成本段资产识别。');
+    } else {
+        requireAssets(rawTarget,episode);
+    }
     let seg = targetSeg ? rawTarget : readSegmentDraft(rawTarget);
     const segIndex = episode.segments.findIndex(item=>item.id === seg.id);
     const neighbour = episode.segments[segIndex-1];
     const previous = neighbour?.boundaryAfter === 'continuous' && neighbour.sceneId === seg.sceneId ? neighbour : null;
     if(videoWorkFor(seg,episode.id) || seg.task || seg.requestKey) throw new Error('请先处理本段原有生成任务。');
     checkCharacterLooks(seg.assets,project.assets);
-    checkVideoPictureCapacity(videoReferences(seg),effectiveConfig('video'));
-    await verifySegmentReferenceImages(seg);
+    const initialPictures = videoReferences(seg,!allowWithoutImages);
+    if(initialPictures.length) checkVideoPictureCapacity(initialPictures,effectiveConfig('video'));
+    if(!allowWithoutImages || initialPictures.length) await verifySegmentReferenceImages(seg);
     seg = targetSeg ? (project.episodes.find(item=>item.id === episode.id)?.segments.find(item=>item.id === seg.id) || seg)
         : readSegmentDraft(selectedSegment());
-    const pictures = videoReferences(seg);
+    const pictures = videoReferences(seg,!allowWithoutImages);
     const references = segmentReferenceBindings(seg,pictures);
     const ambient = (seg.ambient || []).map(({name,description})=>({name,description}));
     const savedSegment = project.episodes.find(ep=>ep.id === episode.id).segments.find(item=>item.id === seg.id);
@@ -7750,6 +8182,7 @@ function renderModelList(preferred){
     const provider = providerList.find(item=>item.id === value('generationProvider'));
     const models = generationModels(provider);
     if(provider && value('workflowKind') === 'video') $('apiVideoConcurrency').value = String(videoLimit(provider.id));
+    if(provider && value('workflowKind') !== 'video' && $('apiImageConcurrency')) $('apiImageConcurrency').value = String(imageLimit(provider.id));
     const notice = t8SetupNotice(provider);
     $('generationModel').replaceChildren(...models.map(model=>choice(
         provider.id === 't8' && t8TextToImageModels.has(model) ? model : provider.model_names?.[model] || model,model)));
@@ -7969,6 +8402,7 @@ function renderGenerationRoute(){
     if($('telaGeneration')) $('telaGeneration').hidden = !isTela;
     $('gptImageControls').hidden = !gpt;
     $('setupT8').hidden = true;
+    if($('apiImageConcurrencyField')) $('apiImageConcurrencyField').hidden = !external || value('workflowKind') === 'video';
     $('apiVideoConcurrencyField').hidden = mode !== 'api' || value('workflowKind') !== 'video';
     if(isTela){
         ++configRequest;
@@ -8254,8 +8688,12 @@ async function loadWorkflowFields(){
     } catch(error){ if(request === configRequest) set('configStatus',error.message); }
 }
 function finishGenerationConfig(kind,mapping){
-    const settings = kind === 'video' && mapping.providerKind === 'api'
-        ? withVideoLimit(config,mapping.providerId,value('apiVideoConcurrency')) : config;
+    let settings = config;
+    if(kind === 'video' && mapping.providerKind === 'api'){
+        settings = withVideoLimit(settings,mapping.providerId,value('apiVideoConcurrency'));
+    } else if(kind !== 'video' && (mapping.providerKind === 'api' || mapping.providerKind === 'gpt-image') && $('apiImageConcurrency')){
+        settings = withImageLimit(settings,mapping.providerId,value('apiImageConcurrency'));
+    }
     const updated = {...settings,[kind]:mapping};
     store(prefix+'workflows',updated);
     config = updated;
@@ -8996,7 +9434,7 @@ async function batchAssetImages(){
         recognition = await prepareEpisodeAssets(selectedEpisode(),{canPause:true});
         const episode = selectedEpisode();
         queue = confirmedImageQueue(episode);
-        const batchLimit = effectiveConfig('image')?.providerKind === 'comfyui' ? 1 : 3;
+        const batchLimit = imageConcurrency(3);
         result = await dispatchAssetImages(episode,queue,batchLimit,(asset,index)=>{
             set('assetBatchProgress','本集资产派发 '+(index+1)+'/'+queue.length+' · '+asset.name);
         });
@@ -9849,13 +10287,14 @@ async function trackAutoActivity(kind,label,action,summarize){
         if($('fullAutoDialog').open) renderAutoRun(project.autoProduction);
     }
 }
-function checkFullAutoSetup(episodeIds){
+function checkFullAutoSetup(episodeIds,options = null){
     const input = composer();
     if(!input.title || !input.source) throw new Error('请先填写项目名和原稿。');
     if(stage === 'assets' && assetDirty() || stage === 'segments' && segmentDirty()) throw new Error('请先保存或取消当前编辑。');
     const episodes = fullAutoEpisodes(episodeIds);
     if(episodeIds.length && episodes.length !== episodeIds.length) throw new Error('所选分集已变更，请结束本次任务并重新选择。');
-    if(project.episodes.some(episode=>episode.segments.some(segment=>videoWorkFor(segment,episode.id)))){
+    const promptsOnly = Boolean(options?.promptsOnly ?? (fullAutoPending() ? project.autoProduction?.promptsOnly : $('autoPromptsOnly')?.checked));
+    if(!promptsOnly && project.episodes.some(episode=>episode.segments.some(segment=>videoWorkFor(segment,episode.id)))){
         throw new Error('请等待正在处理的单段视频，完成后再启动全自动。');
     }
     const plan = fullAutoNeedsPlan(episodeIds);
@@ -9870,26 +10309,30 @@ function checkFullAutoSetup(episodeIds){
     }
     const needsPlanOrAssetText = plan || episodes.some(episode=>
         episode.segments.some(segment=>segmentAssetRecognitionNeeded(segment)) ||
-        confirmedImageQueue(episode).some(asset=>!asset.imageTask && !asset.imageRequest && assetPromptNeedsRewrite(asset)));
+        (promptsOnly ? assetsNeeded(episode).some(asset=>!isDisembodiedVoiceAsset(asset) && assetPromptNeedsRewrite(asset))
+            : confirmedImageQueue(episode).some(asset=>!asset.imageTask && !asset.imageRequest && assetPromptNeedsRewrite(asset))));
     if(needsPlanOrAssetText && !value('planner')){
         throw new Error('请先选择文字模型（可在弹窗上方或剧本页选择）。');
     }
     const needsVideoPromptModel = episodes.some(episode=>
-        episode.segments.some(segment=>!segment.task && !segment.requestKey && fullAutoNeedsVideo(segment) && (!segment.prompt || promptChanged(segment))));
+        episode.segments.some(segment=>!segment.task && !segment.requestKey &&
+            (promptsOnly || fullAutoNeedsVideo(segment)) && (!segment.prompt || promptChanged(segment))));
     if(needsVideoPromptModel && !activeVideoPromptPlanner()){
         throw new Error('请先选择视频提示词模型或文字模型（如 DeepSeek）。');
     }
-    const needsImageRoute = plan || episodes.some(episode=>
-        episode.segments.some(segmentAssetRecognitionNeeded) ||
-        confirmedImageQueue(episode).some(asset=>!asset.imageTask && !asset.imageRequest));
-    if(needsImageRoute && !effectiveConfig('image')){
-        throw new Error('请先在「资产」页配置图片生成线路。');
-    }
-    const needsVideoRoute = plan || episodes.some(episode=>
-        !episode.segments.length ||
-        episode.segments.some(segment=>!segment.task && !segment.requestKey && fullAutoNeedsVideo(segment)));
-    if(needsVideoRoute && !effectiveConfig('video')){
-        throw new Error('请先在「段落」页配置视频生成线路。');
+    if(!promptsOnly){
+        const needsImageRoute = plan || episodes.some(episode=>
+            episode.segments.some(segmentAssetRecognitionNeeded) ||
+            confirmedImageQueue(episode).some(asset=>!asset.imageTask && !asset.imageRequest));
+        if(needsImageRoute && !effectiveConfig('image')){
+            throw new Error('请先在「资产」页配置图片生成线路。');
+        }
+        const needsVideoRoute = plan || episodes.some(episode=>
+            !episode.segments.length ||
+            episode.segments.some(segment=>!segment.task && !segment.requestKey && fullAutoNeedsVideo(segment)));
+        if(needsVideoRoute && !effectiveConfig('video')){
+            throw new Error('请先在「段落」页配置视频生成线路。');
+        }
     }
 }
 function fitAutomaticTransition(segment,episodeId = activeEpisode){
@@ -10041,17 +10484,76 @@ async function manualAuditEpisodeAssets(){
         message(changed ? '已完成 '+changed+' 项资产调整。' : '未修改资产。');
     }
 }
+async function runFullAutoAssetPromptsOnly(episodeId,label,progress){
+    const autoEp = ()=>project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
+    const episode = autoEp();
+    const queue = assetsNeeded(episode)
+        .filter(asset=>!isDisembodiedVoiceAsset(asset) && assetPromptNeedsRewrite(asset))
+        .sort((a,b)=>{
+            const rank = item=>item.kind === 'character' ? (item.appearance ? 1 : 0) : item.kind === 'scene' ? 2 : 3;
+            return rank(a)-rank(b);
+        });
+    const issues = [];
+    for(const [index,item] of queue.entries()){
+        if(pauseBatch) break;
+        const latestAsset = project.assets.find(a=>a.id === item.id) || item;
+        if(!assetPromptNeedsRewrite(latestAsset)) continue;
+        if(!autoUserBrowsing) activeAsset = latestAsset.id;
+        if(stage === 'assets') renderAssets();
+        const detail = label+' · 资产提示词 '+(index+1)+'/'+queue.length+' · '+latestAsset.name;
+        progress(detail,'assets');
+        try {
+            await ensureAssetPrompt(latestAsset,autoEp());
+            if(stage === 'assets') renderAssets();
+        } catch(error){
+            issues.push({error,location:{detail,stage:'assets',phase:'assets',currentEpisodeId:episode.id,currentAssetId:latestAsset.id,currentSegmentId:''}});
+        }
+    }
+    return issues;
+}
+async function runFullAutoPromptsOnly(episodeId,label,progress){
+    const autoEp = ()=>project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
+    healWipedPromptsFromAdoptedOutput(autoEp());
+    const episode = autoEp();
+    const queue = episode.segments.filter(seg=>!segmentAssetRecognitionNeeded(seg) && (!seg.prompt || promptChanged(seg)));
+    const doneCount = episode.segments.length - queue.length;
+    if(queue.length && doneCount > 0){
+        progress(label+' · 已有提示词 '+doneCount+' 段自动跳过，仅编排剩余 '+queue.length+' 段','prompt');
+    }
+    const issues = [];
+    for(const seg of queue){
+        if(pauseBatch) break;
+        const ep = autoEp();
+        const current = ep.segments.find(item=>item.id === seg.id) || seg;
+        const pos = ep.segments.findIndex(item=>item.id === current.id)+1;
+        const detail = label+' · 第 '+pos+'/'+ep.segments.length+' 段 · '+current.title+' · 编排提示词';
+        const loc = {detail,stage:'segments',phase:'prompt',currentEpisodeId:ep.id,currentSegmentId:current.id,currentAssetId:''};
+        progress(detail,'prompt');
+        promptWritingSegments.add(current.id);
+        if(stage === 'segments') renderSegments();
+        try {
+            await writePrompt(current,ep,{allowWithoutImages:true});
+        } catch(error){
+            issues.push({error,location:loc});
+        } finally {
+            promptWritingSegments.delete(current.id);
+            if(stage === 'segments') renderSegments();
+        }
+    }
+    return issues;
+}
 async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
     if(draftChanged() || value('title').trim() !== project.title || value('planner') !== project.planner) saveComposer();
+    const previous = fullAutoPending() ? project.autoProduction : null;
+    const promptsOnly = Boolean(reviewOptions?.promptsOnly ?? previous?.promptsOnly ?? ($('autoPromptsOnly') ? $('autoPromptsOnly').checked : false));
     const reviewSuspicious = reviewOptions?.reviewSuspicious ?? ($('autoReviewSuspicious') ? $('autoReviewSuspicious').checked : false);
-    const pauseBeforePrompts = reviewOptions?.pauseBeforePrompts ?? ($('autoPauseBeforePrompts') ? $('autoPauseBeforePrompts').checked : false);
+    const pauseBeforePrompts = promptsOnly ? false : (reviewOptions?.pauseBeforePrompts ?? ($('autoPauseBeforePrompts') ? $('autoPauseBeforePrompts').checked : false));
     const invokeReview = autoReviewHandler || ($('assetReviewDialog') && typeof $('assetReviewDialog').showModal === 'function' ? openAssetReviewDialog : null);
     pauseBatch = false;
     autoWorking = true;
     autoStartedAt = Date.now();
     autoUserBrowsing = false;
     setTimeout(()=>{ if(autoWorking) renderFullAutoStatus(); },1550);
-    const previous = fullAutoPending() ? project.autoProduction : null;
     let failures = [...(previous?.failures || [])];
     autoSetup = false;
     const activity = autoActivity = {
@@ -10065,7 +10567,7 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
         currentAssetId:stage === 'assets' ? activeAsset : ''});
     let current = context('准备制作');
     const save = (status,location = current)=>commit({...project,autoProduction:{
-        episodeIds,concurrency,videoConcurrency:videoConcurrency(concurrency),status,...location,failures,updated:Date.now(),usage:{...activity.usage},log:[...activity.log],
+        episodeIds,concurrency,videoConcurrency:videoConcurrency(concurrency),promptsOnly,status,...location,failures,updated:Date.now(),usage:{...activity.usage},log:[...activity.log],
         elapsedMs:activity.elapsedMs+Date.now()-activity.started,videoSamples:[...activity.videoSamples]}});
     const progress = (detail,phase)=>{
         current = context(detail,phase);
@@ -10127,10 +10629,13 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                     episodeWardrobe(autoEp());
                     if(reviewSuspicious && invokeReview){
                         const audit = auditEpisodeAssetsForReview(autoEp(),project.assets);
-                        if(audit.warnings.length){
+                        // 全自动期间仅对真正的硬缺陷（代词人物/动作短语误建角/抽象状态/重复物品）弹窗打断；
+                        // 远程人物与日用品建议不再频繁弹窗干扰全自动流水线（仍可在资产页手动点「体检本集资产」查看）。
+                        const blockingWarnings = (audit.warnings || []).filter(w=>!['remote-speaker','generic-prop'].includes(w.code));
+                        if(blockingWarnings.length){
                             progress(label+' · 等待确认可疑资产','assets');
-                            addAutoLog(activity,episode.title+' · 生图前发现 '+audit.warnings.length+' 项可疑资产，等待确认');
-                            const res = await invokeReview({mode:'before-images',episode:autoEp(),audit,fromFullAuto:true});
+                            addAutoLog(activity,episode.title+' · 生图前发现 '+blockingWarnings.length+' 项可疑资产，等待确认');
+                            const res = await invokeReview({mode:'before-images',episode:autoEp(),audit:{...audit,warnings:blockingWarnings},fromFullAuto:true});
                             if(res?.action === 'pause'){
                                 pauseBatch = true;
                                 addAutoLog(activity,episode.title+' · 用户选择暂停并手动调整资产');
@@ -10140,7 +10645,14 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                             }
                         }
                     }
-                    if(!pauseBatch){
+                    if(!pauseBatch && promptsOnly){
+                        progress(label+' · 编写本集资产提示词（仅提示词模式）','assets');
+                        issues.push(...await runFullAutoAssetPromptsOnly(episode.id,label,progress));
+                        if(!pauseBatch){
+                            if(!autoUserBrowsing) show('segments');
+                            issues.push(...await runFullAutoPromptsOnly(episode.id,label,progress));
+                        }
+                    } else if(!pauseBatch){
                         const queuedImgs = confirmedImageQueue(autoEp()).length;
                         progress(label+' · 核对剧本与资产','assets');
                         issues.push(...await runFullAutoImages(episode.id,label,concurrency,progress,blockedImages));
@@ -10154,7 +10666,7 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                         }
                     }
                 }
-                if(!pauseBatch){
+                if(!pauseBatch && !promptsOnly){
                     if(!issues.length){
                         try {
                             const curEp = autoEp();
@@ -10237,10 +10749,10 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                     continue;
                 }
                 for(const [segIdx,seg] of ep.segments.entries()){
-                    if(fullAutoNeedsVideo(seg)){
-                        unfinished.push(fail(new Error('本段尚未生成当前版本的可用成片，请核对参考素材或重试。'),{
-                            detail:epLabel+' · 第 '+(segIdx+1)+'/'+ep.segments.length+' 段 · '+seg.title+' · 生成视频',
-                            phase:'video',stage:'segments',currentEpisodeId:ep.id,currentSegmentId:seg.id,currentAssetId:'',
+                    if(promptsOnly ? !seg.prompt : fullAutoNeedsVideo(seg)){
+                        unfinished.push(fail(new Error(promptsOnly ? '本段尚未生成视频提示词，请重试。' : '本段尚未生成当前版本的可用成片，请核对参考素材或重试。'),{
+                            detail:epLabel+' · 第 '+(segIdx+1)+'/'+ep.segments.length+' 段 · '+seg.title+(promptsOnly ? ' · 编排提示词' : ' · 生成视频'),
+                            phase:promptsOnly ? 'prompt' : 'video',stage:'segments',currentEpisodeId:ep.id,currentSegmentId:seg.id,currentAssetId:'',
                         }));
                     }
                 }
@@ -10250,8 +10762,11 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                 save('failed',failures[0]);
             } else {
                 const count = completed.reduce((total,episode)=>total+episode.segments.length,0);
-                addAutoLog(activity,completed.length+' 集 · '+count+' 段成片已就绪');
-                save('done',context(completed.length+' 集 · '+count+' 段视频可交付'));
+                const doneCopy = promptsOnly
+                    ? completed.length+' 集 · '+count+' 段全部提示词已就绪（未出图和视频）'
+                    : completed.length+' 集 · '+count+' 段视频可交付';
+                addAutoLog(activity,promptsOnly ? completed.length+' 集 · '+count+' 段资产与视频提示词已生成' : completed.length+' 集 · '+count+' 段成片已就绪');
+                save('done',context(doneCopy));
             }
         }
     } catch(error){
@@ -10275,7 +10790,7 @@ async function runFullAutoImages(episodeId,label,concurrency,progress,blocked){
     const queue = assets.filter(asset=>!blocked.has(asset.id));
     const location = asset=>({detail:label+' · 参考图 · '+asset.name,stage:'assets',phase:'image',
         currentEpisodeId:episode.id,currentAssetId:asset.id,currentSegmentId:''});
-    const effectiveLimit = effectiveConfig('image')?.providerKind === 'comfyui' ? 1 : concurrency;
+    const effectiveLimit = imageConcurrency(concurrency);
     const result = await dispatchAssetImages(episode,queue,effectiveLimit,(asset,position)=>{
         if(!autoUserBrowsing) activeAsset = asset.id;
         if(stage === 'assets') renderAssets();
@@ -10536,11 +11051,10 @@ function renderFullAutoDialog(){
     $('autoDialogStop').hidden = autoWorking || !pending;
     $('autoDialogNew').hidden = !monitoring || record?.status !== 'done';
     $('autoDialogStart').hidden = autoWorking || monitoring && !pending;
-    $('autoConcurrencyField').hidden = autoWorking || monitoring && !pending;
-    $('autoVideoConcurrencyField').hidden = !apiVideoProvider() || $('autoConcurrencyField').hidden;
-    set('autoConcurrencyLabel',apiVideoProvider() ? '生图并发' : '并发任务数');
     $('autoSelectAll').hidden = monitoring;
-    set('autoDialogStart',pending ? record.status === 'failed' ? '重试未完成项' : '从保存点继续' : '开始全自动');
+    const promptsOnly = Boolean($('autoPromptsOnly')?.checked);
+    if($('autoPauseBeforePrompts')) $('autoPauseBeforePrompts').disabled = promptsOnly;
+    set('autoDialogStart',pending ? record.status === 'failed' ? '重试未完成项' : '从保存点继续' : (promptsOnly ? '仅生成全部提示词' : '开始全自动'));
     if(monitoring){
         $('autoDialogStart').disabled = busy;
         renderAutoRun(record);
@@ -10613,8 +11127,6 @@ function openFullAuto(viewProgress = false, episodeId = ''){
     }
     autoSetup = completed && viewProgress !== true;
     autoProblemsOnly = false;
-    $('autoConcurrency').value = String(generationConcurrency(project.autoProduction?.concurrency ?? (usesChenyuVideo() ? 5 : 3)));
-    $('autoVideoConcurrency').value = String(videoConcurrency());
     $('fullAutoDialog').showModal();
     syncVideoPromptPlannerUI();
     renderFullAutoDialog();
@@ -10629,13 +11141,7 @@ async function startFullAutoFromDialog(){
     const episodeIds = fullAutoPending() ? fullAutoEpisodeIds(project.autoProduction) : autoScopeIsSelectable() ? [...autoEpisodeSelection] : [];
     try {
         checkFullAutoSetup(episodeIds);
-        const concurrency = generationConcurrency(value('autoConcurrency'));
-        const provider = apiVideoProvider();
-        if(provider){
-            const settings = withVideoLimit(config,provider,value('autoVideoConcurrency'));
-            store(prefix+'workflows',settings);
-            config = settings;
-        }
+        const concurrency = imageConcurrency(3);
         await run(()=>runFullAuto(episodeIds,concurrency));
     } catch(error){
         set('autoDialogError',error.message);
@@ -11319,18 +11825,95 @@ function updateUnsplitEpisode(episodeId,{title,source}){
     syncEpisodePlanAfterMutation(nextEpisodes,nextOutline,episodeId);
     message('已更新「'+cleanTitle+'」的剧情正文（'+scriptLength(cleanSource)+' 字）。');
 }
+function removeProjectEpisodes(episodeIds){
+    if(busy) throw new Error('当前有任务正在运行，请先暂停或等待完成。');
+    const ids = new Set((Array.isArray(episodeIds) ? episodeIds : [episodeIds]).filter(Boolean));
+    if(!ids.size) throw new Error('请先选择要删除的分集。');
+    const existing = project.episodes || [];
+    const matched = existing.filter(item=>ids.has(item.id));
+    if(!matched.length) return 0;
+    if(matched.length >= existing.length) throw new Error('项目至少需要保留 1 集，不能全部删除。');
+    const firstRemovedIdx = existing.findIndex(item=>ids.has(item.id));
+    const nextEpisodes = existing.filter(item=>!ids.has(item.id));
+    const nextOutline = buildEpisodeOutlineSnapshot(project).filter((_,i)=>!ids.has(existing[i].id));
+    if(project.autoProduction){
+        const ap = project.autoProduction;
+        const keptEpIds = (ap.episodeIds || []).filter(id=>!ids.has(id));
+        const keptFailures = (ap.failures || []).filter(f=>!ids.has(f.currentEpisodeId));
+        project = {
+            ...project,
+            autoProduction:keptEpIds.length ? {
+                ...ap,
+                episodeIds:keptEpIds,
+                failures:keptFailures,
+                ...(ids.has(ap.currentEpisodeId) ? {currentEpisodeId:keptEpIds[0] || '',currentSegmentId:'',currentAssetId:''} : {}),
+            } : null,
+        };
+    }
+    const nextSelected = nextEpisodes.some(item=>item.id === activeEpisode)
+        ? activeEpisode
+        : (nextEpisodes[Math.max(0,firstRemovedIdx-1)]?.id || nextEpisodes[0]?.id || '');
+    syncEpisodePlanAfterMutation(nextEpisodes,nextOutline,nextSelected);
+    message(matched.length === 1 ? '已删除「'+matched[0].title+'」。' : '已删除 '+matched.length+' 个分集，剩余 '+nextEpisodes.length+' 集。');
+    return matched.length;
+}
 function removeUnsplitEpisode(episodeId){
     if(busy) throw new Error('当前有任务正在运行，请先暂停或等待完成。');
     const index = project.episodes.findIndex(item=>item.id === episodeId);
     if(index < 0) return;
     if(project.episodes[index].segments?.length) throw new Error('该分集已完成拆段，不能直接删除。');
-    if(project.episodes.length <= 1) throw new Error('项目至少需要保留 1 集。');
-    const removedTitle = episodeLabel(project.episodes[index],index);
-    const nextEpisodes = project.episodes.filter((_,i)=>i !== index);
-    const nextOutline = buildEpisodeOutlineSnapshot(project).filter((_,i)=>i !== index);
-    const nextSelected = nextEpisodes[Math.max(0,index-1)]?.id || '';
-    syncEpisodePlanAfterMutation(nextEpisodes,nextOutline,nextSelected);
-    message('已删除未拆段的「'+removedTitle+'」。');
+    removeProjectEpisodes([episodeId]);
+}
+const deleteEpisodeSelection = new Set();
+function renderDeleteEpisodesDialog(){
+    const list = $('deleteEpisodesList');
+    if(!list) return;
+    const episodes = project.episodes || [];
+    for(const id of [...deleteEpisodeSelection]){
+        if(!episodes.some(ep=>ep.id === id)) deleteEpisodeSelection.delete(id);
+    }
+    list.replaceChildren(...episodes.map((ep,index)=>{
+        const segs = ep.segments?.length || 0;
+        const vids = (ep.segments || []).filter(seg=>seg.outputs?.length).length;
+        const outline = project.generatedOutline?.[index];
+        const src = outline?.source || (ep.segments || []).map(s=>s.source).join('\n');
+        const label = document.createElement('label');
+        label.className = 'action-choice';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = deleteEpisodeSelection.has(ep.id);
+        cb.addEventListener('change',()=>{
+            if(cb.checked) deleteEpisodeSelection.add(ep.id);
+            else deleteEpisodeSelection.delete(ep.id);
+            renderDeleteEpisodesDialog();
+        });
+        const meta = [src && scriptLength(src)+' 字',segs ? segs+' 段' : '待拆段',vids ? vids+' 成片' : ''].filter(Boolean).join(' · ');
+        label.append(cb,document.createTextNode(' '+episodeLabel(ep,index)+'（'+meta+'）'));
+        return label;
+    }));
+    const count = deleteEpisodeSelection.size;
+    const allSelected = count >= episodes.length;
+    const hasSplit = episodes.some(ep=>deleteEpisodeSelection.has(ep.id) && ep.segments?.length > 0);
+    const warn = $('deleteEpisodesWarn');
+    if(allSelected){
+        warn.hidden = false;
+        set('deleteEpisodesWarn','项目至少需要保留 1 集，请取消勾选至少一集。');
+    } else if(hasSplit){
+        warn.hidden = false;
+        set('deleteEpisodesWarn','注意：所选分集中包含已完成拆段或已有视频的分集，删除后将从本项目移除（项目共享资产库保留）。');
+    } else {
+        warn.hidden = true;
+        set('deleteEpisodesWarn','');
+    }
+    const btn = $('confirmDeleteEpisodes');
+    btn.disabled = !count || allSelected || busy;
+    set('confirmDeleteEpisodes',count ? '确认删除所选（'+count+' 集）' : '确认删除所选');
+}
+function openDeleteEpisodesDialog(){
+    if(busy || (project.episodes?.length || 0) <= 1) return;
+    deleteEpisodeSelection.clear();
+    renderDeleteEpisodesDialog();
+    $('deleteEpisodesDialog')?.showModal();
 }
 function openEpisodeComposer(editEpisodeId = ''){
     if(busy) return;
@@ -11400,13 +11983,14 @@ function wire(){
     if($('resumeFullAuto')) $('resumeFullAuto').addEventListener('click',()=>{
         if(busy || autoWorking || !fullAutoPending()) return;
         const episodeIds = fullAutoEpisodeIds(project.autoProduction);
-        const concurrency = generationConcurrency(project.autoProduction?.concurrency ?? value('autoConcurrency'));
+        const concurrency = imageConcurrency(project.autoProduction?.concurrency ?? 3);
         run(()=>{ checkFullAutoSetup(episodeIds); return runFullAuto(episodeIds,concurrency); });
     });
     $('inspectFullAuto').addEventListener('click',()=>inspectFullAuto());
     $('autoDialogPause').addEventListener('click',()=> $('pauseFullAuto').click());
     $('autoDialogInspect').addEventListener('click',()=>{ $('fullAutoDialog').close(); inspectFullAuto(); });
     $('autoDialogStart').addEventListener('click',startFullAutoFromDialog);
+    $('autoPromptsOnly')?.addEventListener('change',()=>renderFullAutoDialog());
     $('fullAutoDialog').addEventListener('close',()=>{
         if($('fullAutoDialog').open) return;
         clearInterval(autoClock);
@@ -11446,6 +12030,28 @@ function wire(){
     });
     $('openOriginal').addEventListener('click',()=>{ scriptView = 'original'; renderPlan(); });
     $('addEpisode')?.addEventListener('click',()=>openEpisodeComposer(''));
+    $('manageEpisodes')?.addEventListener('click',()=>openDeleteEpisodesDialog());
+    $('deleteEpisodesSelectUnsplit')?.addEventListener('click',()=>{
+        deleteEpisodeSelection.clear();
+        const unsplit = (project.episodes || []).filter(ep=>!ep.segments?.length);
+        const maxCanDelete = Math.max(0,(project.episodes?.length || 0)-1);
+        for(const ep of unsplit.slice(0,maxCanDelete)) deleteEpisodeSelection.add(ep.id);
+        renderDeleteEpisodesDialog();
+    });
+    $('deleteEpisodesClear')?.addEventListener('click',()=>{
+        deleteEpisodeSelection.clear();
+        renderDeleteEpisodesDialog();
+    });
+    $('confirmDeleteEpisodes')?.addEventListener('click',()=>{
+        if(!deleteEpisodeSelection.size) return;
+        try {
+            removeProjectEpisodes([...deleteEpisodeSelection]);
+            deleteEpisodeSelection.clear();
+            $('deleteEpisodesDialog').close();
+        } catch(error){
+            message(error.message || '删除分集失败。',true);
+        }
+    });
     $('newEpisodeImport')?.addEventListener('click',()=>$('newEpisodeFile').click());
     $('newEpisodeFile')?.addEventListener('change',()=>{
         const file = $('newEpisodeFile').files[0]; $('newEpisodeFile').value = '';
