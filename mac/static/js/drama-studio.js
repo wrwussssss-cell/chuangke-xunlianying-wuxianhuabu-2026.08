@@ -943,8 +943,7 @@ function setProjectPlanner(nextVal,{silent = false} = {}){
     if($('planner')) $('planner').value = val;
     if($('autoPlannerSelect')) $('autoPlannerSelect').value = val;
     if(project && project.planner !== val){
-        project = {...project,planner:val};
-        if(project.id) save(project);
+        commit({...project,planner:val});
     }
     syncVideoPromptPlannerUI();
     refreshActions();
@@ -956,8 +955,7 @@ function setVideoPromptPlanner(nextVal,{silent = false} = {}){
     if($('autoVideoPromptPlanner')) $('autoVideoPromptPlanner').value = val;
     store(prefix+'videoPromptPlanner',val);
     if(project && (project.videoPromptPlanner || '') !== val){
-        project = {...project,videoPromptPlanner:val};
-        if(project.id) save(project);
+        commit({...project,videoPromptPlanner:val});
     }
     refreshActions();
     if(!silent){
@@ -984,24 +982,24 @@ async function loadModels(){
         if(options.some(option=>option.value === selected)) homePlanner.value = selected;
         $('planner').replaceChildren(choice(options.length ? '选择拆解模型' : '请先在 API 设置配置文字模型',''),...options);
         let fallbackNotice = '';
+        let nextProject = project;
         if(project.planner && options.some(o => o.value === project.planner)){
             $('planner').value = project.planner;
         } else if(options.length){
             const prevDead = project.planner;
             $('planner').value = options[0].value;
             if(prevDead){
-                project = {...project,planner:options[0].value};
-                if(project.id) save(project);
+                nextProject = {...nextProject,planner:options[0].value};
                 fallbackNotice = '原文字模型已关闭或不可用，已自动切换为「'+options[0].textContent+'」。';
             }
         } else {
             $('planner').value = '';
         }
         if(project.videoPromptPlanner && !options.some(o=>o.value === project.videoPromptPlanner)){
-            project = {...project,videoPromptPlanner:''};
-            if(project.id) save(project);
+            nextProject = {...nextProject,videoPromptPlanner:''};
             fallbackNotice += (fallbackNotice ? ' ' : '')+'原视频提示词模型已不可用，已自动回退为跟随当前文字模型。';
         }
+        if(nextProject !== project) commit(nextProject);
         syncVideoPromptPlannerUI();
         if(fallbackNotice) message(fallbackNotice);
     } catch(error){
@@ -1323,14 +1321,14 @@ const PLAN_PROMPT = [
 ].join('\n');
 
 async function loadSegmentRules(){
-    const response = await fetch('/static/drama-segment-rules.md?v=2026.12.21-clean');
+    const response = await fetch('/static/drama-segment-rules.md?v=2026.12.22-pack60');
     if(!response.ok) throw new Error('无法加载拆段规则。请刷新后重试。');
     return response.text();
 }
 
 async function loadWorkRules(kind,style = project.style){
     const name = kind === 'asset' ? 'asset' : 'video-prompt';
-    const version = '2026.12.21-clean';
+    const version = '2026.12.22-pack60';
     const response = await fetch('/static/drama-'+name+'-rules.md?v='+version);
     if(!response.ok) throw new Error('无法加载制作规则，请刷新后重试。');
     const rules = await response.text();
@@ -2528,11 +2526,13 @@ function separateCharacterLooks(segments,assets){
     }
     return segments;
 }
+const MAX_SEGMENT_SPOKEN = 60;
+const MAX_PACK_SECONDS = 17.5;
 function dialogueOverCapacity(segment){
-    return segment.spokenChars > 48 || dialogueSpeakers(segment.dialogue).size > 2;
+    return segment.spokenChars > MAX_SEGMENT_SPOKEN || dialogueSpeakers(segment.dialogue).size > 2;
 }
 function shortPackingCandidate(segment){
-    return segment.naturalSeconds < 12 || (segment.spokenChars < 24 && segment.nonOverlappingSeconds <= 3);
+    return segment.naturalSeconds < 12.5 || segment.spokenChars < 34 || (segment.spokenChars < 42 && segment.nonOverlappingSeconds <= 2);
 }
 function joinShortSegments(segments,catalog = []){
     const packed = [];
@@ -2542,11 +2542,12 @@ function joinShortSegments(segments,catalog = []){
         const words = (previous?.spokenChars || 0) + current.spokenChars;
         const refs = [...new Set([...(previous?.assets || []),...current.assets])];
         const dialogue = [...(previous?.dialogue || []),...current.dialogue];
+        const packCap = words > 44 ? MAX_PACK_SECONDS : 15.00001;
         if(previous?.boundaryAfter === 'continuous' && previous.sceneId === current.sceneId &&
             !previous.sceneReviewPending && !current.sceneReviewPending &&
             !previous.exception && !current.exception && !previous.authoredShots && !current.authoredShots &&
             (shortPackingCandidate(previous) || shortPackingCandidate(current)) &&
-            estimate <= 15.00001 && words <= 48 && dialogueSpeakers(dialogue).size <= 2 && refs.length <= 6 && !hasMixedCharacterLooks(refs,catalog)){
+            estimate <= packCap && words <= MAX_SEGMENT_SPOKEN && dialogueSpeakers(dialogue).size <= 2 && refs.length <= 6 && !hasMixedCharacterLooks(refs,catalog)){
             const actionSeconds = Number.isFinite(previous.nonOverlappingSeconds) && Number.isFinite(current.nonOverlappingSeconds)
                 ? previous.nonOverlappingSeconds+current.nonOverlappingSeconds : undefined;
             const mergedLooks = mergeSegmentLookDecisions([previous,current]);
@@ -2646,13 +2647,13 @@ function splitDenseDialogue(segment){
         return from < to ? [{...span.line,text:segment.source.slice(offsets[from],offsets[to]).trim()}] : [];
     });
     const count = lines=>lines.reduce((total,line)=>total+countSpoken(line.text),0);
-    const target = Math.min(38,Math.ceil(segment.spokenChars/2));
+    const target = Math.min(52,Math.ceil(segment.spokenChars/2));
     let chosen;
     for(const mark of segment.source.matchAll(/[。！？?!；;，、,][”"]?|[\r\n]+/gu)){
         const index = mark.index+mark[0].length;
         const offset = anchorText(segment.source.slice(0,index)).length;
         const dialogue = readRange(0,offset), words = count(dialogue);
-        if(!words || words > 48 || words >= segment.spokenChars || dialogueSpeakers(dialogue).size > 2) continue;
+        if(!words || words > MAX_SEGMENT_SPOKEN || words >= segment.spokenChars || dialogueSpeakers(dialogue).size > 2) continue;
         const score = Math.abs(words-target)+(spans.some(span=>span.start < offset && span.end > offset) ? 5 : 0);
         if(!chosen || score < chosen.score) chosen = {index,offset,dialogue,words,score};
     }
@@ -2726,7 +2727,7 @@ function repackDialogueRun(run,preferred = [],catalog = []){
             const lines = spoken.filter(s=>s.from < to && s.to > from).map(({from:a,to:b,line})=>
                 a >= from && b <= to ? line : {...line,text:source.slice(offsets[Math.max(from,a)],offsets[Math.min(to,b)]).trim()});
             const words = lines.reduce((sum,line)=>sum+countSpoken(line.text),0);
-            if(words > 48 || dialogueSpeakers(lines).size > 2) break;
+            if(words > MAX_SEGMENT_SPOKEN || dialogueSpeakers(lines).size > 2) break;
             const overlap = parts.filter(p=>p.start < to && p.end > from);
             const assets = [...new Set(overlap.flatMap(p=>p.segment.assets))];
             const scenes = [...new Set(overlap.map(p=>p.segment.sceneId).filter(Boolean))];
@@ -2735,7 +2736,7 @@ function repackDialogueRun(run,preferred = [],catalog = []){
                 (segment.nonOverlappingSeconds ?? Math.max(0,segment.naturalSeconds-segment.spokenChars/3.5))*
                 (Math.min(end,to)-Math.max(start,from))/(end-start),0);
             const naturalSeconds = words/3.5+actions;
-            if(naturalSeconds > 15.00001) break;
+            if(naturalSeconds > (words > 44 ? MAX_PACK_SECONDS : 15.00001)) break;
             const count = prior.count+1;
             const cost = prior.cost+boundaryCosts.get(to)+Math.max(0,12-naturalSeconds);
             const old = best.get(to);
@@ -3064,7 +3065,7 @@ function decodePlan(data, existing, original, fixed, endsAtHardBoundary, lineSta
             }
             const spokenChars = dialogue.reduce((sum,line) => sum + countSpoken(line.text),0);
             if(exception === 'ritual'){
-                if(spokenChars > 48 || dialogueSpeakers(dialogue).size > 2){
+                if(spokenChars > MAX_SEGMENT_SPOKEN || dialogueSpeakers(dialogue).size > 2){
                     throw new Error(label+'的对白超出仪式段容量，请按实际对白调整段落。');
                 }
                 const voiced = dialogue.filter(line=>line.offscreen !== 'text');
@@ -3305,7 +3306,7 @@ async function prepareEpisodeOverview(episode,outline,settings,context){
         const offset = overview.beats.at(-1)?.end || 0;
         message('正在整理「'+episode.title+'」的角色表、关键物品表与整体事件…');
         const system = directorGoal+'阅读带行号的剧本资料。先理解每个回合谁想做什么、遇到什么、发生什么改变，再整理成以下表格。'+
-            '第一步先建立本集权威「角色表 characters」：列出本集所有真实出镜或发声的人物，每名人物只登记一条纯角色名（如「颜枫」「林昭」「甲方项目总」「同事甲」），把文中的简称/昵称写进 aliases，写清 gender（男/女/未知）、role 和基础 description；严禁把第一人称代词（我/他/她）、意识心理状态或冒号前的动作短语（如「颜枫疑惑」「颜枫耸了耸肩」「林建国愣了」）写进角色表。'+
+            '第一步先建立本集权威「角色表 characters」：列出本集所有真实出镜或发声的人物，每名人物只登记一条纯角色名（如「颜枫」「林昭」「甲方项目总」「同事甲」），把文中的简称/昵称写进 aliases，写清 gender（男/女/未知）、role 和本集当前阶段的基础 description（严格只写本集已出现的外貌年龄穿着，严禁把未到集数的穿越/重生造型如后续紫发提前写进本集描述）；严禁把第一人称代词（我/他/她）、意识心理状态或冒号前的动作短语（如「颜枫疑惑」「颜枫耸了耸肩」「林建国愣了」）写进角色表。'+
             '第二步建立极精简的「关键物品表 keyProps」（物品默认优先用文字描述写进场景或视频提示词，绝不滥建物品图；每集通常仅 0–3 件，无则填 []）：只有满足以下 3 条硬标准之一才允许列入 keyProps：① readableInfo（观众必须看清具体文字/画面的屏幕、邮件、名片、验收单、手写纸条等）；② recurringClue（跨段/跨集反复出现且外观必须保持完全一致的核心信物或线索，同一物理物品只建 1 条并把异称写进 aliases，如同一盆仙人掌不可拆成两项）；③ customVisual（视频模型光靠文字画不准的强定制/非通用外观道具）。普通签字笔、无特定可读文字的普通合同/文件、普通燕麦片/零食/饮料/水杯/餐具/纸巾等日常物件一律以文字描述代替生图，严禁列入 keyProps。'+
             '第三步按原文顺序登记主要剧情回合 beats，event 简述行动者、动机和移动路径，outcome 交代动作结果、人物关系和情绪变化，assets 列出途中和落点实际需要的资产（不做10–15秒切段，不改写原稿；每个事件从上个结束行的下一行开始，本批共 '+units.length+' 行，最后一个事件的 endLine 必须严格填 '+units.length+'（包含结尾字幕或分隔线），连续同场的铺垫、回应和结果放在同一事件内）。'+
             '第四步严格把关派生造型 looks：常规状态下所有段落一律直接引用角色表中的主角色；**只有**发生穿越/重生、明显年龄或体态跨越、关键剧情换装或洗浴/温泉场景（需要基于角色表主图自动走图生图锁脸换装）时，才在 looks 中登记派生造型名并逐字引用本批正文或人物设定中的证据 evidence；普通动作、表情、情绪反应无须新造型。'+
@@ -3385,13 +3386,13 @@ function numberedSourceUnits(source){
     for(const match of source.matchAll(/\S[^\r\n]*/gu)){
         const line = match[0];
         let start = 0;
-        while(countSpoken(line.slice(start)) > 48){
+        while(countSpoken(line.slice(start)) > MAX_SEGMENT_SPOKEN){
             let nearby = 0, sentenceEnd = 0;
             for(const punctuation of line.slice(start).matchAll(/[。！？!?；;，、,]/gu)){
                 const end = start + punctuation.index + 1;
                 const words = countSpoken(line.slice(start,end));
-                if(words > 44) break;
-                if(words >= 20){
+                if(words > 56) break;
+                if(words >= 24){
                     nearby = end;
                     if(/[。！？!?；;]/u.test(punctuation[0])) sentenceEnd = end;
                 }
@@ -3460,7 +3461,7 @@ async function planJob(settings, rules, job, fixed, index, total, context, nextJ
             text,speaker:speaker || undefined}));
         context += '\n\n本批原文对白候选（quoteId 和原文行号是不同的编号）：'+JSON.stringify(table);
     }
-    const format = numbered ? '\nendLine 是该段包含的最后一个行号，首段从第 1 行开始，后段从前一段结束的下一行开始。结束行号严格递增，最后一段结束于第 '+lines.length+' 行。长台词的一行可能按自然分句编号，同一句续行仍由同一人说。遇到超过 48 字的对白，必须在提供的分句边界拆开，并把原句对应部分写进各段 dialogue，不截断、不改写、不补说话人标签。用 endLine 划分连续正文，不复述 source。dialogue 不包含行号。' :
+    const format = numbered ? '\nendLine 是该段包含的最后一个行号，首段从第 1 行开始，后段从前一段结束的下一行开始。结束行号严格递增，最后一段结束于第 '+lines.length+' 行。长台词的一行可能按自然分句编号，同一句续行仍由同一人说。每段尽量装满 12–15 秒（约 40–58 字有效对白，常规单集约 12–16 段，严禁把连续戏拆碎成 20+ 个短段）；遇到超过 60 字的对白才在提供的分句边界拆开，并把原句对应部分写进各段 dialogue，不截断、不改写、不补说话人标签。用 endLine 划分连续正文，不复述 source。dialogue 不包含行号。' :
         '\n每段 source 逐字取自正文，所有段落按顺序连接后必须覆盖全文，空白差异可忽略。';
     let schema = numbered ? PLAN_PROMPT.replace('"source":""','"endLine":1') : PLAN_PROMPT;
     if(quotes.length) schema = schema.replace('"speaker":"","text":""','"speaker":"","quoteId":null,"text":""');
@@ -3689,7 +3690,10 @@ async function adaptEpisodeScript(episode,outlineEntry,settings,context,kind = p
             reused:true,
         };
     }
-    const isNovel = kind === '小说';
+    const looksLikeNovelProse = rawSource.length >= 400 &&
+        !/^\s*(?:\d+-\d+[、.\s]|第[一二三四五六七八九十百\d]+场|人物[：:])/mu.test(rawSource) &&
+        !/^\s*[\p{Script=Han}A-Za-z0-9·]{1,10}[：:][^\r\n]{2,}/mu.test(rawSource);
+    const isNovel = kind === '小说' || looksLikeNovelProse;
     const existingCharacters = (project.assets || [])
         .filter(asset=>asset.kind === 'character' && !isBathingLookAsset(asset) && !isAbstractStateLook(asset.name,asset.appearance))
         .map(asset=>({name:baseCharacterName(asset),gender:characterGender(asset) || '',description:clean(asset.description,120)}));
@@ -3697,17 +3701,16 @@ async function adaptEpisodeScript(episode,outlineEntry,settings,context,kind = p
         .filter(asset=>asset.kind === 'scene')
         .map(asset=>asset.name);
     const system = isNovel
-        ? '你是专业短剧编剧。把本集小说原文改编为干净的「标准可拍剧本」，目标成片时长约 1–2 分钟（约 5–12 个视频段，约 800–2200 字）。'+
-          '【输出格式铁律】1) 每个独立场景必须以标准场头起行：`1-1、场景名 日/夜 内/外`（如 `1-1、饭店·包间 夜 内`、`1-2、小区·电梯口 夜 内`）；'+
-          '2) 场头下一行写清本场人物：`人物：纯角色名1、纯角色名2`；'+
-          '3) 所有可拍的画面、动作、神态、闪切回忆、声音转场统一以 `△` 开头起行（如 `△包间里灯光明亮，顾倾把酒杯往桌上一放。`、`△（闪切）旧楼道里，年轻的白曦背对着他。`）；'+
-          '4) 所有口播对白统一用 `纯角色名：台词` 单独起行（如 `小陈：林工，你顺手一起改了吧。`）；主角必要内心独白用 `纯角色名内心声：独白`（如 `林昭内心声：三个月，下班从十一点拖到不知道几点。`）；微信/群聊消息用 `纯角色名（消息画外音）：台词`，电话对端用 `纯角色名（电话画外音）：台词`；严禁出现「颜枫疑惑道：」「林建国愣了：」等把动作短语当作说话人的写法；'+
-          '5) 紧凑改编：把冗长心理铺垫、环境流水账和重复描写浓缩为精炼可拍的 `△` 视觉动作，保留全部核心冲突、转折、金句对白、关键道具细节与准确数量（如具体数字、屏幕时间、邮件/纸条逐字内容）以及集尾钩子；'+
-          '6) 把章节标题、作者备注、分隔线等不可拍文字剥离到 droppedText。'+
+        ? '你是专业短剧编剧。把本集原文高保真整理为标准「可拍剧本」（单集约 1–2 分钟节奏，保留原文 85%–105% 完整剧情，严禁腰斩删戏）。'+
+          '【核心保真铁律（严禁腰斩删戏）】1) 输出篇幅应保持在本集原文的 85%–105% 左右，完整保留本集全部场次、全部闪回/回忆（独立回忆空间单独起新场头，如 `1-2、老家·客厅 夜 内`；同场瞬时闪切用 `△（闪切）……`）、全部人物关系、关键对白、心理独白、核心道具细节与精确数量（如「十七个纸杯」「3:48」、完整文件名、邮件/纸条逐字正文）以及集尾钩子，绝不可压缩成干瘪梗概或擅自删掉闪回戏份；'+
+          '2) 场头与人物表：每个独立场景以标准场头起行：`1-1、场景名 时段 内/外`（如 `1-1、写字楼十七层·办公区 深夜 内`、`1-2、老家·客厅 夜 内`），下一行写清本场实际出场或发声的全部真实角色：`人物：纯角色名1、纯角色名2`；'+
+          '3) 画面动作与屏幕/打字动作：所有可拍的画面、动作、神态、闪切、手机/电脑显示内容以及打字发送动作，统一用 `△` 起行（如 `△林昭盯着“@林昭”，打字发送“收到”。`、`△林昭回“好的，我改”。`、`△她点开邮件，正文只有一行：“星晖资本挪用监管资金……”`）；严禁把「打字回复」「邮件正文」写成开口台词（如严禁写 `林昭：收到。` 或 `邮件正文：…`）；'+
+          '4) 对白、内心声与消息画外音：开口说出的台词用 `纯角色名：台词`；能拍成画面的回忆/事件写成独立闪回场次（如 `1-2、老家·客厅 夜 内` + 人物直接对白）或 `△（闪切）` 动作行，绝不把上百字回忆堆进一条 `内心声`；主角的心理反思精炼写成 `纯角色名内心声：独白`（单条控制在 15–45 字左右的电影旁白金句，全集总口播与心声字数控制在约 550–750 字，便于后续自然拆出约 12–16 个 10–15 秒段落）；微信/群聊消息与语音消息严格保留原文真实发信人身份，写成 `纯角色名（消息画外音）：台词`（如 `甲方项目总（消息画外音）：…`、`结构专业负责人（消息画外音）：…`、`项目经理（消息画外音）：…`、`甲方设计总监（消息画外音）：…`、`爸（消息画外音）：…`），严禁把群聊成员篡改成「系统界面」或合并删人；电话对端用 `纯角色名（电话画外音）：台词`；严禁出现「颜枫疑惑道：」「林建国愣了：」等把动作短语当作说话人的写法；'+
+          '5) 把章节标题、作者备注、分隔线等不可拍文字剥离到 droppedText。'+
           '只输出合法 JSON 对象：{"script":"完整标准可拍剧本纯文本","summary":"本集一句话梗概","droppedText":[{"text":"被剥离的标题或备注","reason":"标题|备注"}]}。'
         : '你是专业短剧剧本统筹。通读本集原剧本，将其忠实整理为干净统一的「标准可拍剧本」格式。'+
-          '【忠实标准化铁律】1) 严格保留原剧本全部台词、剧情节拍、人物关系、闪回与关键细节，严禁擅自删减或压缩对白；'+
-          '2) 统一补齐标准场头 `1-1、场景名 日/夜 内/外`、场头下 `人物：纯角色名1、纯角色名2`、`△画面动作`、以及 `纯角色名：台词`（内心声写 `纯角色名内心声：独白`，群聊消息写 `纯角色名（消息画外音）：台词`，电话对端写 `纯角色名（电话画外音）：台词`），彻底清除动作短语冒号说话人（如「颜枫疑惑道：」改为 `△颜枫疑惑。` + `颜枫：…`）；'+
+          '【忠实标准化铁律】1) 严格保留原剧本全部场次、闪回、台词、内心声、剧情节拍、人物关系与关键细节，严禁擅自删减或压缩对白；'+
+          '2) 统一补齐标准场头 `1-1、场景名 时段 内/外`、场头下 `人物：纯角色名1、纯角色名2`、`△画面动作`、以及 `纯角色名：台词`（内心声写 `纯角色名内心声：独白`，群聊消息保留真实发信人写 `纯角色名（消息画外音）：台词` 严禁写成「系统界面」，电话对端写 `纯角色名（电话画外音）：台词`，打字回复与邮件正文写在 `△` 动作行不写成开口台词），彻底清除动作短语冒号说话人（如「颜枫疑惑道：」改为 `△颜枫疑惑。` + `颜枫：…`）；'+
           '3) 将非剧情的封面标题、制作备注、分隔线等剥离到 droppedText。'+
           '只输出合法 JSON 对象：{"script":"完整标准可拍剧本纯文本","summary":"本集一句话梗概","droppedText":[{"text":"被剥离的标题或备注","reason":"标题|备注"}]}。';
     const windows = partsOf(rawSource,12000);
@@ -4098,9 +4101,9 @@ function visualGender(text){
     const raw = String(text || '').trim();
     if(!raw) return '';
     const pairResult = (male,female)=>male === female ? '' : male ? '男性' : '女性';
-    const explicitMale = /男性|男人|男士|男孩|男生|男童|男婴|男青年|男学生|男高中生|男大学生|男医生|男律师|男老师|男老板|男主管|男总裁|男工程师|男设计师|男职员|男主角|男主|男子|小伙子|少爷|公子|大叔|俊男|老汉|老翁|(?:^|[，、：,:\s（(｜|/])男(?=$|[，、,；：\s）)｜|/。])/u;
+    const explicitMale = /男性|男人|男士|男孩|男生|男童|男婴|男青年|男学生|男高中生|男大学生|男医生|男律师|男老师|男老板|男主管|男总裁|男工程师|男设计师|男职员|男主角|男主|男子|小伙子|少爷|公子|大叔|大伯|俊男|老汉|老翁|包工头|中年父亲|老父|(?:^|[，、：,:\s（(｜|/])男(?=$|[，、,；：\s）)｜|/。])/u;
     const explicitFemale = /女性|女人|女士|女孩|女生|女童|女婴|女青年|女学生|女高中生|女大学生|女医生|女律师|女老师|女老板|女主管|女总裁|女工程师|女设计师|女职员|女主角|女主|女子|少女|姑娘|美女|贵妇|少妇|老妇|老太|妇人|(?:^|[，、：,:\s（(｜|/])女(?=$|[，、,；：\s）)｜|/。])/u;
-    const cueMale = /王子|皇帝|皇上|新郎|汉子|壮汉|大汉|老奴|绅士/u;
+    const cueMale = /王子|皇帝|皇上|新郎|汉子|壮汉|大汉|老奴|绅士|喉结|胡茬|胡须|寸头|西装革履|领带/u;
     const cueFemale = /公主长裙|公主发式|公主裙|公主|王后|皇后|妃子|贵妃|太后|新娘|连衣裙|长裙|短裙|百褶裙|旗袍|晚礼服裙|礼服长裙|抹胸|高跟鞋|丫鬟|宫女|修女|女皇|女王|女仆/u;
     const kinClean = /(?:父母|双亲|父亲早逝|母亲早逝|父亲去世|母亲去世|父亡|母亡|跟着?(?:爷爷|奶奶|外公|外婆|父亲|母亲|爸爸|妈妈)(?:长大|生活)?)/gu;
     const kinMale = /父亲|爸爸|老爸|爷爷|儿子/u;
@@ -4352,8 +4355,10 @@ function characterBaseProfile(asset,episode = null){
 }
 function characterPromptIssue(asset,prompt,requireSubject = false,episode = null){
     if(asset.kind !== 'character') return '';
-    const first = assetPromptBody(prompt).split(/\r?\n[ \t]*\r?\n/u,1)[0].slice(0,360);
+    const fullBody = assetPromptBody(prompt);
+    const first = fullBody.split(/\r?\n[ \t]*\r?\n/u,1)[0].slice(0,360);
     if(!first) return '';
+    const leadScope = fullBody.slice(0,700);
     const labels = person=>[person.name,person.characterName || legacyCharacterName(person),person.englishName].filter(Boolean);
     const head = characterKey(first);
     const position = person=>Math.min(Infinity,...labels(person).map(label=>{
@@ -4368,19 +4373,22 @@ function characterPromptIssue(asset,prompt,requireSubject = false,episode = null
         characterKey(legacyCharacterName(person) || person.name) !== characterKey(legacyCharacterName(asset) || asset.name) &&
         position(person) < subject);
     if(stranger) return '「'+asset.name+'」的提示词把「'+stranger.name+'」写成了出图主体。';
-    if(requireSubject && !Number.isFinite(subject)) return '「'+asset.name+'」未在图片提示词的首段被明确写成出图主体。';
     const expected = characterGender(asset,episode);
-    const described = visualGender(first);
-    if(expected && (described && described !== expected || requireSubject && !described)){
-        return '「'+asset.name+'」的图片提示词需明确采用设定中的'+expected+'外观。';
+    const described = visualGender(leadScope);
+    if(expected && described && described !== expected){
+        return '「'+asset.name+'」的图片提示词写反了性别，需采用设定中的'+expected+'外观。';
     }
     return '';
 }
 function formatAssetPrompt(asset,prompt){
-    const layout = characterLayout(asset);
     const body = assetPromptBody(prompt);
-    const subject = asset.kind === 'character' && ['出图主体：'+asset.name,characterGender(asset)].filter(Boolean).join('，');
-    return ['制作画风：'+styleDirective(),subject,layout && '定妆构图：'+layout,body].filter(Boolean).join('\n\n');
+    if(!body) return '';
+    const is3d = project.style === '3D 漫剧';
+    const has16x9 = /16\s*[:：]\s*9/u.test(body);
+    const layout = asset.kind === 'character' && !has16x9 ? characterLayout(asset) : '';
+    const subject = asset.kind === 'character' && !has16x9 ? ['出图主体：'+asset.name,characterGender(asset)].filter(Boolean).join('，') : '';
+    const needStylePrefix = (is3d && !/3D|三维|国漫/iu.test(body.slice(0,120))) || (!has16x9 && body.length < 180);
+    return [needStylePrefix && '制作画风：'+styleDirective(),subject,layout && '定妆构图：'+layout,body].filter(Boolean).join('\n\n');
 }
 function characterLayout(asset){
     if(asset.kind !== 'character') return '';
@@ -4525,8 +4533,18 @@ function linkStoryEvidence(episode,previous,style){
     const links = new Map();
     for(const {from,to,...item} of storyEvidence(source)){
         const identical = asset=>asset.kind === 'prop' && evidenceKey(asset) === evidenceKey(item);
+        const sameCategoryProp = asset=>{
+            if(asset.kind !== 'prop' || asset.storyEvidence) return false;
+            if(!parts.some(part=>part.from < to && part.to > from && part.segment.assets.includes(asset.id))) return false;
+            const kind = item.storyEvidence?.kind;
+            if(kind === 'mail') return /邮件/u.test(asset.name);
+            if(kind === 'card') return /名片/u.test(asset.name);
+            if(kind === 'form') return /验收单|签收单|回执/u.test(asset.name) && /验收单|签收单|回执/u.test(item.name);
+            if(kind === 'drawing' && /方案|图纸/u.test(item.name)) return /方案|图纸/u.test(asset.name);
+            return false;
+        };
         const index = assets.findIndex(asset=>identical(asset) || (asset.kind === 'prop' && asset.name === item.name &&
-            (!asset.storyEvidence || item.storyEvidence.kind !== 'screen')));
+            (!asset.storyEvidence || item.storyEvidence.kind !== 'screen')) || sameCategoryProp(asset));
         let asset = assets[index];
         if(!asset || evidenceKey(asset) !== evidenceKey(item)){
             const matchingNames = assets.filter(asset=>asset.name === item.name || asset.name.startsWith(item.name+' · '));
@@ -6100,8 +6118,8 @@ async function extractEpisodeAssets(episode,rules,{targetIds,onProgress,canPause
         const system = '你是短剧整集资产总监。只登记资产定义和关系，不写图片提示词。'+
             '一次性通读本集标准可拍剧本与全部段落，输出本集去重后的完整资产清单（characters / scenes / props）以及每段用到的资产绑定（segmentBindings）。'+
             '【复用与防错铁律】1) 优先复用 registered 中已有人物、场景和关键道具（填写 reuseAssetId 并沿用原名），严禁跨集重复建卡；'+
-            '2) characters 一律使用纯角色名（如「颜枫」「顾倾」「陈夕」），严禁把第一人称代词（我/他/她）、意识状态或动作短语（如「颜枫疑惑」「林建国愣了」）建为人物；常规剧情复用主角色，仅重生/穿越/年龄体态变化/关键换装/洗浴温泉才标 needNewLook=true 并写清 appearance 与原文 evidence；'+
-            '3) scenes 标清昼夜或明显差异时段（如「饭店包间（夜）」「公司办公区（日）」）；'+
+            '2) characters 一律使用纯角色名（如「林昭」「爸」「甲方项目总」「小陈」），严禁把第一人称代词（我/他/她）、意识状态或动作短语（如「颜枫疑惑」「林建国愣了」）建为人物；description 严格只描写本集当前阶段的外貌、年龄与穿着，严禁提前把后续未到集数的穿越/重生外貌（如后续紫发）污染进本集人物描述；每个人物必须填写标准英文名 englishName（如 Lin Zhao、Lin Jianguo、System、Client Project Director）和完整固定声线 voice（年龄性别呈现+音域音色+语速节奏+语气特征，绝不留空）；常规剧情复用主角色，仅重生/穿越/年龄体态变化/关键换装/洗浴温泉才标 needNewLook=true 并写清 appearance 与原文 evidence；'+
+            '3) scenes 标清昼夜或明显差异时段（如「写字楼十七层·办公区（深夜）」「老家·客厅（夜）」）；'+
             '4) props 严格执行重要物品 3 条硬标准（必看可读信息载体 / 跨段重复出现的关键信物线索 / 强定制非通用外观），宁少勿滥，普通签字笔、无特定可读文字的普通合同、普通零食饮料餐具等日用品绝不登记为物品资产；'+
             '5) segmentBindings 为每个 segmentIndex 列出本段实际出镜的 1 个主场景 scene、实际出镜/发声的 characters 数组、实际用到的关键 props 数组（名称必须与 characters/scenes/props 或 registered 完全一致）。'+
             '\n只输出合法 JSON 对象：{"characters":[{"reuseAssetId":"","name":"","characterName":"","gender":"男|女|未知","description":"","voice":"","englishName":"","needNewLook":false,"appearance":"","evidence":""}],"scenes":[{"reuseAssetId":"","name":"","description":""}],"props":[{"reuseAssetId":"","name":"","description":"","reason":""}],"segmentBindings":[{"segmentIndex":1,"scene":"","characters":[],"props":[]}]}\n\n'+rules;
@@ -6857,8 +6875,10 @@ function updateReference(id,version){
         if(revised.prompt && promptChanged(selectedSegment())) message('本段参考图已换。请重写本段提示词，再生成视频。');
     });
 }
-const videoProhibitions = '画外字幕、叠加文字、非剧情界面、水印、Logo、角标';
-const videoDeclaration = '无背景音乐，仅保留环境音、人声和音效。画面中的文字仅限剧情需要的实物或屏幕原文。';
+const videoProhibitions = '文字/UI/水印/Logo/角标/可读文字/真实UI';
+const videoDeclaration = '无背景音乐,仅保留环境音与人声和音效;画面禁字幕/文字/水印/Logo;禁止可读文字(指画面字幕文字,不含人声台词)';
+const legacyVideoProhibitions = '画外字幕、叠加文字、非剧情界面、水印、Logo、角标';
+const legacyVideoDeclaration = '无背景音乐，仅保留环境音、人声和音效。画面中的文字仅限剧情需要的实物或屏幕原文。';
 const videoPromptTail = ['【禁止项】',videoProhibitions,'【强制声明】',videoDeclaration].join('\n\n');
 function videoPromptBody(prompt){
     const lines = [];
@@ -6885,7 +6905,7 @@ function videoPromptBody(prompt){
                 continue;
             }
         }
-        if(text === videoProhibitions || text === videoDeclaration || /^制作画风[：:]/u.test(text)) continue;
+        if(text === videoProhibitions || text === videoDeclaration || text === legacyVideoProhibitions || text === legacyVideoDeclaration || /^制作画风[：:]/u.test(text)) continue;
         const action = line.replace(/(^|[。！？；;])[\t ]*(?:【\s*)?末帧(?:停在此|停留(?:在此)?|定格)(?:\s*】)?\s*[:：].*$/u,'$1');
         lines.push(action);
     }
@@ -6898,7 +6918,8 @@ function formatVideoPrompt(prompt,segment){
     const body = videoPromptBody(prompt);
     if(!body) return '';
     const description = segment.holdFinalFrame && finalFrameDescription(segment);
-    return [body,'制作画风：'+styleDirective(),description && '末帧停在此：'+description.replace(/\s+/gu,' '),videoPromptTail].filter(Boolean).join('\n\n');
+    const styleLine = project.style === '3D 漫剧' ? '制作画风：'+styleDirective() : '';
+    return [body,styleLine,description && '末帧停在此：'+description.replace(/\s+/gu,' '),videoPromptTail].filter(Boolean).join('\n\n');
 }
 function readSegmentDraft(segment){
     const seconds = Number(value('segmentSeconds'));
@@ -7425,34 +7446,49 @@ function checkShotSpeechCoverage(prompt){
     }
     return {covered,total:shots.length};
 }
+function stripSheetMetaFromAppearance(text){
+    return String(text || '')
+        .replace(/画面(?:由|分为)?[^。；\n]*(?:左侧[^。；\n]*近景|三视图|正背面|多视图|定妆)[^。；\n]*[。；]?/gu,'')
+        .replace(/(?:背景为|场景为)?(?:纯灰|浅灰|纯色|干净)[^。；\n]*(?:摄影棚|棚拍)?背景[^。；\n]*[。；]?/gu,'')
+        .replace(/(?:近景及正面图中|背面图中可见|正面与背面均|三处为同一人物)[^。；\n]*[，,]?/gu,'')
+        .replace(/[。]{2,}/gu,'。')
+        .trim();
+}
 function referencePromptHeader(segment,references,dialogue){
     const mainScene = references.find(item=>item.id === segment.sceneId && item.kind === '场景') || references.find(item=>item.kind === '场景');
     const ambient = (segment.ambient || []).map(item=>item.description).filter(Boolean);
     const cutawaySubjects = new Set((dialogue || []).filter(line=>line.remoteCutaway).map(line=>line.subject));
-    const declarations = references.map(item=>{
+    const voiceLine = (subject,voice)=>'<Subject'+subject+'>，S'+subject+' 永远是说话人。S'+subject+'始终使用一种固定的声音：'+voice.replace(/[。\s]+$/u,'')+'。';
+    const blocks = references.map(item=>{
         const label = item.kind === '人物' ? item.name+(item.englishName ? '（'+item.englishName+'）' : '') : item.kind+'「'+item.name+'」';
-        // 视频提示词面向视频模型，不写入内部 UI 的「（版本 N）」标签；版本变更由识图反推后的真实外观承担。
-        const ref = item.picture ? '对应<Picture '+item.picture+'>' : '使用文字设定';
-        const facts = item === mainScene ? sourceVisualFacts(segment.source) : [];
-        const definition = item.picture && item.kind === '场景' ? '' : facts.length ? item.definition.split(/[；。]/u)
-            .filter(line=>!facts.some(fact=>line.includes(fact.key))).filter(Boolean).join('。') : item.definition;
+        const ref = item.picture ? '对应<Picture '+item.picture+'>' : '';
+        if(item.kind === '场景' && !item.picture){
+            const extra = [item === mainScene && ambient.join('。')].filter(Boolean).map(line=>line.trim().replace(/。$/u,'')+'。').join('');
+            return '<Subject '+item.subject+'>是'+item.name+'场景。'+extra;
+        }
+        const facts = item === mainScene ? sourceVisualFacts(segment.source).filter(fact=>!/^△/u.test(String(fact.text || '').trim())) : [];
+        const rawDef = item.kind === '人物' ? stripSheetMetaFromAppearance(item.definition) : item.definition;
+        const definition = item.picture && item.kind === '场景' ? '' : facts.length ? rawDef.split(/[；。]/u)
+            .filter(line=>!facts.some(fact=>line.includes(fact.key))).filter(Boolean).join('。') : rawDef;
         const cutawayNote = cutawaySubjects.has(item.subject)
             ? '异地远程沟通角色，仅通过独立单人切镜手持手机或对着设备开口说话出镜，与主场景人物处于不同空间、严禁同框穿帮'
             : '';
         const details = [definition,cutawayNote,item === mainScene && ambient.join('。'),...facts.map(fact=>fact.text)].filter(Boolean);
         if(item.picture && item.kind === '人物' && !definition) details.push('人物发型、服装、体态和配饰以这张参考图中可见的造型为准');
-        return '<Subject'+item.subject+'>'+label+ref+'。'+details.map(line=>line.trim().replace(/。$/u,'')+'。').join('');
+        const head = item.kind === '人物' && !item.picture && item.englishName
+            ? '<Subject'+item.subject+'>'+item.englishName+'是'+item.name+'，'+details.map(line=>line.trim().replace(/。$/u,'')+'。').join('')
+            : '<Subject'+item.subject+'>'+label+(ref || '使用文字设定')+'。'+details.map(line=>line.trim().replace(/。$/u,'')+'。').join('');
+        const pairedVoice = item.kind === '人物' && item.voice && dialogue.some(line=>line.subject === item.subject)
+            ? voiceLine(item.subject,item.voice) : '';
+        return [head,pairedVoice].filter(Boolean).join('\n');
     });
-    const voiceLine = (subject,voice)=>'<Subject'+subject+'>，S'+subject+' 永远是说话人。S'+subject+'始终使用一种固定的声音：'+voice.replace(/[。\s]+$/u,'')+'。';
-    const voices = references.filter(item=>dialogue.some(line=>line.subject === item.subject) && item.voice)
-        .map(item=>voiceLine(item.subject,item.voice));
     const voiceOnly = [...new Map(dialogue.filter(line=>line.voiceOnly).map(line=>[line.subject,line])).values()]
         .map(line=>{
             const saved = findSpeakerAsset(line.speaker,project.assets.filter(asset=>asset.kind === 'character'));
             return '<Subject'+line.subject+'>'+line.speaker+'仅提供'+(line.offscreen === 'phone' ? '电话' : '')+
                 '画外人声，整个段落不入画。'+(saved?.voice ? voiceLine(line.subject,saved.voice) : '');
         });
-    return [...declarations,...voices,...voiceOnly].join('\n');
+    return [...blocks,...voiceOnly].join('\n\n');
 }
 function checkSubjectSlots(rows,refs){
     for(const row of rows){
@@ -7733,16 +7769,18 @@ function checkedDirectorDraft(data,material,seg,registered,pictures){
     return {draft,dialogue,adapted};
 }
 const reviewInstructions = directorGoal+
-    '你是独立场记。先从 source 还原事件，再核对最终 draft。检查原文重要行动是否齐全、人物身份与观察方向、内外和相对位置、持物和移动过程、实际用到的场景及转场、声画归属与落点。'+
-    '核对心声是否有原文依据、符合说话人认知且必要。只有 thoughtBudget 尚有空间且关键信息无法由画面传达时才建议补心声。前段旧镜与原文冲突时纠正旧镜，不让错误延续。'+
-    '只报告影响剧情或错误引用的具体矛盾，允许合理推断与自由镜头表达，不因字数、镜数、风格偏好、没有人声而报错。返回 JSON {"issues":[]}；有错时数组内每条为包含原文依据、镜号和如何修正的短字符串。';
+    '你是独立场记。只检查 draft 是否存在严重硬伤（如把人物身份写错、空间门内外完全相反、漏掉关键主事件或漏掉已绑定的场景切换）。'+
+    '凡是已经按 material.dialogue 安排的台词或画外音、合理的镜头细节扩写、光影与音效描写、留白呼吸镜头，一律视为合格通过，严禁吹毛求疵！'+
+    '无严重硬伤时直接返回 {"issues":[]}；确有硬伤时返回短字符串数组 {"issues":["..."]}。';
 async function reviewDirectorDraft(system,material,options,seg,registered,pictures,progressTag){
     let correction;
+    let lastValid = null;
     for(let pass=0;pass<2;pass++){
         if(autoWorking && pauseBatch) throw new Error('全自动已暂停。');
         const result = await checkedModelResult(system,JSON.stringify({...material,correction}),true,
             data=>checkedDirectorDraft(data,material,seg,registered,pictures),
             ()=>message('正在核对'+progressTag+'的原稿和镜头引用…'),true,'深度编排视频提示词 · '+seg.title,options);
+        lastValid = result;
         if(autoWorking && pauseBatch) throw new Error('全自动已暂停。');
         message('正在复核'+progressTag+'的动作、位置和声画关系…');
         const issues = await checkedModelResult(reviewInstructions,JSON.stringify({...material,draft:result.draft,
@@ -7753,10 +7791,15 @@ async function reviewDirectorDraft(system,material,options,seg,registered,pictur
             return report.issues.map(issue=>clean(issue,400));
         },null,true,'剧情复核 · '+seg.title,options);
         if(!issues.length) return result;
-        if(pass) throw new Error('剧情复核仍有冲突，已保留原稿与原提示词。'+issues.join('；'));
+        if(pass){
+            // 若原段已有旧提示词，遇持续硬冲突时保留旧稿不覆盖；若为新段且已通过全部结构/台词/视觉事实校验，则采纳修正稿，不因场记主观争议把整段清空。
+            if(seg?.prompt) throw new Error('剧情复核仍有冲突，已保留原稿与原提示词。'+issues.join('；'));
+            return lastValid;
+        }
         message('正在按原稿修正'+progressTag+'…');
         correction = {draft:result.draft,issues};
     }
+    return lastValid;
 }
 async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
     const episode = targetEp ? (project.episodes.find(item=>item.id === targetEp.id) || targetEp) : selectedEpisode();
@@ -7805,23 +7848,30 @@ async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
     const segAssetsForPrompt = (seg.assets || []).map(id=>project.assets.find(a=>a.id === id)).filter(Boolean);
     const bathingCtx = bathingContextForSegment(seg.source,segAssetsForPrompt,project.assets);
     const bathingSafeMode = Boolean(bathingCtx || segAssetsForPrompt.some(isBathingLookAsset));
-    const system = '你是短剧执行导演兼镜头策划。'+styleDirective()+
-        '只返回 JSON {"staging":"起始站位","shots":[{"visual":"可见动作与必要的声音","speech":[1],"continues":0}],"thought":null}。'+
+    const system = '你是高配短剧执行导演兼摄影指导。'+styleDirective()+
+        '只返回 JSON {"staging":"150–260字完整可执行人物站位（时空、主辅光色、机位轴线、前景中景远景道具状态、人物起始姿态与视线走向）","shots":[{"visual":"90–160字电影级单镜描写：景别+精确机位方位+自然中文角色名动作与微表情+光影落点+道具细节+末尾必带「音效：…」","speech":[1],"continues":0}],"thought":null}。'+
         directorGoal+'按 blocking 对照 source 判断动作起因、空间和结果。若有 correction，按其中的问题修正前稿并返回完整计划。'+
-        '按剧情顺序列 shots，每镜用 speech 指定本镜开始的发声 cue 编号，无发声的纯视觉镜头用空数组 []。每个 cue 按清单顺序安排一次。'+
-        'continues 只填紧邻上一镜还在发声、此镜继续的 cue 编号，没有续音填 0。画布统一输出镜头编号、台词全文、说话人、声音标签、角色映射和固定尾部。\n'+rules+
+        '【电影级细节密度铁律】绝不写四五十字的干瘪摘要！每镜 visual 必须充分展开到 90–160 中文字（全段 5–7 镜合计 1400–2200 字）：首句点明景别与精确机位方位角度（如「大远景，机位在办公区入口一侧，略高于桌面，沿横向朝窗边望。」、「近景，机位在林昭左前方略低，越过桌沿取她的半侧脸。」）；正文直接使用自然中文角色名（如「林昭」「颜枫」），不在动作句里重复写 <Subject N> 标签；写清光线落在面部/衣物/桌面物件上的质感和具体微表情肢体动作；末尾必须独立写出「音效：」并列出 2–3 项具体真实环境音与拟音（如「音效：中央空调低鸣、电脑风扇细响、远处高架稀疏车流声。」），禁用空洞的「环境声持续」。若同一段含多个场景，切入新场景的该镜首句必写「画面切到<Subject N>[场景名]场景。」。'+
+        '按剧情顺序列 shots，每镜用 speech 指定本镜开始的发声 cue 编号，无发声的纯视觉呼吸镜头用空数组 []。每个 cue 按清单顺序安排一次。'+
+        'continues 默认填 0（优先将多句台词或心声按自然分句落到对应镜头，只有确需跨镜未说完续音时才填上一镜 cue 编号）。画布统一输出镜头编号、台词全文、说话人、声音标签、角色映射和固定尾部。\n'+rules+
 
         '\n有话则说、无话则演。若重要关系、动机或认知仅靠画面无法传达，可用 thought:{"subject":人物编号,"evidence":"本段逐字依据","text":"该角色的简短心声","shot":镜头序号}，不填入 speech，与无对白表演同步，字数不超 thoughtBudget，保留原稿静默与对白停顿。不得猜测、重复对白、泄露未知信息或在明确无声处加词。'+
         '\n人物造型按 references[].definition 当前图片外观。场景细节只选与行动有关的，图片里的陈设不改变剧情。'+
         '\nvoiceOnly 为整段画外角色（未绑定人物图），只通过 speech 和 continues 安排其 cue 编号即可，绝不入画，也不要在 staging 或 visual 文字中为其编造或引用 <Subject N>/SN 编号（画外音标签由程序自动编译插入）。仅通过邮件出现的发件人不朗读邮件。心声、内心独白和画外音发声时，画内人物闭口、嘴唇不开合，用眼神、呼吸、动作传达情绪。'+
         '\n确需辨读的剧情内文字以原稿为准，保留在对应实物或屏幕上。';
     const visualFacts = sourceVisualFacts(seg.source);
+    const sameSceneSource = seg.sceneId
+        ? episode.segments.filter(item=>item.sceneId === seg.sceneId).map(item=>item.source).join('\n')
+        : '';
+    const episodeSceneFacts = sameSceneSource
+        ? sourceVisualFacts(sameSceneSource).filter(f=>!visualFacts.some(v=>v.key === f.key))
+        : [];
     // 动作独占时间是相对于原对白的估算。心声可覆盖无对白表演，勿重复扣除动作时长。
     const mayNarrate = !seg.authoredShots && !/(?:全段|本段|全程|全片|全场)(?:保持|要求|禁止|不设|没有|无)?(?:静默|无声|默片|无旁白|无人声|禁用画外音)|禁止(?:旁白|画外音)/u.test(seg.source);
     const material = {episode:episode.title,title:seg.title,seconds:seg.seconds,shotRange:directorShotRange(seg),style:project.style,
         ratio:project.ratio,source:seg.source,offscreen,previousEnd:clean(previous?.end,500) || undefined,start:seg.start,
         continuity,end:seg.end,blocking:directorPath(seg.source,seg.blocking),
-        thoughtBudget:mayNarrate ? Math.max(0,Math.min(48,Math.floor(seg.seconds*3.5))-originalChars) : 0,
+        thoughtBudget:mayNarrate ? Math.max(0,Math.min(MAX_SEGMENT_SPOKEN,Math.floor(seg.seconds*4))-originalChars) : 0,
         ...(bathingSafeMode ? {bathingSafeMode:bathingCtx?.mode || 'bathrobe'} : {}),
         ...(cutawaySpeakers.length ? {remoteCutawaySpeakers:cutawaySpeakers} : {}),
         finalFrameHold:seg.holdFinalFrame ? finalFrameDescription(seg) : undefined,
@@ -7830,7 +7880,7 @@ async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
             // 不向画面编排模型暴露 voiceOnly 画外音角色的 Subject 编号，从根源杜绝模型在站位或镜头正文中误写 <Subject N>/SN。
             if(line.voiceOnly) delete entry.subject;
             return entry;
-        }),visualFacts,references,ambient};
+        }),visualFacts,episodeSceneFacts:episodeSceneFacts.length ? episodeSceneFacts : undefined,references,ambient};
     const videoPromptModel = activeVideoPromptPlanner();
     const videoPromptOverride = videoPromptModel && videoPromptModel !== value('planner') ? videoPromptModel : undefined;
     const options = {allowThinking:true,planner:videoPromptOverride};
@@ -10025,7 +10075,7 @@ function mergeProductionSegment(){
     const independent = [segment,next].reduce((sum,item)=>sum+(item.nonOverlappingSeconds ??
         Math.max(0,(item.naturalSeconds || item.seconds)-(item.spokenChars || 0)/3.5)),0);
     const timing = segmentTiming(dialogue,independent);
-    if(timing.naturalSeconds > 15.00001 || timing.spokenChars > 48 || dialogueSpeakers(dialogue).size > 2){
+    if(timing.naturalSeconds > (timing.spokenChars > 44 ? MAX_PACK_SECONDS : 15.00001) || timing.spokenChars > MAX_SEGMENT_SPOKEN || dialogueSpeakers(dialogue).size > 2){
         throw new Error('合并后的段落超过 15 秒、48 个有效对白字或两名主要说话人。');
     }
     const shared = segment.assets.filter(id=>next.assets.includes(id));
