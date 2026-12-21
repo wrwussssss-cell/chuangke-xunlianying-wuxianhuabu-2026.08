@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 DATA_ROOT = HERE / "data" / "drama-c"
-CANVAS_BASE_URL = os.getenv("CANVAS_BASE_URL", "http://127.0.0.1:3000").rstrip("/")
+CANVAS_BASE_URL = os.getenv("CANVAS_BASE_URL", f"http://127.0.0.1:{os.getenv('PORT', '3000')}").rstrip("/")
 BASE_A_URL = os.getenv("DRAMA_BASE_A_URL", "http://127.0.0.1:3010").rstrip("/")
 BASE_B_URL = os.getenv("DRAMA_BASE_B_URL", "http://127.0.0.1:3011").rstrip("/")
 LOCK = threading.RLock()

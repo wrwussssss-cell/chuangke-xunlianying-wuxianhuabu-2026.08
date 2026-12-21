@@ -3824,7 +3824,7 @@ let providerRevision = '';
 function showProviderRecovery(expired, text){
     const login = document.getElementById('providerLogin');
     const oldEntry = location.hostname === '198.18.0.1' && location.port === '3000';
-    login.href = oldEntry ? 'http://localhost:3000/' : '/';
+    login.href = oldEntry ? 'http://localhost:43000/' : '/';
     login.hidden = !expired && !oldEntry;
     login.textContent = oldEntry ? '打开本机画布' : '重新登录';
     document.getElementById('providerLoadMessage').textContent = oldEntry

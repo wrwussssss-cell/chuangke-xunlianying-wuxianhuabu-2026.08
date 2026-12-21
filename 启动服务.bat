@@ -11,7 +11,7 @@ if not exist "%PYEXE%" set "PYEXE=python"
 
 set "LAN_IP=127.0.0.1"
 for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object Status -eq Up | Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object IPAddress -NotLike '169.254.*' | Select-Object -First 1 -ExpandProperty IPAddress"`) do set "LAN_IP=%%I"
-if not defined PORT set "PORT=3001"
+if not defined PORT set "PORT=43001"
 set "APP_URL=http://localhost:%PORT%/"
 set "CANVAS_HEALTH_URL=http://127.0.0.1:%PORT%/api/auth/status"
 set "LAN_URL=http://%LAN_IP%:%PORT%/"
@@ -23,7 +23,7 @@ if errorlevel 11 (
   exit /b 0
 )
 if errorlevel 10 (
-  start "" "%APP_URL%"
+  if not defined CANVAS_KEEP_BROWSER start "" "%APP_URL%"
   exit /b 0
 )
 if errorlevel 1 goto port_conflict
@@ -34,8 +34,9 @@ echo LAN:   %LAN_URL%
 echo Press Ctrl+C to stop.
 echo.
 
-start "" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_DIR%static\desktop\check-canvas-port.ps1" -WaitAndOpen
+if not defined CANVAS_KEEP_BROWSER start "" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_DIR%static\desktop\check-canvas-port.ps1" -WaitAndOpen
 "%PYEXE%" main.py
+if exist "%~dp0_canvas_restarting.tmp" exit /b 0
 
 echo.
 echo Server stopped.

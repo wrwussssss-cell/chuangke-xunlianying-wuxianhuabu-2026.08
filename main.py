@@ -13,6 +13,29 @@ import re
 import random
 import sys
 import subprocess
+
+if __name__ == "__main__" and os.name == "nt":
+    os.environ.setdefault("PORT", "43000" if os.environ.get("CANVAS_INTERNAL") == "1" else "43001")
+
+# Older updaters also start main.py inside a hidden, redirected cmd.
+# Hand off before importing the app so only the visible server loads user data.
+if (__name__ == "__main__" and os.name == "nt"
+        and os.environ.get("CANVAS_RESTART_SERVICE_LOG")
+        and os.environ.get("CANVAS_RESTART_PYTHON")):
+    child_env = os.environ.copy()
+    for key in ("CANVAS_RESTART_SERVICE_LOG", "CANVAS_RESTART_PYTHON", "CANVAS_RESTART_LOG"):
+        child_env.pop(key, None)
+    child_env["CANVAS_KEEP_BROWSER"] = "1"
+    child_env["PYTHONUNBUFFERED"] = "1"
+    root = os.path.dirname(os.path.abspath(__file__))
+    if os.path.isfile(os.path.join(root, "启动服务.bat")):
+        subprocess.Popen(
+            [child_env.get("ComSpec", "cmd.exe"), "/d", "/c", "启动服务.bat", "--keep-browser"],
+            cwd=root, env=child_env, creationflags=subprocess.CREATE_NEW_CONSOLE,
+            close_fds=True,
+        )
+        sys.exit(0)
+
 import time
 import traceback
 import shutil
@@ -86,7 +109,7 @@ CANVAS_USER_CONTEXT = ContextVar("canvas_user_id", default="anonymous")
 CANVAS_USER_COOKIE = "infinite_canvas_user_id"
 
 AUTH_USER_CONTEXT = ContextVar("auth_user_id", default="")
-AUTH_COOKIE = "infinite_canvas_auth_3000" if os.getenv("PORT") == "3000" else "infinite_canvas_auth"
+AUTH_COOKIE = "infinite_canvas_auth_3000" if os.getenv("PORT") in ("3000", "43000") else "infinite_canvas_auth"
 app.state.canvas_auth_cookie = AUTH_COOKIE
 AUTH_LOCAL_USERNAME = "local-owner"
 AUTH_PUBLIC_PATHS = {"/", "/auth.html", "/api/auth/status", "/api/auth/register", "/api/auth/login", "/api/auth/logout", "/favicon.ico"}
@@ -2593,18 +2616,48 @@ def safe_update_target(path: str) -> str:
         raise ValueError(f"更新路径不安全：{rel}")
     return target
 
+def normalize_windows_launcher(data: bytes) -> bytes:
+    normalized = re.sub(rb"\r*\n|\r+", b"\r\n", data.removeprefix(b"\xef\xbb\xbf"))
+    lines = normalized.split(b"\r\n")
+    for index, line in enumerate(lines):
+        if line in (b'if not defined PORT set "PORT=3000"', b'set "PORT=3000"'):
+            lines[index] = b'if not defined PORT set "PORT=43000"'
+        elif line in (b'if not defined PORT set "PORT=3001"', b'set "PORT=3001"'):
+            lines[index] = b'if not defined PORT set "PORT=43001"'
+    return b"\r\n".join(lines).replace(
+        b'set "APP_URL=http://198.18.0.1:%PORT%/"',
+        b'set "APP_URL=http://localhost:%PORT%/"',
+    )
+
+
+def migrate_installed_windows_launcher() -> None:
+    # A prior updater may preserve the internal launcher when installing this release.
+    launcher = Path(BASE_DIR) / "启动服务.bat"
+    if not launcher.is_file():
+        return
+    original = launcher.read_bytes()
+    updated = normalize_windows_launcher(original)
+    if updated == original:
+        return
+    backup = Path(DATA_DIR) / "launcher_backups" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup.mkdir(parents=True)
+    (backup / launcher.name).write_bytes(original)
+    with tempfile.NamedTemporaryFile(dir=launcher.parent, delete=False) as incoming:
+        incoming.write(updated)
+    try:
+        os.replace(incoming.name, launcher)
+    finally:
+        Path(incoming.name).unlink(missing_ok=True)
+
+
 def replace_updated_root_file(temporary_path: str, target: str) -> None:
-    # cmd.exe expects UTF-8 without a BOM and standard Windows line endings.
     if os.name == "nt" and target.lower().endswith(".bat"):
         with open(temporary_path, "r+b") as file:
             original = file.read()
-            normalized = re.sub(rb"\r*\n|\r+", b"\r\n", original.removeprefix(b"\xef\xbb\xbf"))
-            # Migrate historical internal backups on update and rollback.
-            if os.path.basename(target) == "启动服务.bat" and b'if not defined PORT set "PORT=3000"' in normalized:
-                normalized = normalized.replace(
-                    b'set "APP_URL=http://198.18.0.1:%PORT%/"',
-                    b'set "APP_URL=http://localhost:%PORT%/"',
-                )
+            if os.path.basename(target) == "启动服务.bat":
+                normalized = normalize_windows_launcher(original)
+            else:
+                normalized = re.sub(rb"\r*\n|\r+", b"\r\n", original.removeprefix(b"\xef\xbb\xbf"))
             if normalized != original:
                 file.seek(0)
                 file.write(normalized)
@@ -2645,9 +2698,11 @@ def schedule_self_restart(delay_seconds: int = 3) -> bool:
                 "echo [%date% %time%] restart scheduled >> \"%CANVAS_RESTART_LOG%\"\r\n"
                 f"powershell -NoProfile -Command \"Start-Sleep -Seconds {delay}\"\r\n"
                 "echo [%date% %time%] stopping old process >> \"%CANVAS_RESTART_LOG%\"\r\n"
+                "type nul > _canvas_restarting.tmp\r\n"
                 f"taskkill /F /PID {pid} >> \"%CANVAS_RESTART_LOG%\" 2>&1\r\n"
-                "if errorlevel 1 exit /b 1\r\n"
+                "if errorlevel 1 (del _canvas_restarting.tmp & exit /b 1)\r\n"
                 "powershell -NoProfile -Command \"Start-Sleep -Seconds 1\"\r\n"
+                "del _canvas_restarting.tmp\r\n"
                 "echo [%date% %time%] starting Canvas service >> \"%CANVAS_RESTART_LOG%\"\r\n"
                 "\"%CANVAS_RESTART_PYTHON%\" -u main.py >> \"%CANVAS_RESTART_SERVICE_LOG%\" 2>&1\r\n"
                 "del \"%~f0\"\r\n"
@@ -2982,7 +3037,8 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
         if os.name == "nt":
             launcher_name = "启动服务.bat"
             local_launcher = Path(BASE_DIR) / launcher_name
-            if local_launcher.is_file() and b'if not defined PORT set "PORT=3000"' in local_launcher.read_bytes():
+            if (local_launcher.is_file() and
+                b'if not defined PORT set "PORT=43000"' in normalize_windows_launcher(local_launcher.read_bytes())):
                 for rel in (launcher_name, "static/desktop/check-canvas-port.ps1"):
                     original = Path(BASE_DIR) / rel
                     if original.is_file():
@@ -22643,6 +22699,11 @@ mount_drama(app, AUTH_USER_CONTEXT, lambda provider_id: bool(
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        try:
+            migrate_installed_windows_launcher()
+        except OSError:
+            logging.exception("Could not migrate the Windows launcher")
     import uvicorn
     # 关闭服务端协议级 WebSocket ping：部分客户端（如 PS UXP 面板）不会自动回 pong，
     # 默认 20s ping/20s 超时会把这些连接每隔一会儿就踢掉造成"频繁断连"。

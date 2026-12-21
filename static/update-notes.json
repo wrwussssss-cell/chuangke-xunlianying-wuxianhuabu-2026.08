@@ -1,21 +1,35 @@
 {
-  "version": "2026.12.21.1",
-  "updated_at": "2026-12-21T15:48:10+08:00",
+  "version": "2026.12.21.3",
+  "updated_at": "2026-12-21T20:46:36+08:00",
   "items": [
     {
       "type": "fix",
-      "text": "短剧按片段时长安排镜头，保留原稿指定的分镜和拍法。修复连续移动时漏场景、人物站位颠倒及关键心声遗漏，编排后按原稿复核，发现冲突时自动修正一次。"
+      "text": "Windows 默认入口迁移到内部版 localhost:43000、外部版 localhost:43001，避开常见动态端口段。占用时在启动窗口显示端口占用进程。"
     },
     {
       "type": "fix",
-      "text": "本地 ComfyUI 视频可选分辨率、采样步数、主模型和双 LoRA。恢复 H3 低显存节点，提交视频前清理显存缓存，调整 3D 人物二视图的面部构图。"
-    },
-    {
-      "type": "fix",
-      "text": "适用于 Windows 和 Apple Silicon Mac。更新后请重启画布服务并刷新网页。使用本地 H3 低显存工作流时，请确认 ComfyUI 已安装 MiniMaxLowVRAMAttention 和 MiniMaxChunkFeedForward 节点。"
+      "text": "从旧版在线更新后，当前页面可继续用原地址查看结果。保存工作后关闭服务窗口，再双击启动脚本进入新地址。原账号、服务端项目和 API 配置继续可用。"
     }
   ],
   "history": [
+    {
+      "version": "2026.12.21.1",
+      "updated_at": "2026-12-21T15:48:10+08:00",
+      "items": [
+        {
+          "type": "fix",
+          "text": "短剧按片段时长安排镜头，保留原稿指定的分镜和拍法。修复连续移动时漏场景、人物站位颠倒及关键心声遗漏，编排后按原稿复核，发现冲突时自动修正一次。"
+        },
+        {
+          "type": "fix",
+          "text": "本地 ComfyUI 视频可选分辨率、采样步数、主模型和双 LoRA。恢复 H3 低显存节点，提交视频前清理显存缓存，调整 3D 人物二视图的面部构图。"
+        },
+        {
+          "type": "fix",
+          "text": "适用于 Windows 和 Apple Silicon Mac。更新后请重启画布服务并刷新网页。使用本地 H3 低显存工作流时，请确认 ComfyUI 已安装 MiniMaxLowVRAMAttention 和 MiniMaxChunkFeedForward 节点。"
+        }
+      ]
+    },
     {
       "version": "2026.12.17.2",
       "updated_at": "2026-12-17T19:09:18+08:00",
