@@ -7,7 +7,22 @@ $launcher = $env:CANVAS_LAUNCHER
 function Get-CanvasPortState {
     $owners = @(Get-NetTCPConnection -LocalPort ([int]$env:PORT) -State Listen -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty OwningProcess -Unique)
-    if ($owners.Count -eq 0) { return 'Free' }
+    if ($owners.Count -eq 0) {
+        # A TCP socket can reserve the service port before it listens.
+        if (!$WaitAndOpen) {
+            $boundOwners = @(Get-NetTCPConnection -LocalPort ([int]$env:PORT) -State Bound -ErrorAction SilentlyContinue |
+                Where-Object OwningProcess -gt 0 | Select-Object -ExpandProperty OwningProcess -Unique)
+            if ($boundOwners.Count -gt 0) {
+                foreach ($ownerId in $boundOwners) {
+                    $process = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+                    $name = if ($process) { $process.ProcessName } else { 'unknown' }
+                    Write-Host ("TCP {0} is bound by {1} (PID {2}) without a listener." -f $env:PORT, $name, $ownerId)
+                }
+                return 'Busy'
+            }
+        }
+        return 'Free'
+    }
     if ($owners.Count -ne 1) { return 'Busy' }
 
     $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($owners[0])"
