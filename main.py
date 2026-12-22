@@ -2836,6 +2836,24 @@ def validate_staged_update(staging_root: str, root_files: List[str], static_file
                 or any(b"/api/h3-writer/" + route not in main_source for route in (b"projects", b"plan", b"write", b"canvas"))
                 or b"h3-prompt-writer.html" not in (staged / "index.html").read_bytes()):
             raise RuntimeError("此更新包缺少 H3 视频提示词工作台，已保留当前版本。请使用包含工作台的更新包。")
+    studio_html = Path(staging_root) / "static/drama-studio.html"
+    if studio_html.is_file() and b"/static/js/drama-engine/" in studio_html.read_bytes():
+        required = (
+            "static/js/drama-studio.js",
+            "static/js/drama-engine/engine-script.js",
+            "static/js/drama-engine/engine-plan.js",
+            "static/js/drama-engine/engine-asset-prompt.js",
+            "static/js/drama-engine/engine-video-prompt.js",
+            "static/drama-prompts/01-剧本整理.md",
+            "static/drama-prompts/02-拆段与资产.md",
+            "static/drama-prompts/03-图片提示词-真人.md",
+            "static/drama-prompts/03-图片提示词-3D.md",
+            "static/drama-prompts/04-视频提示词.md",
+        )
+        for rel in required:
+            target = Path(staging_root) / rel
+            if rel not in static_files or not target.is_file() or not target.stat().st_size:
+                raise RuntimeError(f"更新缺少短剧工作台文件：{rel}")
     if b"from drama_integration import mount" in main_source:
         for rel in sorted(UPDATE_DRAMA_RUNTIME_FILES):
             bundled = os.path.join(staging_root, "static", RELEASE_RUNTIME_FOLDER, *rel.split("/"))
@@ -14194,16 +14212,30 @@ async def upload_comfyui_base64(payload: Base64UploadRequest):
     _, ext = _local_upload_kind_ext(payload.name or "", ct or "image/png")
     filename = f"dx_{uuid.uuid4().hex[:12]}{ext or '.png'}"
     comfy_name = None
-    for addr in COMFYUI_INSTANCES:
-        try:
-            resp = requests.post(f"http://{addr}/upload/image",
-                                 files={'image': (filename, content, ct or 'image/png')}, timeout=10)
-            if resp.status_code == 200:
-                comfy_name = resp.json().get("name", filename)
-        except Exception as exc:
-            print(f"ComfyUI base64 upload error for {addr}: {exc}")
+    errors = []
+    with requests.Session() as session:
+        session.trust_env = False
+        for addr in COMFYUI_INSTANCES:
+            try:
+                resp = session.post(
+                    f"http://{addr}/upload/image",
+                    files={'image': (filename, content, ct or 'image/png')},
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    comfy_name = resp.json().get("name", filename)
+                    break
+                errors.append(f"{addr} 返回 HTTP {resp.status_code}")
+            except Exception as exc:
+                print(f"ComfyUI base64 upload error for {addr}: {exc}")
+                errors.append(f"{addr} ({type(exc).__name__})")
     if not comfy_name:
-        raise HTTPException(status_code=502, detail="上传到 ComfyUI 失败")
+        addrs = ", ".join(COMFYUI_INSTANCES) or "127.0.0.1:8188"
+        err_hint = "；".join(errors) if errors else "连接无响应"
+        raise HTTPException(
+            status_code=502,
+            detail=f"无法连接 ComfyUI 上传参考图（当前配置地址：{addrs}；{err_hint}）。请先启动 ComfyUI，或在「视频线路」填写正确的局域网 ComfyUI 地址，或切换为外部 API 视频线路（如晨羽/T8）。",
+        )
     return {"name": comfy_name}
 
 def _local_upload_kind_ext(filename, content_type):

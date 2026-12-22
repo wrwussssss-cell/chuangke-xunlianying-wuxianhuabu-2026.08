@@ -895,7 +895,10 @@ class GenerationEngine:
             data_url, mime = await self._ref_data_url(client, ref)
             up = await client.post(f"{CANVAS_BASE_URL}/api/comfyui/upload-base64",
                                    json={"data": data_url, "content_type": mime, "name": f"ref_{i + 1}"})
-            up.raise_for_status()
+            if up.status_code >= 400:
+                err_body = self._json_or_empty(up)
+                detail = str(err_body.get("detail") or err_body.get("message") or f"上传参考图到 ComfyUI 失败（HTTP {up.status_code}），请检查 ComfyUI 服务是否已启动或切换视频线路。")
+                raise ApiError("COMFYUI_UNREACHABLE", detail, status=up.status_code)
             parsed_up = up.json()
             up_body = parsed_up if isinstance(parsed_up, dict) else {}
             ref_names.append(str(up_body.get("name") or up_body.get("filename") or ""))
