@@ -116,7 +116,7 @@ audio{max-width:100%;width:100%}.detail-panel #removeVoice{justify-self:start}
 .segment-prompting-badge{position:absolute;top:5px;right:6px;z-index:2;padding:1px 6px;border-radius:999px;background:rgba(56,189,248,.92);color:#04131f;font-size:10px;font-weight:700;letter-spacing:.2px;pointer-events:none}
 @keyframes segment-prompt-pulse{from{box-shadow:0 0 0 2px rgba(56,189,248,.35),inset 0 0 0 1px rgba(125,211,252,.45)}to{box-shadow:0 0 0 3px rgba(56,189,248,.8),inset 0 0 0 1px rgba(186,230,253,.95)}}
 #segmentList .row[data-state="failed"] small{color:#ffb6a8}
-#expandedText textarea{min-height:50vh}#newAssetSegments label{display:flex;align-items:center;gap:7px}#newAssetSegments input{width:auto}
+#expandedText{width:min(960px,calc(100% - 22px))}#expandedText textarea{height:57vh;min-height:180px}#expandedError:empty{display:none}#newAssetSegments label{display:flex;align-items:center;gap:7px}#newAssetSegments input{width:auto}
 #newAssetSegments label{align-items:flex-start;padding:6px 8px;border:1px solid transparent;border-radius:8px}
 #newAssetSegments label.is-open{border-color:var(--accent);background:#302a22}
 #newAssetSegments .segment-pick-body{display:grid;gap:3px;overflow-wrap:anywhere}
@@ -416,7 +416,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
         </div>
         <label>别名 / 同义称呼（逗号分隔，跨集自动归并）<input id="assetAliases" maxlength="300" autocomplete="off" placeholder="如：小满、女主；或 天台、露台 · 夜"></label>
         <div class="asset-prompt-field" id="assetPromptField">
-          <div class="bar"><label for="assetPrompt">图片提示词</label><div class="actions"><button id="cancelAssetPrompt" type="button" hidden>取消</button><button id="editAssetPrompt" type="button">编辑</button><button id="copyAssetPrompt" type="button">一键复制</button></div></div>
+          <div class="bar"><label for="assetPrompt">图片提示词</label><div class="actions"><button id="expandAssetPrompt" type="button" aria-haspopup="dialog">放大</button><button id="cancelAssetPrompt" type="button" hidden>取消</button><button id="editAssetPrompt" type="button">编辑</button><button id="copyAssetPrompt" type="button">一键复制</button></div></div>
           <textarea id="assetPrompt" maxlength="6000" aria-describedby="assetPromptNote" readonly></textarea>
         </div>
         <small id="assetPromptNote" hidden></small>
@@ -619,9 +619,10 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   <p id="deleteEpisodesWarn" class="muted" style="color:#ff8f8f" hidden></p>
   <div class="actions"><button data-close-dialog="deleteEpisodesDialog" type="button">取消</button><button id="confirmDeleteEpisodes" class="primary" type="button" disabled>确认删除所选</button></div>
 </div></dialog>
-<dialog id="expandedText"><div class="stack">
+<dialog id="expandedText" aria-labelledby="expandedTitle"><div class="stack">
   <div class="bar"><h2 id="expandedTitle"></h2><button data-close-dialog="expandedText" type="button">关闭</button></div>
   <label class="screen-reader" for="expandedBody">内容</label><textarea id="expandedBody"></textarea>
+  <small id="expandedError" role="alert"></small>
   <button id="applyExpanded" class="primary" type="button">应用编辑</button>
 </div></dialog>
 <dialog id="workflows"><div class="stack">
@@ -733,5 +734,5 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <script src="/static/js/drama-engine/engine-plan.js?v=2026.12.22.12"></script>
 <script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.22.12"></script>
 <script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.22.12"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.22.12"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.22-asset-prompt"></script>
 </body></html>

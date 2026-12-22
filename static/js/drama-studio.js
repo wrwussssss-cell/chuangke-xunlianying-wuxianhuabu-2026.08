@@ -67,7 +67,7 @@ function withVideoLimit(settings,provider,count){
     return {...settings,videoLimits:{...settings.videoLimits,[provider]:videoLimit(provider,count)}};
 }
 const CHENYU_REFERENCE_LIMIT = 8;
-let assetKind = 'all', segmentFilter = 'all', expandedControl = null;
+let assetKind = 'all', segmentFilter = 'all', applyExpandedText = null;
 let promptEditing = '', segmentView = 'strip', scriptView = 'original';
 let assetPromptEditing = '', assetCopyTimer = null, pendingSegmentRefTarget = null;
 const pickedSegments = new Set();
@@ -2070,6 +2070,7 @@ function applyAssetPromptLock(canEdit,asset = selectedAsset()){
     const editing = Boolean(asset && assetPromptEditing === asset.id);
     $('assetPrompt').readOnly = !editing || !canEdit;
     $('assetPromptField').classList.toggle('is-editing',editing);
+    $('expandAssetPrompt').disabled = !asset;
     $('editAssetPrompt').disabled = !canEdit || !asset;
     set('editAssetPrompt',editing ? '保存' : '编辑');
     $('cancelAssetPrompt').hidden = !editing;
@@ -2077,15 +2078,18 @@ function applyAssetPromptLock(canEdit,asset = selectedAsset()){
     $('copyAssetPrompt').hidden = editing;
     $('copyAssetPrompt').disabled = !asset || !value('assetPrompt').trim();
 }
+function assetPromptFields(asset,text){
+    const prompt = text.trim();
+    return {prompt,
+        promptSource:prompt === asset.prompt ? asset.promptSource : undefined,
+        promptStyle:prompt === asset.prompt ? asset.promptStyle : project.style};
+}
 function assetDraft(asset = selectedAsset()){
-    const prompt = value('assetPrompt').trim();
     const name = value('assetName').trim();
     const gender = asset.kind === 'character' && $('assetGender') ? normalizeAssetGender($('assetGender').value) : (asset.gender || '');
     const entityType = asset.kind === 'character' && $('assetEntityType') ? normalizeAssetEntityType($('assetEntityType').value) : (asset.entityType || 'physical');
     const aliases = $('assetAliases') ? normalizeAssetAliases($('assetAliases').value,name) : (asset.aliases || []);
-    return {...asset,name,description:value('assetDescription').trim(),prompt,
-        promptSource:prompt === asset.prompt ? asset.promptSource : undefined,
-        promptStyle:prompt !== asset.prompt ? project.style : asset.promptStyle,
+    return {...asset,name,description:value('assetDescription').trim(),...assetPromptFields(asset,value('assetPrompt')),
         ...(asset.kind === 'character' ? {gender:gender || undefined,entityType:entityType === 'voice_only' ? 'voice_only' : undefined} : {}),
         aliases:aliases.length ? aliases : undefined,
         englishName:asset.kind === 'character' ? value('assetEnglishName').trim() : '',
@@ -3956,13 +3960,41 @@ async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
         if(stage === 'segments') renderSegments();
     }
 }
-function expandText(title,control,source){
-    expandedControl = control;
+function expandText(title,source,apply = null,{maxLength,action = '应用编辑'} = {}){
+    const body = $('expandedBody');
+    applyExpandedText = apply;
     set('expandedTitle',title);
-    $('expandedBody').value = source;
-    $('expandedBody').readOnly = !control || !assetsApproved() || control.readOnly;
-    $('applyExpanded').hidden = $('expandedBody').readOnly;
+    set('expandedError','');
+    body.value = source;
+    body.readOnly = !apply;
+    if(maxLength >= 0) body.maxLength = maxLength;
+    else body.removeAttribute('maxlength');
+    $('applyExpanded').hidden = !apply;
+    set('applyExpanded',action);
     $('expandedText').showModal();
+    body.focus();
+    body.setSelectionRange(0,0);
+    body.scrollTop = 0;
+}
+
+function expandAssetPrompt(){
+    const asset = selectedAsset();
+    if(!asset) return;
+    const projectId = project.id;
+    const field = $('assetPrompt');
+    const apply = busy || !scriptApproved() ? null : text=>{
+        const current = project?.id === projectId && selectedAsset();
+        if(busy || !current || current.id !== asset.id || !scriptApproved() || current.prompt !== asset.prompt){
+            throw new Error('当前资产或提示词已更新，请关闭后重新打开。');
+        }
+        const fields = assetPromptFields(current,text);
+        if(fields.prompt !== (current.prompt || '')) withAsset({...current,...fields});
+        field.value = fields.prompt;
+        assetPromptEditing = '';
+        refreshActions();
+        message('图片提示词已保存。'+(assetUse(current.id).videos ? '关联段落可在「内容已改」筛选中查看。' : ''));
+    };
+    expandText('图片提示词 · '+asset.name,field.value,apply,{maxLength:field.maxLength,action:'保存图片提示词'});
 }
 
 const mapFields = [['prompt','正向提示词'],['negative','负向提示词'],['seconds','时长（秒）'],['frames','时长（帧）'],['fps','帧率'],
@@ -8174,7 +8206,7 @@ function wire(){
             set('newEpisodeError',error.message || '保存分集失败。');
         }
     });
-    $('expandOriginal').addEventListener('click',()=>expandText('剧本原文',null,value('source')));
+    $('expandOriginal').addEventListener('click',()=>expandText('剧本原文',value('source')));
     $('previewAssetImage').addEventListener('click',()=>{
         const asset = selectedAsset();
         const image = activeVersion(asset);
@@ -8295,6 +8327,7 @@ function wire(){
             message('已选中图片提示词，按 Ctrl+C 复制。');
         }
     });
+    $('expandAssetPrompt').addEventListener('click',expandAssetPrompt);
     $('editAssetPrompt').addEventListener('click',()=>{
         const asset = selectedAsset();
         if(busy || !asset || !scriptApproved()) return;
@@ -8459,11 +8492,27 @@ function wire(){
     for(const item of document.querySelectorAll('[data-close-dialog]')){
         item.addEventListener('click',()=>$(item.dataset.closeDialog).close());
     }
-    $('expandPrompt').addEventListener('click',()=>expandText('视频提示词',$('videoPrompt'),value('videoPrompt')));
-    $('expandSource').addEventListener('click',()=>expandText('本段剧本片段',null,selectedSegment().source));
+    $('expandPrompt').addEventListener('click',()=>{
+        const field = $('videoPrompt');
+        const apply = assetsApproved() && !field.readOnly ? text=>{ field.value = text; refreshActions(); } : null;
+        expandText('视频提示词',field.value,apply,{maxLength:field.maxLength});
+    });
+    $('expandSource').addEventListener('click',()=>expandText('本段剧本片段',selectedSegment().source));
+    $('expandedText').addEventListener('close',()=>{ applyExpandedText = null; });
+    $('expandedBody').addEventListener('keydown',event=>{
+        if(event.key === 'Enter' && (event.ctrlKey || event.metaKey) && applyExpandedText){
+            event.preventDefault();
+            $('applyExpanded').click();
+        }
+    });
     $('applyExpanded').addEventListener('click',()=>{
-        if(expandedControl){ expandedControl.value = value('expandedBody'); refreshActions(); }
-        $('expandedText').close();
+        if(!applyExpandedText) return;
+        try {
+            applyExpandedText(value('expandedBody'));
+            $('expandedText').close();
+        } catch(error){
+            set('expandedError',error.message);
+        }
     });
     for(const [id,offset] of [['prevSegment',-1],['nextSegment',1]]){
         $(id).addEventListener('click',()=>{
