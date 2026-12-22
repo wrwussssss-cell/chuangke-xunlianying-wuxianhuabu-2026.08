@@ -3960,7 +3960,7 @@ async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
         if(stage === 'segments') renderSegments();
     }
 }
-function expandText(title,source,apply = null,{maxLength,action = '应用编辑'} = {}){
+function expandText(title,source,apply = null,{maxLength,action = '应用编辑',wide = false} = {}){
     const body = $('expandedBody');
     applyExpandedText = apply;
     set('expandedTitle',title);
@@ -3971,7 +3971,9 @@ function expandText(title,source,apply = null,{maxLength,action = '应用编辑'
     else body.removeAttribute('maxlength');
     $('applyExpanded').hidden = !apply;
     set('applyExpanded',action);
-    $('expandedText').showModal();
+    const dialog = $('expandedText');
+    dialog.classList.toggle('is-wide',wide);
+    dialog.showModal();
     body.focus();
     body.setSelectionRange(0,0);
     body.scrollTop = 0;
@@ -8495,7 +8497,7 @@ function wire(){
     $('expandPrompt').addEventListener('click',()=>{
         const field = $('videoPrompt');
         const apply = assetsApproved() && !field.readOnly ? text=>{ field.value = text; refreshActions(); } : null;
-        expandText('视频提示词',field.value,apply,{maxLength:field.maxLength});
+        expandText('视频提示词',field.value,apply,{maxLength:field.maxLength,wide:true});
     });
     $('expandSource').addEventListener('click',()=>expandText('本段剧本片段',selectedSegment().source));
     $('expandedText').addEventListener('close',()=>{ applyExpandedText = null; });
