@@ -1032,8 +1032,9 @@ class GenerationEngine:
         task.add_done_callback(clear)
 
     async def _poll_real(self, job_id: str, url: str) -> None:
-        import httpx
-        for _ in range(450):
+        remaining_polls = 450
+        while remaining_polls:
+            remaining_polls -= 1
             await asyncio.sleep(2)
             try:
                 async with canvas_client(timeout=20) as client:
@@ -1055,7 +1056,13 @@ class GenerationEngine:
                 live = self.jobs.get(job_id)
                 if not live or live["status"] in TERMINAL:
                     return
-                is_comfy = str((live.get("route") or {}).get("providerKind") or "").lower() == "comfyui"
+                route = live.get("route") or {}
+                is_comfy = str(route.get("providerKind") or "").lower() == "comfyui"
+                if status_code == 200 and state in ("queued", "running") and (
+                    is_comfy or is_tela_video(live["purpose"], route)
+                ):
+                    # Verified local tasks can legitimately wait for the shared GPU slot.
+                    remaining_polls = 450
                 self._record_progress(live, body)
                 if status_code == 404 and is_comfy:
                     live["status"] = "failed"

@@ -308,6 +308,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 .delivery-fallback{border:1px solid var(--line);border-radius:9px;padding:8px 10px;background:#131820}
 .delivery-fallback summary{cursor:pointer;color:var(--muted);font-size:12px}
 .delivery-fallback .stack{margin-top:8px}
+#telaFrameSize{display:block;padding:8px 0;color:var(--text);font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body>
@@ -675,8 +676,8 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div id="telaGeneration" class="stack" hidden>
   <div class="config">
     <label>Tela 模式<select id="telaModel"><option value="tela-fl2va-turbo8">FL2VA 8步 Turbo（已验证基线 · 文生视频+音频）</option><option value="tela-ref2va-int8">Ref2VA 参考图模式（支持最多 8 张参考图+音频）</option></select></label>
-    <label>画面尺寸档位<select id="telaSizeTier"><option value="standard">标准 832×480 / 480×832（推荐 · 速度快）</option><option value="hd">高清 1216×672 / 672×1216（0.8MP）</option><option value="custom">自定义（32 倍数）</option></select></label>
-    <label id="telaCustomSizeField" hidden>自定义宽高（如 832x480）<input id="telaCustomSize" placeholder="832x480"></label>
+    <label>画面像素数（MP）<input id="telaMegapixels" type="number" min="0.5" max="1.5" step="0.01" value="1"></label>
+    <label>成片尺寸（跟随项目）<output id="telaFrameSize" for="telaMegapixels" aria-live="polite"></output></label>
   </div>
   <div class="config">
     <label>主模型（--checkpoint）<select id="telaCheckpoint"></select></label>
@@ -708,6 +709,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <label style="flex:1;min-width:220px">时间表（--knots，留空则按上方步数采样）<input id="telaKnots" placeholder="留空按 --steps；FL2VA 8步 Turbo 可填时间表"></label>
     <div class="actions" style="align-self:end">
       <button id="telaQuickTurbo" type="button" title="自动选中本机 H3 Turbo 加速 LoRA 并将步数设为 8 步">⚡ 一键挂 Turbo 加速</button>
+      <button id="telaQuickPika" type="button" hidden>填入 Pika Flex 6 步</button>
       <button id="telaRefreshModels" type="button">刷新模型列表</button>
     </div>
   </div>
@@ -726,6 +728,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
         <button id="resetTelaBaseline" type="button">恢复 4080 基线预设</button>
       </div>
       <pre id="telaDoctorOutput" hidden></pre>
+      <div class="actions"><button id="installTelaRelease" type="button" hidden>安装 Tela</button><a class="action" href="https://github.com/sfumato-ai/tela/releases/tag/v0.5.26" target="_blank" rel="noopener noreferrer">Tela 官方下载</a></div>
     </div>
   </details>
 </div>
@@ -737,5 +740,5 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <script src="/static/js/drama-engine/engine-plan.js?v=2026.12.22.12"></script>
 <script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.22.12"></script>
 <script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.22.12"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.22.13"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.24.1"></script>
 </body></html>

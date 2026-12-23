@@ -1,4 +1,4 @@
-"""Local Tela CLI v0.5.20 runner for Infinite Canvas short-drama video generation.
+"""Local Tela CLI runner for Infinite Canvas short-drama video generation.
 
 Runs native `tela.exe` directly as a subprocess on the local GPU host (e.g. RTX 4080 16GB),
 reading weights in-place from an existing ComfyUI `models` directory with ComfyUI closed or open.
@@ -16,13 +16,15 @@ import queue
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
 
 
 TELA_MODEL_FL2VA = "tela-fl2va-turbo8"
@@ -36,6 +38,14 @@ TELA_MODEL_NAMES = {
 DEFAULT_TELA_EXE = ""
 DEFAULT_MODELS_DIR = ""
 DEFAULT_FFMPEG_BIN = ""
+
+TELA_RELEASE_VERSION = "0.5.26"
+TELA_WINDOWS_RELEASE_ASSETS = {
+    "cu134": (485257715, "2c7bd3c4231fe8b67dcc29606f2ab6118b900084d6b5ede31d9263126f03fd8e"),
+    "cu128": (610860259, "f951161e9a1dea9ba27caf9b4a82908fda457a89844a6ff51af9736aeae5a25b"),
+}
+_TELA_INSTALL_LOCK = threading.Lock()
+
 
 BASELINE_WEIGHTS: List[Tuple[str, str, str]] = [
     ("fl2va_checkpoint", "FL2VA 主模型", os.path.join("diffusion_models", "minimax_h3_fl2va_pruned_int8_convrot.safetensors")),
@@ -396,7 +406,10 @@ def build_render_args(
     return args
 
 
-def build_ffmpeg_export_args(ffmpeg_exe: str, raw_output: str, final_output: str, seconds: float) -> List[str]:
+def build_ffmpeg_export_args(
+    ffmpeg_exe: str, raw_output: str, final_output: str, seconds: float,
+    export_size: Optional[Tuple[int, int]] = None,
+) -> List[str]:
     return [
         ffmpeg_exe,
         "-hide_banner",
@@ -406,6 +419,7 @@ def build_ffmpeg_export_args(ffmpeg_exe: str, raw_output: str, final_output: str
         "-t", f"{float(seconds):.3f}".rstrip("0").rstrip("."),
         "-map", "0:v:0",
         "-map", "0:a:0?",
+        *(["-vf", f"crop={export_size[0]}:{export_size[1]}:exact=1,setsar=1"] if export_size else []),
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "14",
@@ -528,7 +542,7 @@ def detect_gpu_free_vram_gb(device_index: int = 0) -> Optional[float]:
             first = res.stdout.strip().splitlines()[0].strip()
             mib = float(first)
             if mib > 0:
-                return round(mib / 1024.0, 2)
+                return mib / 1024.0
     except Exception:
         pass
     return None
@@ -549,9 +563,9 @@ def _parse_budget_mb(raw: str) -> Optional[int]:
 def clamp_vram_budget_args(
     render_args: List[str],
     free_vram_gb: Optional[float],
-    headroom_mb: int = 384,
+    headroom_mb: Optional[int] = None,
 ) -> Tuple[List[str], Optional[str]]:
-    """Clamp `--vram-budget` in MiB precision (`free_mib - headroom_mb`, 64MiB aligned, min 6144mb) to maximize VRAM usage without preflight OOM."""
+    """Use a smaller reserve for explicit high budgets and cap them at measured free memory."""
     args = list(render_args or [])
     try:
         idx = args.index("--vram-budget")
@@ -568,12 +582,16 @@ def clamp_vram_budget_args(
     changed_reason = ""
     if free_vram_gb is not None and free_vram_gb > 0:
         free_mb = int(round(float(free_vram_gb) * 1024.0))
-        safe_mb = max(6144, ((free_mb - max(256, int(headroom_mb))) // 64) * 64)
+        high_budget = configured_mb >= 16 * 1024 and headroom_mb is None
+        reserve = (128 if high_budget else 384) if headroom_mb is None else headroom_mb
+        safe_mb = max(1, free_mb - reserve)
+        if not high_budget and safe_mb >= 64:
+            safe_mb = (safe_mb // 64) * 64
         if configured_mb > safe_mb:
             normalized_mb = safe_mb
             changed_reason = (
-                f"[canvas] 当前 GPU 可用显存 {free_vram_gb:.2f}GB（{free_mb}MiB），"
-                f"已按 MiB 精度将 --vram-budget 从 {orig} 自适应调整为 {normalized_mb}mb（≈{normalized_mb / 1024:.2f}GB），最大化利用显存并避免 preflight OOM"
+                f"[canvas] 启动前 GPU 可用显存 {free_mb} MiB，"
+                f"显存预算由 {orig} 调整为 {normalized_mb}mb（目标预留 {reserve} MiB）。"
             )
     if changed_reason:
         args[idx + 1] = f"{normalized_mb}mb"
@@ -584,12 +602,34 @@ def clamp_vram_budget_args(
     return args, None
 
 
+def retry_vram_budget_args(args: List[str], log_lines: List[str]) -> Optional[List[str]]:
+    """Retry only an explicit Tela preflight OOM, before rendering starts."""
+    if "--vram-budget" not in args or not any(
+        "[preflight]" in line.lower() and re.search(r"out of memory|\boom\b", line, re.I)
+        for line in log_lines if line.lstrip().lower().startswith("tela:")
+    ):
+        return None
+    index = args.index("--vram-budget") + 1
+    if index >= len(args):
+        return None
+    budget = _parse_budget_mb(args[index])
+    if budget is None or budget <= 256:
+        return None
+    retry_args = args.copy()
+    retry_args[index] = f"{budget - 256}mb"
+    return clamp_vram_budget_args(retry_args, detect_gpu_free_vram_gb(0), headroom_mb=384)[0]
+
+
 def format_tela_failure_summary(log_lines: List[str], rc: int) -> str:
     """Build a concise user-facing error summary that preserves `tela:` root-cause lines instead of process list tails."""
     lines = [str(x or "").strip() for x in (log_lines or []) if str(x or "").strip()]
-    joined_all = "\n".join(lines)
-    is_oom = bool(re.search(r"out of memory|cuda.*oom|oom|--vram-budget", joined_all, re.I))
-    hint = "显存不足（已自动释放 ComfyUI 显存仍不足，请关闭其他占用显卡程序或调低分辨率/显存预算）。" if is_oom else ""
+    # Budget adjustments logged by Canvas describe prevention, not a CUDA failure.
+    lines = [line for line in lines if not line.lower().startswith("[canvas]")]
+    missing = next((line for line in reversed(lines) if "no tensor " in line.lower()), "")
+    if missing:
+        return f"Tela 渲染失败（退出码 {rc}）。模型缺少所需张量，请核对 Tela 版本与主模型是否匹配。{missing[-300:]}"
+    is_oom = bool(re.search(r"out[ _]of[ _]memory|\boom\b|insufficient (?:gpu memory|vram)|lower --vram-budget", "\n".join(lines), re.I))
+    hint = "显存不足，请关闭占用显卡的程序或调低分辨率。" if is_oom else ""
     key_lines = [
         line for line in lines
         if re.search(r"^tela:|out of memory|cuda|error|failed|fatal|preflight|lower --vram-budget", line, re.I)
@@ -635,13 +675,15 @@ def _kill_process_tree(proc: Optional[subprocess.Popen]) -> None:
 class TelaRunner:
     """Single-GPU local Tela job manager with persistent config and FFprobe verification."""
 
-    def __init__(self, runtime_dir: str, assets_output_dir: str, resolve_ref_path: Callable[[str], Optional[str]]):
+    def __init__(self, runtime_dir: str, assets_output_dir: str, resolve_ref_path: Callable[[str], Optional[str]],
+                 *, gpu_lock: Optional[ContextManager[Any]] = None):
         self.runtime_dir = os.path.abspath(runtime_dir)
         self.assets_output_dir = os.path.abspath(assets_output_dir)
         self.resolve_ref_path = resolve_ref_path
         self.config_path = os.path.join(self.runtime_dir, "data", "tela_config.json")
         self.jobs_path = os.path.join(self.runtime_dir, "data", "tela_jobs.json")
         self._lock = threading.RLock()
+        self._gpu_lock = gpu_lock if gpu_lock is not None else threading.Lock()
         self._queue: "queue.Queue[str]" = queue.Queue()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._idempotency: Dict[str, str] = {}
@@ -683,6 +725,65 @@ class TelaRunner:
             json.dump(merged, f, ensure_ascii=False, indent=2)
         os.replace(tmp, self.config_path)
         return merged
+
+    def install_windows_release(self) -> str:
+        """Install the pinned Sfumato release side by side and select it after validation."""
+        if sys.platform != "win32":
+            raise ValueError("Tela 自动安装支持 Windows NVIDIA 电脑。")
+        if not _TELA_INSTALL_LOCK.acquire(blocking=False):
+            raise ValueError("Tela 安装正在进行，请等待完成。")
+        try:
+            gpu = subprocess.run(["nvidia-smi"], capture_output=True, text=True, errors="replace", timeout=8)
+            reported = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)", gpu.stdout)
+            if gpu.returncode or not reported or tuple(map(int, reported.groups())) < (12, 8):
+                raise ValueError("安装 Tela 需要 NVIDIA GPU 和支持 CUDA 12.8 或更高版本的驱动。")
+            variant = "cu134" if int(reported[1]) >= 13 else "cu128"
+            size, digest = TELA_WINDOWS_RELEASE_ASSETS[variant]
+            root = Path(self.runtime_dir, "tools", "tela")
+            root.mkdir(parents=True, exist_ok=True)
+            target = root / f"v{TELA_RELEASE_VERSION}-{variant}"
+            exe = target / "bin" / "tela.exe"
+
+            def check(executable: Path) -> None:
+                version = subprocess.run([str(executable), "--version"], capture_output=True,
+                                         encoding="utf-8", errors="replace", timeout=20, check=True)
+                if not re.search(rf"\b{re.escape(TELA_RELEASE_VERSION)}\b", version.stdout + version.stderr):
+                    raise ValueError("Tela 版本验证失败，原有路径已保留。")
+
+            if not target.exists():
+                if shutil.disk_usage(root).free < 3 * 1024**3:
+                    raise ValueError("请为 Tela 下载和解压预留至少 3 GB 磁盘空间。")
+                name = f"tela-windows-x86_64-{variant}.zip"
+                url = f"https://github.com/sfumato-ai/tela/releases/download/v{TELA_RELEASE_VERSION}/{name}"
+                with tempfile.TemporaryDirectory(prefix="install-", dir=root) as temporary:
+                    folder = Path(temporary)
+                    archive = folder / name
+                    request = urllib.request.Request(url, headers={"User-Agent": "Infinite-Canvas-Tela"})
+                    received = 0
+                    checksum = hashlib.sha256()
+                    with urllib.request.urlopen(request, timeout=45) as response, archive.open("wb") as output:
+                        while chunk := response.read(1024 * 1024):
+                            received += len(chunk)
+                            if received > size:
+                                raise ValueError("Tela 安装包大小异常。")
+                            output.write(chunk)
+                            checksum.update(chunk)
+                    if received != size or checksum.hexdigest() != digest:
+                        raise ValueError("Tela 安装包 SHA-256 校验失败。")
+                    extracted = folder / "release"
+                    with zipfile.ZipFile(archive) as zipped:
+                        if any(not (extracted / name).resolve().is_relative_to(extracted.resolve())
+                               for name in zipped.namelist()):
+                            raise ValueError("Tela 安装包目录异常。")
+                        zipped.extractall(extracted)
+                    check(extracted / "bin" / "tela.exe")
+                    extracted.rename(target)
+            else:
+                check(exe)
+            self.save_config({"tela_exe": str(exe)})
+            return str(exe)
+        finally:
+            _TELA_INSTALL_LOCK.release()
 
     def reset_config_to_baseline(self) -> Dict[str, Any]:
         cfg = self.load_config()
@@ -758,7 +859,7 @@ class TelaRunner:
 
         if report["tela_exists"]:
             try:
-                ver = subprocess.run([tela_exe, "--version"], env=env, capture_output=True, text=True, timeout=15)
+                ver = subprocess.run([tela_exe, "--version"], env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
                 if ver.returncode == 0:
                     report["version"] = (ver.stdout or ver.stderr or "").strip()
                 else:
@@ -770,9 +871,11 @@ class TelaRunner:
                 try:
                     doc = subprocess.run(
                         [tela_exe, "doctor", "--json", "--models", models_dir],
-                        env=env, capture_output=True, text=True, timeout=30,
+                        env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
                     )
                     raw_out = (doc.stdout or "").strip()
+                    if not raw_out and doc.returncode == 0:
+                        report["doctor_error"] = "Tela doctor 没有返回诊断信息。"
                     if raw_out:
                         try:
                             report["doctor_json"] = json.loads(raw_out)
@@ -780,6 +883,7 @@ class TelaRunner:
                             report["doctor_error"] = raw_out[:300]
                     if doc.returncode != 0:
                         report["doctor_error"] = (doc.stderr or raw_out or f"exit {doc.returncode}")[:300]
+                    if report["doctor_error"]:
                         report["issues"].append(f"tela doctor 检查未通过：{report['doctor_error']}")
                 except Exception as exc:
                     report["doctor_error"] = str(exc)
@@ -845,7 +949,9 @@ class TelaRunner:
 
         ref_paths: List[str] = []
         if preset.get("mode") == "ref2va" and images:
-            for idx, ref in enumerate(images[:8], 1):
+            if len(images) > 8:
+                raise ValueError("Tela Ref2VA 最多支持 8 张参考图。")
+            for idx, ref in enumerate(images, 1):
                 url = ref.get("url", "") if isinstance(ref, dict) else str(ref or "")
                 resolved = self.resolve_ref_path(url)
                 if not resolved or not os.path.isfile(resolved):
@@ -856,6 +962,19 @@ class TelaRunner:
         size_tier = str((options or {}).get("size_tier") or cfg.get("size_tier") or preset.get("size_tier") or "standard")
         custom_size = str((options or {}).get("custom_size") or cfg.get("custom_size") or preset.get("custom_size") or "")
         width, height = resolve_size(aspect_ratio, size_tier, custom_size)
+        export_size = None
+        requested_size = (options or {}).get("export_size")
+        if requested_size:
+            match = re.fullmatch(r"(\d{3,4})x(\d{3,4})", str(requested_size))
+            ratio = re.fullmatch(r"([1-9]\d*):([1-9]\d*)", aspect_ratio)
+            if not match or not ratio:
+                raise ValueError("Tela 成片尺寸或比例无效。")
+            export_width, export_height = (int(dim) for dim in match.groups())
+            rw, rh = (int(dim) for dim in ratio.groups())
+            if (export_width % 2 or export_height % 2 or export_width * rh != export_height * rw
+                    or not 0 <= width - export_width < 32 or not 0 <= height - export_height < 32):
+                raise ValueError("Tela 成片尺寸须符合项目比例，且每边最多裁切 31 像素。")
+            export_size = (export_width, export_height)
         frames = native_frames_for_seconds(sec)
         final_seed = int(seed) if seed is not None and str(seed).strip() != "" else (int(uuid.uuid4().hex[:8], 16) % 2147483647)
         audio_pref = str((options or {}).get("audio") or cfg.get("audio") or "generate").lower()
@@ -895,6 +1014,7 @@ class TelaRunner:
             "width": width,
             "height": height,
             "aspect_ratio": aspect_ratio,
+            "export_size": export_size,
             "seed": final_seed,
             "audio": audio_mode,
             "ref_count": len(ref_paths),
@@ -993,7 +1113,8 @@ class TelaRunner:
         while True:
             job_id = self._queue.get()
             try:
-                self._execute_job(job_id)
+                with self._gpu_lock:
+                    self._execute_job(job_id)
             except Exception as exc:
                 with self._lock:
                     job = self._jobs.get(job_id)
@@ -1047,30 +1168,46 @@ class TelaRunner:
 
         proc: Optional[subprocess.Popen] = None
         try:
-            with open(job["log_file"], "w", encoding="utf-8") as logf:
-                proc = subprocess.Popen(
-                    job["render_args"],
-                    cwd=job["job_dir"],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                with self._lock:
-                    self._active_procs[job_id] = proc
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.rstrip("\r\n")
+            if job_id in self._cancelled:
+                return self._mark_cancelled(job_id)
+            with open(job["log_file"], "w", encoding="utf-8", buffering=1) as logf:
+                for line in job.get("log_tail") or []:
                     logf.write(line + "\n")
-                    logf.flush()
+                for attempt in range(2):
+                    if job_id in self._cancelled:
+                        return self._mark_cancelled(job_id)
+                    proc = subprocess.Popen(
+                        job["render_args"], cwd=job["job_dir"], env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding="utf-8", errors="replace",
+                    )
                     with self._lock:
-                        job["log_tail"] = (job.get("log_tail") or [])[-39:] + [line]
-                        job["stage"] = parse_stage_from_line(line, job.get("stage") or "loading")
-                rc = proc.wait()
-            with self._lock:
-                self._active_procs.pop(job_id, None)
+                        self._active_procs[job_id] = proc
+                    if job_id in self._cancelled:
+                        _kill_process_tree(proc)
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip("\r\n")
+                        logf.write(line + "\n")
+                        with self._lock:
+                            job["log_tail"] = (job.get("log_tail") or [])[-39:] + [line]
+                            job["stage"] = parse_stage_from_line(line, job.get("stage") or "loading")
+                    rc = proc.wait()
+                    with self._lock:
+                        self._active_procs.pop(job_id, None)
+                    if not rc or attempt or job_id in self._cancelled or os.path.isfile(job["raw_output"]):
+                        break
+                    retry_args = retry_vram_budget_args(job["render_args"], job["log_tail"])
+                    if retry_args is None:
+                        break
+                    budget = retry_args[retry_args.index("--vram-budget") + 1]
+                    note = f"[canvas] Tela 启动检查显存不足，预算降至 {budget} 后自动重试一次。"
+                    logf.write(note + "\n")
+                    with self._lock:
+                        job["render_args"] = retry_args
+                        job["log_tail"] = [note]
+                        job["stage"] = "loading"
+                    self._save_jobs()
             if job_id in self._cancelled:
                 self._mark_cancelled(job_id)
                 return
@@ -1080,7 +1217,8 @@ class TelaRunner:
             # FFmpeg trim & H.264/AAC faststart export
             with self._lock:
                 job["stage"] = "exporting"
-            ff_args = build_ffmpeg_export_args(ffmpeg_exe, job["raw_output"], job["final_output"], job["duration"])
+            ff_args = build_ffmpeg_export_args(ffmpeg_exe, job["raw_output"], job["final_output"],
+                                               job["duration"], job.get("export_size"))
             ff_proc = subprocess.Popen(
                 ff_args, cwd=job["job_dir"], env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1088,6 +1226,8 @@ class TelaRunner:
             )
             with self._lock:
                 self._active_procs[job_id] = ff_proc
+            if job_id in self._cancelled:
+                _kill_process_tree(ff_proc)
             _, ff_err = ff_proc.communicate()
             with self._lock:
                 self._active_procs.pop(job_id, None)
@@ -1105,7 +1245,9 @@ class TelaRunner:
                 "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,nb_frames,duration,channels,sample_rate",
                 "-of", "json", job["final_output"],
             ]
-            probe_res = subprocess.run(probe_args, cwd=job["job_dir"], env=env, capture_output=True, text=True, timeout=30)
+            probe_res = subprocess.run(probe_args, cwd=job["job_dir"], env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+            if job_id in self._cancelled:
+                return self._mark_cancelled(job_id)
             if probe_res.returncode != 0:
                 raise RuntimeError(f"FFprobe 校验失败：{(probe_res.stderr or '').strip()[:240]}")
             probe_data = json.loads(probe_res.stdout or "{}")
@@ -1113,6 +1255,8 @@ class TelaRunner:
             v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
             if not v_stream or not int(v_stream.get("width") or 0) or not int(v_stream.get("height") or 0):
                 raise RuntimeError("FFprobe 未检测到有效视频轨，拒绝标记完成。")
+            if job.get("export_size") and (v_stream["width"], v_stream["height"]) != tuple(job["export_size"]):
+                raise RuntimeError("Tela 导出的成片尺寸与项目生成设置不一致。")
 
             # Copy verified MP4 into Canvas assets/output for static serving & delivery
             os.makedirs(self.assets_output_dir, exist_ok=True)

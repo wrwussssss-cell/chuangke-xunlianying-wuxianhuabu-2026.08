@@ -3408,6 +3408,8 @@ class ImageTaskQueryRequest(BaseModel):
 
 CANVAS_TASKS: Dict[str, Dict[str, Any]] = {}
 CANVAS_TASK_LOCK = Lock()
+LOCAL_GPU_GENERATION_LOCK = Lock()
+CANVAS_COMFY_DISPATCH_LOCK = asyncio.Lock()
 
 class CanvasVideoRequest(BaseModel):
     prompt: str = Field(max_length=VIDEO_PROMPT_MAX_LENGTH)
@@ -16845,13 +16847,19 @@ async def get_canvas_image_task(task_id: str):
         raise HTTPException(status_code=404, detail="画布任务不存在，可能服务已重启或任务已过期")
     return task
 
+def _run_canvas_comfy_generation(task_id: str, payload: GenerateRequest):
+    with LOCAL_GPU_GENERATION_LOCK:
+        with CANVAS_TASK_LOCK:
+            if task_id in CANVAS_TASKS:
+                CANVAS_TASKS[task_id]["status"] = "running"
+                CANVAS_TASKS[task_id]["updated_at"] = time.time()
+        return _generate_comfy(payload)
+
+
 async def run_canvas_comfy_task(task_id: str, payload: GenerateRequest):
-    with CANVAS_TASK_LOCK:
-        if task_id in CANVAS_TASKS:
-            CANVAS_TASKS[task_id]["status"] = "running"
-            CANVAS_TASKS[task_id]["updated_at"] = time.time()
     try:
-        result = await asyncio.to_thread(generate, payload)
+        async with CANVAS_COMFY_DISPATCH_LOCK:
+            result = await asyncio.to_thread(_run_canvas_comfy_generation, task_id, payload)
         if isinstance(result, dict) and result.get("error"):
             raise RuntimeError(str(result.get("error") or "ComfyUI 生成失败"))
         with CANVAS_TASK_LOCK:
@@ -18124,7 +18132,8 @@ def get_tela_runner():
     import tela_runner as _tr
     with _TELA_RUNNER_LOCK:
         if _TELA_RUNNER is None or os.path.abspath(_TELA_RUNNER.runtime_dir) != os.path.abspath(RUNTIME_DIR):
-            _TELA_RUNNER = _tr.TelaRunner(RUNTIME_DIR, OUTPUT_OUTPUT_DIR, output_file_from_url)
+            _TELA_RUNNER = _tr.TelaRunner(RUNTIME_DIR, OUTPUT_OUTPUT_DIR, output_file_from_url,
+                                         gpu_lock=LOCAL_GPU_GENERATION_LOCK)
         else:
             _TELA_RUNNER.assets_output_dir = os.path.abspath(OUTPUT_OUTPUT_DIR)
         return _TELA_RUNNER
@@ -18140,8 +18149,26 @@ async def get_tela_config():
         "config": cfg,
         "models": scanned,
         "model_names": _tr.TELA_MODEL_NAMES,
+        "managed_version": _tr.TELA_RELEASE_VERSION if os.name == "nt" else "",
         "size_tiers": _tr.SIZE_TIERS,
     }
+
+@app.post("/api/tela/install")
+async def install_tela_release(request: Request, payload: Dict[str, Any]):
+    import zipfile
+    import tela_runner as _tr
+    local_names = {"localhost", "127.0.0.1", "::1"}
+    if (os.name != "nt" or not request.client or request.client.host not in {"127.0.0.1", "::1"}
+            or request.url.hostname not in local_names):
+        raise HTTPException(status_code=403, detail="请从本机 Windows 画布打开 Tela 安装。")
+    if request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}":
+        raise HTTPException(status_code=403, detail="请在画布设置内发起 Tela 安装。")
+    try:
+        exe = await asyncio.to_thread(get_tela_runner().install_windows_release)
+    except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+        raise HTTPException(status_code=400, detail=f"Tela 安装未完成：{exc}") from exc
+    return {"ok": True, "version": _tr.TELA_RELEASE_VERSION, "tela_exe": exe}
+
 
 @app.put("/api/tela/config")
 async def put_tela_config(payload: Dict[str, Any] = None):
@@ -21450,6 +21477,11 @@ async def ms_generate(req: MsGenerateRequest):
 
 @app.post("/api/generate")
 def generate(req: GenerateRequest):
+    with LOCAL_GPU_GENERATION_LOCK:
+        return _generate_comfy(req)
+
+
+def _generate_comfy(req: GenerateRequest):
     global NEXT_TASK_ID
     current_task = None
     target_backend = None
@@ -22489,7 +22521,8 @@ def free_comfyui_memory(payload: Optional[ComfyFreePayload] = None):
         addresses = [norm]
     wait_flag = True if payload is None else bool(payload.wait)
     max_wait = 8.0 if payload is None else float(payload.max_wait_sec or 8.0)
-    return _free_comfyui_memory(addresses=addresses, wait_for_release=wait_flag, max_wait_sec=max_wait)
+    with LOCAL_GPU_GENERATION_LOCK:
+        return _free_comfyui_memory(addresses=addresses, wait_for_release=wait_flag, max_wait_sec=max_wait)
 
 
 def defragment_comfy_vram_cache(comfy_address: str) -> None:

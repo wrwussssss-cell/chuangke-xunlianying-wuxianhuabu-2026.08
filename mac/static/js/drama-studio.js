@@ -55,12 +55,9 @@ function apiVideoProvider(){
     if(isTelaVideoRoute(route)) return '';
     return route?.providerKind === 'api' ? route.providerId : '';
 }
-function videoConcurrency(localLimit = 1){
+function videoConcurrency(){
     const provider = apiVideoProvider();
-    if(provider) return videoLimit(provider);
-    const route = effectiveConfig('video');
-    if(isTelaVideoRoute(route) || route?.providerKind === 'comfyui') return 1;
-    return localLimit;
+    return provider ? videoLimit(provider) : 1;
 }
 // Scheduling preferences stay outside the route fingerprint used to recover existing jobs.
 function withVideoLimit(settings,provider,count){
@@ -4380,6 +4377,7 @@ function fillTelaPresetFields(modelId){
     if($('telaSteps')) $('telaSteps').value = preset.steps ? String(preset.steps) : '';
     if($('telaRefModifier')) $('telaRefModifier').value = preset.ref_modifier || 'match';
     const isRef = modelId === 'tela-ref2va-int8';
+    $('telaQuickPika').hidden = !isRef;
     set('configStatus',isRef
         ? 'Ref2VA 参考图模式：传入本段 0～8 张参考图（--ref :match）与提示词；建议挂 H3 Turbo LoRA 并将步数设为 8 步以大幅提速。'
         : 'FL2VA 已验证基线：8 步 Turbo 文生视频 + 同步音频，自动从本机模型目录读权重，单 GPU 串行生成。');
@@ -4411,8 +4409,64 @@ function applyTelaQuickTurbo(){
     if($('telaShift')) $('telaShift').value = '6/3';
     set('configStatus','已自动挂载加速 LoRA「'+turboLora+'」（权重 1.0 · fold · 8 步），点击「保存生成线路」即可生效！');
 }
-function syncTelaSizeTierUI(){
-    if($('telaCustomSizeField')) $('telaCustomSizeField').hidden = value('telaSizeTier') !== 'custom';
+function applyTelaPikaPreset(){
+    if(value('telaModel') !== 'tela-ref2va-int8') return;
+    const pika = telaBackendState?.models?.loras?.find(item=>/pika_h3_flex_ref2va_v1_bf16\.safetensors$/i.test(item.value));
+    if(!pika){
+        set('configStatus','未找到 Pika H3 Flex Ref2VA LoRA。请将权重放入模型目录的 loras 子文件夹后刷新模型列表。');
+        return;
+    }
+    $('telaLora').value = pika.value;
+    $('telaLoraWeight').value = '1.0';
+    $('telaLoraMode').value = 'fold';
+    $('telaSampler').value = 'lcm';
+    $('telaCfg').value = '1.0';
+    $('telaShift').value = '6/3';
+    $('telaSteps').value = '6';
+    $('telaKnots').value = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';
+    $('telaSpark').value = 'on';
+    set('configStatus','已填入 Pika Flex 6 步、LCM、CFG 1 和 Spark。保存生成线路后生效。');
+}
+async function installTelaRelease(){
+    const button = $('installTelaRelease');
+    button.disabled = true;
+    set('configStatus','正在从 Tela 官方 GitHub 下载及校验安装包。请保持页面打开。');
+    try {
+        const result = await api('/api/tela/install',post({}));
+        $('telaExe').value = result.tela_exe;
+        if(telaBackendState?.config) telaBackendState.config.tela_exe = result.tela_exe;
+        set('configStatus','Tela '+result.version+' 已安装并选中，新提交的任务会使用此版本。');
+    } catch(error){
+        set('configStatus','Tela 安装失败。'+error.message);
+    } finally {
+        button.disabled = false;
+    }
+}
+function telaDramaMegapixels(options){
+    const custom = options?.size_tier === 'custom' ? /^(\d{3,4})x(\d{3,4})$/i.exec(options.custom_size || '') : null;
+    const legacy = custom ? Number(custom[1])*Number(custom[2])/1e6 : options?.size_tier === 'hd' ? 0.82 : options?.size_tier === 'standard' ? 0.5 : 1;
+    const mp = Number(options?.megapixels) || legacy;
+    return Math.min(1.5,Math.max(0.5,Math.round(mp*100)/100));
+}
+function telaDramaSize(ratio,megapixels){
+    const [rw,rh] = (['9:16','16:9','1:1'].includes(ratio) ? ratio : '9:16').split(':').map(Number);
+    // Even output dimensions keep H.264 4:2:0 compatible at the exact project ratio.
+    const pixelsPerStep = 4*rw*rh;
+    const steps = Math.min(Math.floor(Math.sqrt(1.5e6/pixelsPerStep)),
+        Math.max(Math.ceil(Math.sqrt(0.5e6/pixelsPerStep)),Math.round(Math.sqrt(megapixels*1e6/pixelsPerStep))));
+    const width = 2*rw*steps, height = 2*rh*steps;
+    const align = n => Math.ceil(n/32)*32;
+    return {width,height,exportSize:width+'x'+height,renderSize:align(width)+'x'+align(height)};
+}
+function syncTelaDramaSize(){
+    const mp = Number(value('telaMegapixels'));
+    if(mp < 0.5 || mp > 1.5){
+        set('telaFrameSize','请输入 0.5–1.5 MP');
+        return;
+    }
+    const ratio = project?.ratio || '9:16';
+    const {width,height} = telaDramaSize(ratio,mp);
+    set('telaFrameSize',width+' × '+height+' · '+ratio);
 }
 async function loadTelaBackendConfig(){
     const previous = effectiveConfig('video');
@@ -4422,11 +4476,13 @@ async function loadTelaBackendConfig(){
     try {
         const data = await api('/api/tela/config');
         telaBackendState = data;
+        const install = $('installTelaRelease');
+        install.hidden = !data.managed_version || !['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+        install.textContent = '安装 Tela '+(data.managed_version || '');
         const cfg = data.config || {};
         const modelId = isTelaVideoRoute(previous) ? (previous.modelId || cfg.default_model || 'tela-fl2va-turbo8') : (cfg.default_model || 'tela-fl2va-turbo8');
         if($('telaModel')) $('telaModel').value = modelId;
-        if($('telaSizeTier')) $('telaSizeTier').value = previous?.telaOptions?.size_tier || cfg.size_tier || 'standard';
-        if($('telaCustomSize')) $('telaCustomSize').value = previous?.telaOptions?.custom_size || cfg.custom_size || '';
+        $('telaMegapixels').value = telaDramaMegapixels(previous?.telaOptions || cfg);
         if($('telaAudio')) $('telaAudio').value = previous?.telaOptions?.audio || cfg.audio || 'generate';
         if($('telaVramBudget')) $('telaVramBudget').value = previous?.telaOptions?.vram_budget || cfg.vram_budget || '14500mb';
         if($('telaSpark')) $('telaSpark').value = cfg.spark || 'on';
@@ -4435,7 +4491,7 @@ async function loadTelaBackendConfig(){
         if($('telaFfmpegBin')) $('telaFfmpegBin').value = cfg.ffmpeg_bin || '';
         if($('telaCacheDir')) $('telaCacheDir').value = cfg.cache_dir || '';
         if($('telaOutputDir')) $('telaOutputDir').value = cfg.output_dir || '';
-        syncTelaSizeTierUI();
+        syncTelaDramaSize();
         fillTelaPresetFields(modelId);
         $('saveConfig').disabled = false;
     } catch(error){
@@ -4455,8 +4511,6 @@ function collectTelaBackendPayload(){
         cache_dir:value('telaCacheDir').trim(),
         output_dir:value('telaOutputDir').trim(),
         default_model:modelId,
-        size_tier:value('telaSizeTier') || 'standard',
-        custom_size:value('telaCustomSize').trim(),
         audio:value('telaAudio') || 'generate',
         vram_budget:value('telaVramBudget').trim() || '14500mb',
         spark:value('telaSpark') || 'on',
@@ -4840,9 +4894,8 @@ async function saveConfig(){
         if(kind !== 'video') throw new Error('本机 Tela 线路用于段落视频生成。');
         const payload = collectTelaBackendPayload();
         const modelId = payload.default_model;
-        if(payload.size_tier === 'custom' && !/^\d{3,4}x\d{3,4}$/i.test(payload.custom_size)){
-            throw new Error('自定义尺寸请写成「宽x高」（32 的倍数），例如 832x480。');
-        }
+        const megapixels = Number(value('telaMegapixels'));
+        if(!Number.isFinite(megapixels) || megapixels < 0.5 || megapixels > 1.5) throw new Error('画面像素数请输入 0.5–1.5 MP。');
         try {
             const saved = await api('/api/tela/config',{...post(payload),method:'PUT'});
             telaBackendState = {...(telaBackendState || {}),...saved};
@@ -4854,8 +4907,7 @@ async function saveConfig(){
             providerId:'tela',
             modelId,
             telaOptions:{
-                size_tier:payload.size_tier,
-                custom_size:payload.custom_size,
+                megapixels:telaDramaMegapixels({megapixels}),
                 audio:payload.audio,
                 vram_budget:payload.vram_budget,
             },
@@ -5241,8 +5293,13 @@ async function submit(kind, prompt, options){
         if(comfyOverrides) params.comfyOverrides = comfyOverrides;
     }
     if(isTela){
-        params.audio = (mapping.telaOptions?.audio || 'generate') !== 'none';
-        params.telaOptions = mapping.telaOptions || {};
+        const telaOptions = mapping.telaOptions || {};
+        const mp = telaDramaMegapixels(telaOptions);
+        const size = telaDramaSize(options.ratio,mp);
+        params.width = size.width;
+        params.height = size.height;
+        params.audio = telaOptions.audio !== 'none';
+        params.telaOptions = {...telaOptions,megapixels:mp,size_tier:'custom',custom_size:size.renderSize,export_size:size.exportSize};
     }
     const submittedRefs = isTela && isTelaFl2vaRoute(mapping) ? [] : options.refs;
     const idempotencyKey = options.idempotencyKey || uid();
@@ -5317,6 +5374,10 @@ async function poll(task,kind,onProgress){
             }
             if(job.status === 'needs-check') throw new Error('原任务没有明确回执，请先核对任务记录。');
             if(job.status === 'restorable') throw new Error('原任务仍在等待媒体，可稍后查看进度并取回。');
+            if((isTelaVideoRoute(job.route) || job.route?.providerKind === 'comfyui') &&
+                ['queued','running'].includes(job.status) && ['queued','running'].includes(job.receipt?.raw?.status)){
+                count = 0;
+            }
             await new Promise(resolve => setTimeout(resolve,2000));
         }
         throw new Error('任务仍在运行，可以稍后再次查看进度。');
@@ -5526,7 +5587,8 @@ async function dispatchAssetImages(episode,queue,concurrency,onStart){
             !characterIdentityReference(asset);
         (isDerivedWaitingBase ? wave2 : wave1).push(asset);
     }
-    const runWave = (items,offset)=>runGenerationBatch(items,concurrency,(asset,idx)=>{
+    const limit = apiImageProvider() ? concurrency : 1;
+    const runWave = (items,offset)=>runGenerationBatch(items,limit,(asset,idx)=>{
         onStart(asset,offset+idx);
         const previous = activeVersion(asset)?.id;
         return {completion:trackAutoActivity('image',asset.name,()=>generateAssetReference(asset,episode),()=>{
@@ -5829,12 +5891,12 @@ async function startBackgroundVideo({direct = false,forceReview = false} = {}){
 function activeProviderVideos(provider){
     return [...videoWorks.values()].filter(work=>work.provider === provider);
 }
-function runVideoBatch(items,start,{localLimit=1,stopOnError=false}={}){
+function runVideoBatch(items,start,{stopOnError=false}={}){
     const provider = apiVideoProvider();
-    const limit = videoConcurrency(localLimit);
+    const limit = videoConcurrency();
     return runGenerationBatch(items,limit,async (item,index)=>{
         // Background single-segment tasks also use slots. Wait before changing the editor.
-        while(provider){
+        while(true){
             const running = activeProviderVideos(provider);
             if(running.length < limit) break;
             await Promise.race(running.map(work=>work.promise.catch(()=>{})));
@@ -5843,11 +5905,11 @@ function runVideoBatch(items,start,{localLimit=1,stopOnError=false}={}){
         return start(item,index);
     },stopOnError);
 }
-async function runPipelinedVideos(queue,{episodeId,label,concurrency = 1,progress = null,onLocation = null,useAutoActivity = false} = {}){
+async function runPipelinedVideos(queue,{episodeId,label,progress = null,onLocation = null,useAutoActivity = false} = {}){
     const autoEp = ()=>project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
     const latest = id=>autoEp()?.segments.find(item=>item.id === id);
     const provider = apiVideoProvider();
-    const limit = videoConcurrency(concurrency);
+    const limit = videoConcurrency();
     const readyForVideo = [];
     let producerDone = false;
     let wakeConsumer = null;
@@ -5860,12 +5922,9 @@ async function runPipelinedVideos(queue,{episodeId,label,concurrency = 1,progres
 
     const waitForVideoSlot = async ()=>{
         while(true){
-            const externalCount = provider
-                ? activeProviderVideos(provider).filter(w=>!inFlightKeys.has(w.episodeId+':'+w.segmentId)).length
-                : 0;
-            if(inFlight.size + externalCount < limit) return true;
-            const waiters = [...inFlight];
-            if(provider) waiters.push(...activeProviderVideos(provider).map(w=>w.promise.catch(()=>{})));
+            const external = activeProviderVideos(provider).filter(w=>!inFlightKeys.has(w.episodeId+':'+w.segmentId));
+            if(inFlight.size + external.length < limit) return true;
+            const waiters = [...inFlight,...external.map(w=>w.promise.catch(()=>{}))];
             if(waiters.length) await Promise.race(waiters);
             else await new Promise(r=>setTimeout(r,20));
             if(pauseBatch) return false;
@@ -6008,7 +6067,7 @@ async function produceEpisode(){
     $('pauseBatch').disabled = false;
     try {
         segmentFilter = 'all';
-        const result = await runPipelinedVideos(pending,{episodeId:episode.id,label,concurrency:1,useAutoActivity:false});
+        const result = await runPipelinedVideos(pending,{episodeId:episode.id,label,useAutoActivity:false});
         message(label + (pauseBatch ? ' 已暂停，' : ' 制作结束，') + '本次生成 ' + result.completed + '/' + pending.length + ' 段。' +
             result.failures.map(({item,error})=>' '+item.title+'：'+error.message).join('；'),Boolean(result.failures.length));
     } finally {
@@ -6825,7 +6884,7 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                     }
                     if(!pauseBatch && readyEpisode.segments.some(segment=>segment.task || segmentAssetsReady(readyEpisode,segment))){
                         if(!autoUserBrowsing) show('segments');
-                        issues.push(...await runFullAutoVideos(episode.id,label,concurrency,progress));
+                        issues.push(...await runFullAutoVideos(episode.id,label,progress));
                     }
                 }
             } catch(error){
@@ -6977,7 +7036,7 @@ function healWipedPromptsFromAdoptedOutput(episode){
     else project = nextProject;
     return true;
 }
-async function runFullAutoVideos(episodeId,label,concurrency,progress){
+async function runFullAutoVideos(episodeId,label,progress){
     const autoEp = ()=>project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
     healWipedPromptsFromAdoptedOutput(autoEp());
     const episode = autoEp();
@@ -6989,7 +7048,7 @@ async function runFullAutoVideos(episodeId,label,concurrency,progress){
     }
     const latest = id=>autoEp().segments.find(item=>item.id === id);
     const result = await runPipelinedVideos(queue,{
-        episodeId:episode.id,label,concurrency,progress,useAutoActivity:true,
+        episodeId:episode.id,label,progress,useAutoActivity:true,
         onLocation:(id,loc)=>locations.set(id,loc),
     });
     const rejected = new Set(result.failures.map(({item})=>item.id));
@@ -6998,7 +7057,7 @@ async function runFullAutoVideos(episodeId,label,concurrency,progress){
         fullAutoNeedsVideo(latest(item.id)) && !latest(item.id).task && !latest(item.id).requestKey);
     if(stale.length && !pauseBatch){
         const retry = await runPipelinedVideos(stale,{
-            episodeId:episode.id,label,concurrency,progress,useAutoActivity:true,
+            episodeId:episode.id,label,progress,useAutoActivity:true,
             onLocation:(id,loc)=>locations.set(id,loc),
         });
         result.failures.push(...retry.failures);
@@ -8610,8 +8669,10 @@ function wire(){
         }
     });
     if($('telaModel')) $('telaModel').addEventListener('change',()=>fillTelaPresetFields(value('telaModel')));
-    if($('telaSizeTier')) $('telaSizeTier').addEventListener('change',syncTelaSizeTierUI);
+    $('telaMegapixels').addEventListener('input',syncTelaDramaSize);
     if($('telaQuickTurbo')) $('telaQuickTurbo').addEventListener('click',()=>applyTelaQuickTurbo());
+    $('telaQuickPika').addEventListener('click',applyTelaPikaPreset);
+    $('installTelaRelease').addEventListener('click',installTelaRelease);
     if($('telaRefreshModels')) $('telaRefreshModels').addEventListener('click',async()=>{
         try {
             const payload = collectTelaBackendPayload();

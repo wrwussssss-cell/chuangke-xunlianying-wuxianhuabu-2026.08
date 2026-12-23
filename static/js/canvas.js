@@ -734,7 +734,7 @@ function sanitizeImageNodeProviderModel(node){
 function videoApiProviders(){
     const providers = (apiProviders.length ? apiProviders : defaultApiProviders())
         .filter(p => p.id !== 'modelscope' && p.enabled !== false && ((p.video_models || []).length || Object.keys(p.t8_video_catalog || {}).length));
-    return providers.length ? providers : defaultApiProviders();
+    return [...(providers.length ? providers : defaultApiProviders()).filter(p => p.id !== 'tela'), CanvasTela.provider];
 }
 function resolveVideoProviderId(id){
     const providers = videoApiProviders();
@@ -745,6 +745,7 @@ function videoProviderOptions(selectedId){
     return videoApiProviders().map(provider => `<option value="${escapeHtml(provider.id)}" ${provider.id === selected ? 'selected' : ''}>${escapeHtml(provider.id === 't8' ? tr('canvas.t8Video') : provider.name || provider.id)}</option>`).join('');
 }
 function providerVideoModels(providerId){
+    if(providerId === 'tela') return CanvasTela.provider.video_models;
     // 不走 providerById（会 fallback 到第一个 provider，造成串台），直接查精确匹配
     const provider = apiProviders.find(p => p.id === providerId);
     return uniqueModels([...Object.keys(provider?.t8_video_catalog || {}), ...(provider?.video_models || [])]);
@@ -761,6 +762,7 @@ function sanitizeVideoNodeProviderModel(node){
 }
 function videoModelOptions(selectedModel, providerId){
     const models = providerVideoModels(providerId);
+    if(providerId === 'tela') return models.map(m => `<option value="${m}" ${m === selectedModel ? 'selected' : ''}>${CanvasTela.labels[m]}</option>`).join('');
     if(!models.length){
         return `<option value="" disabled selected>${tr('canvas.noModelsHint') || '暂无模型，请到 API 设置添加'}</option>`;
     }
@@ -8777,6 +8779,8 @@ function renderVideoBody(node){
     const promptInputs = ordered.filter(src => src.prompt && !src.refs?.length);
     sanitizeVideoNodeProviderModel(node);
     node.model = node.model || 'veo3-fast';
+    const tela = node.apiProvider === 'tela';
+    if(tela) CanvasTela.normalize(node, 'aspectRatio', 'duration');
     const t8 = t8VideoControls(node);
     const t8Mode = t8 ? t8VideoMode(node) : '';
     const t8H3 = t8 && node.model === 'MiniMax-H3';
@@ -8787,11 +8791,11 @@ function renderVideoBody(node){
         ? trf('canvas.t8ReferenceHint', {images:t8.limits[0], videos:t8.limits[1], audios:t8.limits[2]})
         : tr(t8Mode === 'i2v' ? 'canvas.t8FrameHint' : 'canvas.t8TextHint');
     wrap.innerHTML = `
-        <p class="video-input-contract text-[11px] text-slate-500 mb-2" role="status" hidden>${escapeHtml(t8 ? t8Hint : tr('canvas.chenyuInputContract'))}</p>
+        <p class="video-input-contract text-[11px] text-slate-500 mb-2" role="status" hidden>${escapeHtml(tela ? CanvasTela.hints[node.model] : t8 ? t8Hint : tr('canvas.chenyuInputContract'))}</p>
         <div class="prompt-list mb-3"></div>
         <div class="video-input-head" ${t8Mode === 't2v' && !mediaInputs.length && !manualUrl ? 'style="display:none"' : ''}>
             <div class="text-[10px] font-bold text-gray-400 uppercase tracking-widest">Media</div>
-            <div class="video-input-actions" ${t8 && !t8Multi ? 'style="display:none"' : ''}>
+            <div class="video-input-actions" ${tela || (t8 && !t8Multi) ? 'style="display:none"' : ''}>
                 <button type="button" class="tool-btn" data-video-manual-url title="手动输入视频 URL"><i data-lucide="link" class="w-4 h-4"></i><span>输入网址</span></button>
                 ${!t8 ? `<button type="button" class="tool-btn" data-video-temp-sh ${node.tempShUploading ? 'disabled' : ''} title="上传当前输入视频到云端直链"><i data-lucide="upload-cloud" class="w-4 h-4"></i><span>${node.tempShUploading ? '上传中...' : '上传云端'}</span></button>` : '' }
             </div>
@@ -8820,12 +8824,12 @@ function renderVideoBody(node){
                     ${t8 ? `<select class="select-lite video-duration compact-select">
                         ${t8.auto_duration ? `<option value="-1">${escapeHtml(tr('canvas.t8Adaptive'))}</option>` : ''}
                         ${Array.from({length:t8.max_duration - 3}, (_, i) => `<option value="${i + 4}">${i + 4}</option>`).join('')}
-                    </select>` : `<input class="setting-input video-duration" type="number" min="1" max="60" step="1" value="${Number(node.duration || 5)}">`}
+                    </select>` : `<input class="setting-input video-duration" type="number" min="1" max="${tela ? 15 : 60}" step="1" value="${Number(node.duration || 5)}">`}
                 </label>
                 <label class="field" style="flex:1">
                     <div class="setting-title">${tr('canvas.videoAspect')}</div>
                     <select class="select-lite video-aspect compact-select">
-                        ${t8 ? t8SelectOptions(t8.ratios, node.aspectRatio) : `<option value="16:9">16:9</option>
+                        ${tela ? t8SelectOptions(CanvasTela.ratios, node.aspectRatio) : t8 ? t8SelectOptions(t8.ratios, node.aspectRatio) : `<option value="16:9">16:9</option>
                         <option value="9:16">9:16</option>
                         <option value="1:1">1:1</option>
                         <option value="4:3">4:3</option>
@@ -8839,7 +8843,7 @@ function renderVideoBody(node){
                 <label class="field" style="flex:1">
                     <div class="setting-title">${tr('canvas.videoResolution')}</div>
                     <select class="select-lite video-resolution compact-select">
-                        ${t8 ? t8SelectOptions(t8.resolutions, node.resolution) : `<option value="">Auto</option>
+                        ${tela ? CanvasTela.sizes(node.aspectRatio).map(([key,label]) => `<option value="${key}">${label}</option>`).join('') : t8 ? t8SelectOptions(t8.resolutions, node.resolution) : `<option value="">Auto</option>
                         <option value="480p">480p</option>
                         <option value="720p">720p</option>
                         <option value="1080p">1080p</option>
@@ -8847,7 +8851,9 @@ function renderVideoBody(node){
                     </select>
                 </label>
             </div>
-            ${t8 ? (t8H3 ? '' : `<div class="gen-settings-row">
+            ${tela ? `<div class="gen-settings-row">
+                <button type="button" class="setting-check ${node.telaAudio ? 'active' : ''}" data-video-toggle="telaAudio"><span class="check-dot"></span>${tr('canvas.videoGenerateAudio')}</button>
+            </div>` : t8 ? (t8H3 ? '' : `<div class="gen-settings-row">
                 <button type="button" class="setting-check ${node.t8GenerateAudio !== false ? 'active' : ''}" data-video-toggle="t8GenerateAudio"><span class="check-dot"></span>${tr('canvas.videoGenerateAudio')}</button>
             </div>`) : `<div class="gen-settings-row" style="flex-wrap:wrap">
                 <button type="button" class="setting-check ${node.enhancePrompt ? 'active' : ''}" data-video-toggle="enhancePrompt"><span class="check-dot"></span>${tr('canvas.videoEnhancePrompt')}</button>
@@ -8873,13 +8879,13 @@ function renderVideoBody(node){
     const inputContract = wrap.querySelector('.video-input-contract');
     const list = wrap.querySelector('.video-img-list');
     const updateInputContract = () => {
-        inputContract.hidden = !t8 && !isChenyuH3Workflow(node.apiProvider, node.model);
+        inputContract.hidden = !tela && !t8 && !isChenyuH3Workflow(node.apiProvider, node.model);
         renderVideoImageInputs(list, node, mediaInputs);
     };
     providerSelect.value = node.apiProvider;
     durationSelect.value = String(node.duration || 5);
     aspectSelect.value = node.aspectRatio || '16:9';
-    resolutionSelect.value = node.resolution || '';
+    resolutionSelect.value = tela ? node.telaTier : node.resolution || '';
     const modeSelect = wrap.querySelector('.video-t8-mode');
     [providerSelect, modelSelect, durationSelect, aspectSelect, resolutionSelect, modeSelect].filter(Boolean).forEach(input => {
         input.onmousedown = e => e.stopPropagation();
@@ -8891,6 +8897,7 @@ function renderVideoBody(node){
         const previousProvider = node.apiProvider;
         node.apiProvider = e.target.value;
         const models = providerVideoModels(node.apiProvider);
+        if(node.apiProvider === 'tela') node.model = models[mediaInputs.length ? 1 : 0];
         if(!models.includes(node.model)) node.model = models[0] || node.model;
         if(previousProvider === 't8' && node.apiProvider !== 't8'){
             if(node.duration === -1) node.duration = 5;
@@ -8913,14 +8920,17 @@ function renderVideoBody(node){
             saveVideoControls();
         };
     }
-    if(t8){
+    if(tela){
+        durationSelect.oninput = e => { node.duration = CanvasTela.duration(e.target.value); scheduleSave(); };
+        durationSelect.onblur = e => { e.target.value = String(node.duration); };
+    } else if(t8){
         durationSelect.onchange = e => { node.duration = Number(e.target.value); scheduleSave(); };
     } else {
         durationSelect.oninput = e => { e.stopPropagation(); node.duration = Math.max(1, Math.min(60, Number(e.target.value || 5))); scheduleSave(); };
         durationSelect.onblur = e => { e.target.value = String(Math.max(1, Math.min(60, Number(node.duration || 5)))); };
     }
-    aspectSelect.onchange = e => { e.stopPropagation(); node.aspectRatio = e.target.value; scheduleSave(); };
-    resolutionSelect.onchange = e => { e.stopPropagation(); node.resolution = e.target.value; scheduleSave(); };
+    aspectSelect.onchange = e => { e.stopPropagation(); node.aspectRatio = e.target.value; if(tela) render(); scheduleSave(); };
+    resolutionSelect.onchange = e => { e.stopPropagation(); node[tela ? 'telaTier' : 'resolution'] = e.target.value; scheduleSave(); };
     wrap.querySelectorAll('[data-video-toggle]').forEach(btn => {
         btn.onmousedown = e => e.stopPropagation();
         btn.onclick = e => {
@@ -9576,7 +9586,7 @@ function renderVideoImageInputs(list, node, imageInputs){
     if(!list) return;
     const t8 = t8VideoControls(node);
     const useFrameRoles = t8 ? t8VideoMode(node) === 'i2v'
-        : node.useFrameRoles && !isChenyuH3Workflow(node.apiProvider, node.model);
+        : node.apiProvider !== 'tela' && node.useFrameRoles && !isChenyuH3Workflow(node.apiProvider, node.model);
     const counts = {image:0, video:0, audio:0};
     list.innerHTML = imageInputs.length ? '' : `<div class="text-[11px] text-gray-300 py-2">${tr('canvas.groupEmpty')}</div>`;
     imageInputs.forEach((src, i) => {
@@ -11745,6 +11755,7 @@ async function runVideoNode(nodeId, opts={}){
     const cascadeTargetId = cascadeTargetIdFromOptions(opts);
     const sources = orderedSources(node, generatorSources(node));
     const providerId = resolveVideoProviderId(node.apiProvider || 'comfly');
+    const tela = providerId === 'tela';
     const chenyu = isChenyuH3Workflow(providerId, node.model);
     const t8 = t8VideoControls(node, providerId);
     const t8Mode = t8 ? t8VideoMode(node) : '';
@@ -11753,7 +11764,7 @@ async function runVideoNode(nodeId, opts={}){
     const prompt = sources.map(s => s.prompt).filter(Boolean).join('\n\n');
     const allRefs = sources.flatMap(s => s.refs || []);
     const inputs = allRefs.filter(ref => ref?.url && ['image','video','audio'].includes(mediaKindForRef(ref)));
-    const mediaRefs = t8 ? inputs : applyUploadedUrlToRefs(inputs, node);
+    const mediaRefs = t8 || tela ? inputs : applyUploadedUrlToRefs(inputs, node);
     const refs = imageRefsOnly(mediaRefs);
     const videoRefs = videoRefsOnly(mediaRefs);
     const audioRefs = audioRefsOnly(mediaRefs);
@@ -11779,11 +11790,11 @@ async function runVideoNode(nodeId, opts={}){
     }
     if(!prompt.trim() && !(t8Mode === 'i2v' && node.model !== 'MiniMax-H3')){
         const error = tr('canvas.videoNeedsPrompt');
-        if((chenyu || t8) && opts.cascade) throw new Error(error);
+        if((chenyu || t8 || tela) && opts.cascade) throw new Error(error);
         alert(error);
         return;
     }
-    if(t8Mode === 'i2v' || (!t8 && node.useFrameRoles && !chenyu)){
+    if(t8Mode === 'i2v' || (!tela && !t8 && node.useFrameRoles && !chenyu)){
         if(refs[0]) refs[0] = {...refs[0], role:'first_frame'};
         if(refs[1]) refs[1] = {...refs[1], role:'last_frame'};
     }
@@ -11794,7 +11805,11 @@ async function runVideoNode(nodeId, opts={}){
     if(!opts.cascade){ node.running = true; refreshRunNodes(node, out); }
     else refreshRunNodes(node, out);
     try {
-        const result = await cascadeFetch('/api/canvas-video', {
+        const result = tela ? await CanvasTela.run(CanvasTela.request({
+            prompt, model:node.model, seconds:node.duration, ratio:node.aspectRatio,
+            tier:node.telaTier, audio:node.telaAudio, images:refs,
+            hasOtherMedia:videoRefs.length || audioRefs.length
+        }), (url, init) => cascadeFetch(url, init, {cascadeTargetId})) : await cascadeFetch('/api/canvas-video', {
             method:'POST',
             headers:{'Content-Type':'application/json'},
             body:JSON.stringify({
@@ -13532,7 +13547,7 @@ function runPlatformLabel(run){
     const node = run?.node || {};
     if(run?.nodeType === 'generator') return providerById(node.apiProvider || 'comfly')?.name || node.apiProvider || 'API';
     if(run?.nodeType === 'msgen') return 'Modelscope';
-    if(run?.nodeType === 'video') return providerById(node.apiProvider || 'comfly')?.name || node.apiProvider || 'Video';
+    if(run?.nodeType === 'video') return videoApiProviders().find(p => p.id === node.apiProvider)?.name || node.apiProvider || 'Video';
     if(run?.nodeType === 'comfy') return 'ComfyUI';
     if(run?.nodeType === 'ltxDirector') return 'ComfyUI';
     return run?.nodeType || 'Generate';
