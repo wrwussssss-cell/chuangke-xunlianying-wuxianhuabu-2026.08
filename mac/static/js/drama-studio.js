@@ -7285,8 +7285,8 @@ function renderAutoRun(record){
     }));
     const completed = stats.filter(item=>item.total && item.videos === item.total).length;
     set('autoScopeProgress',stats.length ? '成片已就绪 '+completed+'/'+stats.length+' 集' : '全剧 · 等待分集');
-    $('autoDialogDelivery').hidden = autoWorking || (!clips && !stats.some(({episode,prompts})=>
-        prompts || assetsNeeded(episode).some(asset=>!assetPromptNeedsRewrite(asset) && assetPromptBody(asset.prompt))));
+    $('autoDialogDelivery').hidden = autoWorking || (!clips && !project.assets.some(savedImagePrompt) &&
+        !project.episodes.some(ep=>ep.segments.some(segment=>segment.prompt?.trim())));
     $('autoDialogDelivery').textContent = '交付';
     renderAutoLog(record);
     renderAutoClock(record,stats);
@@ -7856,48 +7856,59 @@ async function sendDeliveryToCanvas(items,canvasId){
     }),method:'PUT'});
     return canvas.id;
 }
-function promptDeliveryItems(episodes,picked = null){
-    const items = [], seen = new Set();
+function savedImagePrompt(asset){
+    return asset && ['character','scene','prop'].includes(asset.kind) &&
+        !isDisembodiedVoiceAsset(asset) && assetPromptBody(asset.prompt);
+}
+
+function promptDeliveryItems(episodes,picked = null,wholeProject = false){
+    // Export saved text independently of generation readiness and reference changes.
+    const items = [], images = new Map();
+    const available = new Map(project.assets.filter(savedImagePrompt).map(asset=>[asset.id,asset]));
+    if(wholeProject) for(const asset of available.values()) images.set(asset.id,asset);
     for(const episode of episodes){
         const folder = deliveryEpisodeFolderName(episode,project.episodes.indexOf(episode));
         const script = [];
         episode.segments.forEach((segment,index)=>{
             if(picked && !picked.has(segment.id)) return;
             const name = folder+'_P'+String(index+1).padStart(2,'0')+'_'+(segment.title || '');
-            const video = segment.prompt?.trim() && !promptChanged(segment);
+            const video = segment.prompt?.trim();
             if(video) items.push({kind:'video',name,text:segment.prompt});
-            let image = false;
-            for(const id of visualAssetIds(segment)){
-                const asset = project.assets.find(a=>a.id === id);
-                if(!asset || !['character','scene','prop'].includes(asset.kind) ||
-                    isDisembodiedVoiceAsset(asset) || assetPromptNeedsRewrite(asset) || !assetPromptBody(asset.prompt)) continue;
-                image = true;
-                if(!seen.has(id)){
-                    items.push({kind:asset.kind,name:asset.name,text:asset.prompt});
-                    seen.add(id);
-                }
-            }
-            if((video || image) && segment.source?.trim()) script.push(name+'\n'+segment.source);
+            const ids = visualAssetIds(segment).filter(id=>available.has(id));
+            for(const id of ids) images.set(id,available.get(id));
+            if((video || ids.length) && segment.source?.trim()) script.push(name+'\n'+segment.source);
         });
         if(script.length) items.push({kind:'script',name:folder,text:script.join('\n\n')});
     }
+    for(const asset of images.values()) items.push({kind:asset.kind,name:asset.name,text:asset.prompt});
     return items;
 }
 
 function addPromptDelivery(body,episodes,picked,scope){
-    const items = promptDeliveryItems(episodes,picked);
-    const videos = items.filter(item=>item.kind === 'video').length;
-    const images = items.filter(item=>!['script','video'].includes(item.kind)).length;
     const box = node('div','','delivery-box');
-    box.append(node('strong','仅交付已完成的提示词 · '+scope),
-        node('p','图片提示词 '+images+' 条 · 视频提示词 '+videos+' 条。附对应剧本片段和提取清单，不含图片、视频或未保存的编辑。'));
-    if(images || videos){
-        box.append(dialogAction('保存提示词到交付文件夹',async()=>{
+    const range = node('select');
+    range.setAttribute('aria-label','提示词交付范围');
+    range.append(choice(scope+'（仅关联资产）','selection'),choice('整个项目（全部分集和资产）','project'));
+    const summary = node('p');
+    let items = [];
+    const save = dialogAction('保存提示词到交付文件夹',async()=>{
+        range.disabled = true;
+        try {
             set('segmentActionStatus','正在保存提示词…');
             const result = await api('/api/drama/delivery/prompts',post({project_title:project.title || '未命名短剧',items}));
             renderLocalDeliveryResult(result);
-        }));
-    } else box.append(node('small','暂无可交付的提示词，请先保存提示词或更新已失效的内容。'));
+        } finally { range.disabled = false; }
+    });
+    function refresh(){
+        items = range.value === 'project' ? promptDeliveryItems(project.episodes,null,true) : promptDeliveryItems(episodes,picked);
+        const count = kind=>items.filter(item=>item.kind === kind).length;
+        summary.textContent = items.length ? '视频 '+count('video')+' 条 · 人物 '+count('character')+' 条 · 场景 '+count('scene')+' 条 · 物品 '+count('prop')+' 条' : '此范围暂无已保存的提示词。';
+        save.disabled = !items.length;
+    }
+    range.addEventListener('change',()=>{ set('segmentActionStatus',''); refresh(); });
+    refresh();
+    box.append(node('strong','仅交付已保存的提示词'),range,summary,
+        node('small','含标记为「内容已改」的原提示词，可能与最新参考图不同。附对应剧本片段与清单，不含媒体或未保存的编辑。'),save);
     body.append(box);
 }
 
