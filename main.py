@@ -2837,18 +2837,25 @@ def validate_staged_update(staging_root: str, root_files: List[str], static_file
                 or b"h3-prompt-writer.html" not in (staged / "index.html").read_bytes()):
             raise RuntimeError("此更新包缺少 H3 视频提示词工作台，已保留当前版本。请使用包含工作台的更新包。")
     studio_html = Path(staging_root) / "static/drama-studio.html"
-    if studio_html.is_file() and b"/static/js/drama-engine/" in studio_html.read_bytes():
+    uses_new_drama = b"/api/drama/workspace/sync-bible" in main_source
+    if uses_new_drama:
         required = (
+            "static/drama-studio.html",
             "static/js/drama-studio.js",
             "static/js/drama-engine/engine-script.js",
+            "static/js/drama-engine/engine-bible.js",
             "static/js/drama-engine/engine-plan.js",
             "static/js/drama-engine/engine-asset-prompt.js",
             "static/js/drama-engine/engine-video-prompt.js",
             "static/drama-prompts/01-剧本整理.md",
-            "static/drama-prompts/02-拆段与资产.md",
-            "static/drama-prompts/03-图片提示词-真人.md",
-            "static/drama-prompts/03-图片提示词-3D.md",
-            "static/drama-prompts/04-视频提示词.md",
+            "static/drama-prompts/02-项目资产总表.md",
+            "static/drama-prompts/03-拆段与资产绑定.md",
+            "static/drama-prompts/04A-人物资产图.md",
+            "static/drama-prompts/04B-场景资产图.md",
+            "static/drama-prompts/04C-物品资产图.md",
+            "static/drama-prompts/05-视频分镜提示词.md",
+            "static/drama-prompts/06-题材扩展-动作武侠打猎.md",
+            "static/drama-prompts/README.md",
         )
         for rel in required:
             target = Path(staging_root) / rel
@@ -3648,6 +3655,15 @@ class DramaDeliveryExportRequest(BaseModel):
 
 class DramaDeliveryOpenFolderRequest(BaseModel):
     folder: str = ""
+
+class DramaWorkspaceFileItem(BaseModel):
+    path: str = ""
+    content: str = ""
+
+class DramaWorkspaceSyncRequest(BaseModel):
+    project_title: str = ""
+    project_id: str = ""
+    files: List[DramaWorkspaceFileItem] = []
 
 class CanvasWorkflowExportRequest(BaseModel):
     nodes: List[Dict[str, Any]] = []
@@ -19301,6 +19317,59 @@ def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dic
 @app.post("/api/drama/delivery/export-local")
 async def export_drama_delivery_local(payload: DramaDeliveryExportRequest):
     return await asyncio.to_thread(export_drama_delivery_local_sync, payload)
+
+def sync_drama_workspace_bible_sync(payload: DramaWorkspaceSyncRequest) -> Dict[str, Any]:
+    raw_files = payload.files or []
+    if not raw_files:
+        return {"ok": True, "written": [], "count": 0}
+    if len(raw_files) > 500:
+        raise HTTPException(status_code=400, detail="项目档案文件数量超限")
+    root = os.path.realpath(drama_delivery_root())
+    project_name = sanitize_delivery_part(payload.project_title or payload.project_id or "未命名短剧", "未命名短剧", max_len=80)
+    project_folder = os.path.abspath(os.path.join(root, project_name))
+    workspace_folder = os.path.realpath(os.path.join(project_folder, "项目档案与提示词"))
+    if os.path.commonpath([root, workspace_folder]) != root:
+        raise HTTPException(status_code=400, detail="项目作业区目录不合法")
+    os.makedirs(workspace_folder, exist_ok=True)
+
+    written: List[str] = []
+    for item in raw_files:
+        raw_rel = str(item.path or "").replace("\\", "/").strip().lstrip("/")
+        if not raw_rel or ".." in raw_rel.split("/"):
+            continue
+        parts = [sanitize_delivery_part(seg, "item", max_len=90) for seg in raw_rel.split("/") if seg and seg not in (".", "..")]
+        if not parts:
+            continue
+        if Path(parts[-1]).suffix.lower() not in {".md", ".json"}:
+            continue
+        target_path = os.path.realpath(os.path.join(workspace_folder, *parts))
+        if os.path.commonpath([workspace_folder, target_path]) != workspace_folder:
+            continue
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        content_bytes = str(item.content or "").encode("utf-8")
+        if len(content_bytes) > 5 * 1024 * 1024:
+            continue
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target_path), delete=False) as temp:
+            temp.write(content_bytes)
+        try:
+            os.replace(temp.name, target_path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        written.append("/".join(parts))
+
+    relative_folder = os.path.relpath(workspace_folder, RUNTIME_DIR).replace("\\", "/")
+    return {
+        "ok": True,
+        "folder": workspace_folder,
+        "project_folder": project_folder,
+        "relative_folder": relative_folder,
+        "written": written,
+        "count": len(written),
+    }
+
+@app.post("/api/drama/workspace/sync-bible")
+async def sync_drama_workspace_bible(payload: DramaWorkspaceSyncRequest):
+    return await asyncio.to_thread(sync_drama_workspace_bible_sync, payload)
 
 @app.post("/api/drama/delivery/open-folder")
 async def open_drama_delivery_folder(payload: DramaDeliveryOpenFolderRequest):

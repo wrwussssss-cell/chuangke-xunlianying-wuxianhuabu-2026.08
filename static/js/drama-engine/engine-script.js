@@ -41,7 +41,7 @@
 
     function scriptHash(source, kind) {
         const text = String(source || '').trim();
-        return ['clean-v1', kind || '剧本', text.length, text.slice(0, 80), text.slice(-80)].join('::');
+        return ['clean-v2', kind || '剧本', text.length, text.slice(0, 80), text.slice(-80)].join('::');
     }
 
     function normalizeDropped(raw) {
@@ -50,6 +50,58 @@
             if (typeof item === 'string') return { text: cleanText(item, 200), reason: '标题/备注' };
             return { text: cleanText(item?.text, 200), reason: cleanText(item?.reason, 40) || '标题/备注' };
         }).filter(item => item.text);
+    }
+
+    function normalizeAdaptedVoiceovers(raw) {
+        if (!Array.isArray(raw)) return [];
+        return raw.map(item => ({
+            speaker: cleanText(item?.speaker, 60),
+            line: cleanText(item?.line || item?.text, 300),
+            sourceEvidence: cleanText(item?.sourceEvidence || item?.evidence, 300),
+        })).filter(item => item.line);
+    }
+
+    function buildCrossBatchContext(project, episode) {
+        const bible = project?.bible || null;
+        const assets = Array.isArray(project?.assets) ? project.assets : [];
+
+        const existingCharacters = (bible?.characters?.length ? bible.characters : assets.filter(a => a.kind === 'character')).map(c => ({
+            name: c.name || c.characterName || '',
+            aliases: Array.isArray(c.aliases) && c.aliases.length ? c.aliases : undefined,
+            gender: c.gender || undefined,
+            stageLook: c.stageLook || undefined,
+            description: cleanText(c.description, 120) || undefined,
+        })).filter(c => c.name);
+
+        const existingScenes = (bible?.scenes?.length ? bible.scenes : assets.filter(a => a.kind === 'scene')).map(s => ({
+            name: s.name || '',
+            aliases: Array.isArray(s.aliases) && s.aliases.length ? s.aliases : undefined,
+        })).filter(s => s.name);
+
+        const existingProps = (bible?.props?.length ? bible.props : assets.filter(a => a.kind === 'prop')).map(p => ({
+            name: p.name || '',
+            aliases: Array.isArray(p.aliases) && p.aliases.length ? p.aliases : undefined,
+        })).filter(p => p.name);
+
+        const episodes = Array.isArray(project?.episodes) ? project.episodes : [];
+        const curIdx = episode?.id ? episodes.findIndex(e => e.id === episode.id) : episodes.length;
+        const priorPool = (curIdx > 0 ? episodes.slice(0, curIdx) : [])
+            .filter(ep => cleanText(ep?.synopsis, 300))
+            .slice(-5)
+            .map((ep, idx) => ({
+                title: cleanText(ep.title, 80) || ('前序第 ' + (idx + 1) + ' 集'),
+                synopsis: cleanText(ep.synopsis, 240),
+            }));
+
+        const hasBible = existingCharacters.length || existingScenes.length || existingProps.length;
+        return {
+            existingBible: hasBible ? {
+                characters: existingCharacters,
+                scenes: existingScenes,
+                props: existingProps,
+            } : undefined,
+            previousEpisodes: priorPool.length ? priorPool : undefined,
+        };
     }
 
     async function adaptEpisodeScript(ctx) {
@@ -63,6 +115,7 @@
                 script: episode.adaptedScript,
                 summary: episode.synopsis || '',
                 droppedText: episode.droppedText || [],
+                adaptedVoiceovers: episode.adaptedVoiceovers || [],
                 originalSource: rawSource,
                 hash,
                 reused: true,
@@ -70,16 +123,12 @@
         }
 
         const promptDoc = await loadPrompt('01-剧本整理.md');
-        const existingCharacters = (project?.assets || [])
-            .filter(a => a.kind === 'character')
-            .map(a => ({ name: a.characterName || a.name, gender: a.gender || '', description: cleanText(a.description, 120) }));
-        const existingScenes = (project?.assets || [])
-            .filter(a => a.kind === 'scene')
-            .map(a => a.name);
+        const crossBatch = buildCrossBatchContext(project, episode);
 
         const chunks = splitIntoChunks(rawSource, 12000);
         const scriptParts = [];
         const droppedAll = [];
+        const adaptedVoiceoversAll = [];
         let summary = '';
 
         for (let i = 0; i < chunks.length; i++) {
@@ -90,26 +139,41 @@
                 episodeTitle: episode?.title || '',
                 kind,
                 part: chunks.length > 1 ? (i + 1) + '/' + chunks.length : undefined,
-                existingCharacters: existingCharacters.length ? existingCharacters : undefined,
-                existingScenes: existingScenes.length ? existingScenes : undefined,
+                existingBible: crossBatch.existingBible,
+                previousEpisodes: crossBatch.previousEpisodes,
                 context: context || undefined,
                 source: chunks[i],
             };
-            const system = promptDoc + (settings ? '\n\n' + settings : '');
-            const raw = await llm(system, JSON.stringify(payload), context || '', true);
-            const script = cleanText(raw?.script || raw?.adaptedScript || '', 50000);
-            if (!script || script.length < Math.min(20, chunks[i].length)) {
-                throw new Error('模型未返回有效的标准剧本，请重试。');
+            const baseSystem = promptDoc + (settings ? '\n\n' + settings : '');
+            const hasMemoryCues = kind === '小说' && /(?:回忆|小时候|前夜|恍惚间出现|眼前恍惚|记忆中|过往|曾经被|想当初)/u.test(chunks[i]);
+            let raw = null;
+            let script = '';
+            for (let attempt = 0; attempt < 2; attempt++) {
+                const reqSystem = attempt === 0
+                    ? baseSystem
+                    : (baseSystem + '\n\n【重试修正要求】原稿包含明确的回忆/过往人物与空间画面，上一次输出遗漏了 `△（闪切）` 画面！请把每处不同地点的回忆具象化为 `△（闪切）[具体回忆空间名（回忆·时段）]：[具体人物与画面动作]`，并把闪回里出镜的人物写入本场 `人物：` 行。');
+                raw = await llm(reqSystem, JSON.stringify(payload), context || '', true);
+                script = cleanText(raw?.script || raw?.adaptedScript || '', 50000);
+                if (!script || script.length < Math.min(20, chunks[i].length)) {
+                    if (attempt === 0) continue;
+                    throw new Error('模型未返回有效的标准剧本，请重试。');
+                }
+                if (attempt === 0 && hasMemoryCues && !/闪切|闪回/u.test(script)) {
+                    continue;
+                }
+                break;
             }
             scriptParts.push(script);
             if (!summary && raw?.summary) summary = cleanText(raw.summary, 240);
             droppedAll.push(...normalizeDropped(raw?.droppedText));
+            adaptedVoiceoversAll.push(...normalizeAdaptedVoiceovers(raw?.adaptedVoiceovers));
         }
 
         return {
             script: scriptParts.join('\n\n').trim(),
             summary,
             droppedText: droppedAll,
+            adaptedVoiceovers: adaptedVoiceoversAll,
             originalSource: rawSource,
             hash,
             reused: false,
@@ -121,6 +185,7 @@
     engine.script = {
         scriptHash,
         splitIntoChunks,
+        buildCrossBatchContext,
         adaptEpisodeScript,
     };
 })();

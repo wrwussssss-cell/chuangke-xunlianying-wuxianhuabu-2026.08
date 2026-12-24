@@ -28,12 +28,16 @@
             .trim();
     }
 
-    /**
-     * 严格 1-to-1 按左侧已绑定的 references 构建视频提示词头部：
-     * 左侧有几项资产，头部就声明几个 Subject，绝不凭空造左侧不存在的幽灵 Subject！
-     */
-    function buildReferenceHeader(segment, references, dialogue) {
-        const spokenSubjects = new Set((dialogue || []).filter(l => l.subject).map(l => l.subject));
+    function cleanVoiceText(voice) {
+        return String(voice || '')
+            .replace(/[①②③④⑤⑥⑦⑧⑨⑩]\s*/gu, '')
+            .replace(/[；;，,。.\s]*(?:负向边界|负面边界|禁止)[：:][^。\n]*/gu, '')
+            .replace(/[；;]{2,}/gu, '；')
+            .replace(/[。\s]+$/u, '')
+            .trim();
+    }
+
+    function buildReferenceHeader(segment, references) {
         const blocks = (references || []).map(item => {
             if (item.kind === '场景' || item.kind === 'scene') {
                 return '<Subject ' + item.subject + '>是' + item.name + '场景。';
@@ -41,12 +45,12 @@
             if (item.kind === '物品' || item.kind === 'prop') {
                 return '<Subject ' + item.subject + '>是' + item.name + '道具。';
             }
-            const desc = stripSheetBoilerplate(item.definition || '');
+            const desc = stripSheetBoilerplate(item.definition || '').replace(/[。\s]+$/u, '');
             const en = item.englishName ? item.englishName + '是' : '';
-            const descText = desc ? desc.replace(/[。\s]+$/u, '') + '。' : '';
-            const head = '<Subject' + item.subject + '>' + en + item.name + (descText ? '，' + descText : '。');
-            const voiceLine = item.voice && (spokenSubjects.size === 0 || spokenSubjects.has(item.subject))
-                ? '<Subject' + item.subject + '>，S' + item.subject + ' 永远是说话人。S' + item.subject + '始终使用一种固定的声音：' + item.voice.replace(/[。\s]+$/u, '') + '。'
+            const head = '<Subject' + item.subject + '>' + en + item.name + (desc ? '，' + desc + '。' : '。');
+            const voiceText = cleanVoiceText(item.voice || '');
+            const voiceLine = voiceText
+                ? '<Subject' + item.subject + '>，S' + item.subject + ' 永远是说话人。S' + item.subject + '始终使用一种固定的声音：' + voiceText + '。'
                 : '';
             return [head, voiceLine].filter(Boolean).join('\n');
         });
@@ -55,6 +59,8 @@
 
     function normalizeSpeechLines(text) {
         return String(text || '')
+            .replace(/^[ \t]*Voice[ \t]+continues[ \t]*:[ \t]*<Subject\s*(\d+)>[ \t]*(?:[（(]S\1[）)])?\.?[ \t]*\r?\n[ \t]*<d>[ \t]*(?:\[Chinese\])?[ \t]*([^<>\r\n]+)<\/d>[ \t]*$/gimu,
+                (_, s, words) => '<Subject ' + Number(s) + '> (S' + Number(s) + ') says in an off-screen voiceover: <d>[Chinese]' + words.trim() + '</d>')
             .replace(/^[ \t]*<Subject\s*(\d+)>[ \t]*(?:[（(]S\1[）)])?[ \t]*says[ \t]+in[ \t]+an[ \t]+off-screen[ \t]+voiceover[ \t]*[:：][ \t]*(?:\r?\n[ \t]*)?<d>[ \t]*(?:\[Chinese\])?[ \t]*([^<>\r\n]+)<\/d>[ \t]*$/gimu,
                 (_, s, words) => '<Subject ' + Number(s) + '> (S' + Number(s) + ') says in an off-screen voiceover: <d>[Chinese]' + words.trim() + '</d>')
             .replace(/^[ \t]*<Subject\s*(\d+)>[ \t]*(?:[（(]S\1[）)])?[ \t]*says[ \t]*[:：][ \t]*(?:\r?\n[ \t]*)?<d>[ \t]*(?:\[Chinese\])?[ \t]*([^<>\r\n]+)<\/d>[ \t]*$/gimu,
@@ -67,6 +73,28 @@
         return parts.length > 1 ? cleanText(parts[parts.length - 1], 500) : cleanText(body.slice(-400), 400);
     }
 
+    function extractStaging(prompt) {
+        const body = stripFixedTail(prompt);
+        const m = body.match(/人物站位[：:]\s*([\s\S]*?)(?=\n\s*\[Shot\s+1\]|$)/u);
+        return m ? cleanText(m[1], 450) : '';
+    }
+
+    function findSameScenePreviousStaging(episode, segIndex, segment) {
+        if (!segment || !Array.isArray(episode?.segments) || segIndex <= 0) return '';
+        const segAssets = new Set([...(segment.assets || []), ...(segment.sceneId ? [segment.sceneId] : [])]);
+        for (let i = segIndex - 1; i >= 0; i -= 1) {
+            const candidate = episode.segments[i];
+            if (!candidate?.prompt) continue;
+            const sharedScene = (segment.sceneId && candidate.sceneId === segment.sceneId)
+                || (candidate.sceneId && segAssets.has(candidate.sceneId));
+            if (sharedScene) {
+                const st = extractStaging(candidate.prompt);
+                if (st) return st;
+            }
+        }
+        return '';
+    }
+
     function mapDialogueToSubjects(rawDialogue, references) {
         const people = (references || []).filter(r => r.kind === '人物' || r.kind === 'character');
         const nameKey = engine.plan?.nameKey || (s => String(s || '').trim().toLowerCase());
@@ -77,8 +105,6 @@
                 (p.characterName && nameKey(p.characterName) === key)
             );
             const mode = line.mode || (line.remoteCutaway ? 'message' : line.phoneOnly ? 'phone' : line.voiceover ? 'inner' : 'spoken');
-            // 群聊消息（mode === 'message'）若角色在左侧 references 中，走独立单人近景切镜 + 不对口型画外消息音（对齐 Fisher s1u2/s1u3）；
-            // 未建卡路人（如「大姨」「系统音」）不分配 Subject 编号，交给导演按自然语言行内写进镜头！
             return {
                 cue: index + 1,
                 speaker: line.speaker,
@@ -103,57 +129,77 @@
 
     async function composeSegmentVideoPrompt(ctx) {
         const { segment, episode, references, project, llm, message, llmOptions } = ctx;
-        const promptDoc = await engine.loadPrompt('04-视频提示词.md');
+        const promptDoc = await engine.loadPrompt('05-视频分镜提示词.md');
 
         const segIndex = (episode?.segments || []).findIndex(s => s.id === segment.id);
         const prevSeg = segIndex > 0 ? episode.segments[segIndex - 1] : null;
         const nextSeg = segIndex >= 0 ? episode.segments[segIndex + 1] : null;
-        const sameSceneAsPrev = Boolean(prevSeg && prevSeg.sceneId && prevSeg.sceneId === segment.sceneId);
+        const sameSceneAsPrev = Boolean(prevSeg && prevSeg.sceneId && (prevSeg.sceneId === segment.sceneId || (segment.assets || []).includes(prevSeg.sceneId)));
+        const sameScenePreviousStaging = findSameScenePreviousStaging(episode, segIndex, segment);
+        const paceMode = segment.paceMode === 'performance' ? 'performance' : 'dialogue';
 
         const mappedDialogue = mapDialogueToSubjects(segment.dialogue || [], references);
         const header = buildReferenceHeader(segment, references, mappedDialogue);
 
         const payload = {
             style: project?.style || '真人写实',
+            visualTone: project?.visualTone || '通透明亮',
             ratio: project?.ratio || '9:16',
             episodeTitle: episode?.title || '',
             segmentIndex: segIndex + 1,
             segmentTotal: (episode?.segments || []).length,
             title: segment.title,
             seconds: segment.seconds || 12,
+            paceMode,
+            summary: segment.summary || undefined,
+            transitionFromPrevious: prevSeg?.boundaryAfter || undefined,
+            transitionToNext: segment.boundaryAfter || undefined,
             source: segment.source,
             start: segment.start || undefined,
             end: segment.end || undefined,
             previousSegmentLastShot: prevSeg?.prompt ? extractLastShot(prevSeg.prompt) : (prevSeg?.end || undefined),
             sameSceneAsPrevious: sameSceneAsPrev,
+            sameScenePreviousStaging: sameScenePreviousStaging || undefined,
             nextSegmentHint: nextSeg ? cleanText(nextSeg.title + '：' + (nextSeg.start || nextSeg.source), 200) : undefined,
             sameSceneEpisodeContext: gatherSameSceneFacts(episode, segment) || undefined,
-            references: (references || []).map(r => ({
-                subject: r.subject,
-                kind: r.kind,
-                name: r.name,
-                englishName: r.englishName || undefined,
-                hasImage: Boolean(r.picture),
-                definition: stripSheetBoilerplate(r.definition || ''),
-                voice: r.voice || undefined,
-            })),
+            references: (references || []).map(r => {
+                const bKind = (r.kind === '人物' || r.kind === 'character') ? 'character'
+                    : (r.kind === '场景' || r.kind === 'scene') ? 'scene'
+                        : 'prop';
+                const bEntry = engine.bible?.findBibleEntry
+                    ? engine.bible.findBibleEntry(project, { kind: bKind, name: r.name })
+                    : null;
+                return {
+                    subject: r.subject,
+                    kind: r.kind,
+                    name: r.name,
+                    englishName: r.englishName || undefined,
+                    baseCharacter: bEntry?.baseCharacter && bEntry.baseCharacter !== r.name ? bEntry.baseCharacter : undefined,
+                    stageLook: bEntry?.stageLook || undefined,
+                    spatialAnchors: bKind === 'scene' ? (bEntry?.spatialAnchors || undefined) : undefined,
+                    hasImage: Boolean(r.picture),
+                    definition: stripSheetBoilerplate(r.definition || ''),
+                    voice: r.voice || undefined,
+                };
+            }),
             dialogue: mappedDialogue,
             holdFinalFrame: segment.holdFinalFrame ? segment.finalFrameDescription : undefined,
         };
 
         const system = promptDoc +
-            '\n\n只输出合法 JSON：`{"staging":"150–260字完整人物站位（不含「人物站位：」前缀或含均可）","shots":["[Shot 1]\\n...","[Shot 2]\\n..."]}`。' +
+            '\n\n只输出合法 JSON：`{"staging":"150–260字完整人物站位","shots":["[Shot 1]\\n...","[Shot 2]\\n..."]}`。' +
             '\n注意：每条 `shots[i]` 是一个完整镜头纯文本（以 `[Shot N]` 起行，包含画面描写、`音效：…` 以及该镜头的发声行）。' +
-            '严禁在输出中编造 `references` 里不存在的 `<Subject N>` 编号；`inlineExtra: true` 的路人/系统广播请用自然语言行内写法（如 `大姨（声源在画面中或画外，嗓音按剧本里此人的年龄、性别和情绪）：“……”`）。';
+            '严禁在输出中编造 `references` 里不存在的 `<Subject N>` 编号；`inlineExtra: true` 的路人/系统广播请用自然语言行内写法。';
 
         const progressTag = segIndex >= 0 ? '第 ' + (segIndex + 1) + '/' + episode.segments.length + ' 段' : '本段';
         message?.('正在编排' + progressTag + '电影级视频提示词…');
 
         let lastErr = '';
         for (let attempt = 0; attempt < 2; attempt++) {
+            const reqSystem = attempt === 0 ? system : (system + '\n\n【上次分镜未通过，必须修正】' + lastErr);
             const reqPayload = attempt === 0 ? payload : { ...payload, retryReason: lastErr };
             const plannerOverride = llmOptions?.planner;
-            const raw = await llm(system, JSON.stringify(reqPayload), '', true, [], plannerOverride, '编写视频提示词 · ' + segment.title, llmOptions || {});
+            const raw = await llm(reqSystem, JSON.stringify(reqPayload), '', true, [], plannerOverride, '编写视频提示词 · ' + segment.title, llmOptions || {});
             const stagingRaw = cleanText(raw?.staging, 1500);
             const shotsRaw = Array.isArray(raw?.shots)
                 ? raw.shots.map((s, idx) => {
@@ -179,7 +225,6 @@
             }
 
             const normalizedBody = normalizeSpeechLines(body);
-            // 底线结构校验：不得引用超出 references.length 的幽灵 <Subject N>
             const maxSub = (references || []).length;
             const invalidSub = [...normalizedBody.matchAll(/<Subject\s*(\d+)>/giu)]
                 .map(m => Number(m[1]))
@@ -190,8 +235,11 @@
             }
 
             const shotCount = [...normalizedBody.matchAll(/^[ \t]*(?:#{1,6}[ \t]*)?\[Shot[ \t]+\d+\]/gimu)].length;
-            if (payload.seconds >= 10 && payload.seconds <= 15 && shotCount > 5) {
-                lastErr = '本段 ' + payload.seconds + ' 秒返回了 ' + shotCount + ' 镜。常规请用 3–4 镜，强冲突快切最多 5 镜。请合并相邻镜头，完整保留台词和动作。';
+            const maxShots = paceMode === 'performance' ? 4 : 5;
+            if (payload.seconds >= 10 && payload.seconds <= 15 && shotCount > maxShots) {
+                lastErr = paceMode === 'performance'
+                    ? '本段为情绪表演特写段（' + payload.seconds + ' 秒），返回了 ' + shotCount + ' 镜过多。请压缩为 2–3 镜（最多 4 镜），把 5–8 秒留给主表演特写镜。'
+                    : '本段 ' + payload.seconds + ' 秒返回了 ' + shotCount + ' 镜。常规请用 3–4 镜，强冲突快切最多 5 镜。请合并相邻镜头，完整保留台词和动作。';
                 continue;
             }
 
@@ -204,6 +252,7 @@
                 header,
                 body: normalizedBody,
                 dialogue: mappedDialogue,
+                paceMode,
             };
         }
         throw new Error(lastErr || '未能生成有效的视频分镜提示词。');

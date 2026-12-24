@@ -4,6 +4,8 @@
     const root = typeof window !== 'undefined' ? window : globalThis;
     const engine = root.DramaEngine = root.DramaEngine || {};
 
+    const CHAR_LORA_TAIL = '光影层次感，电影质感，艺术氛围，高级的氛围感，梦幻，';
+
     function cleanText(value, limit = 6000) {
         return String(value ?? '').replace(/\r\n?/gu, '\n').trim().slice(0, limit);
     }
@@ -11,6 +13,28 @@
     function stripMechanicalPrefix(prompt) {
         return String(prompt || '')
             .replace(/^\s*(?:制作画风|出图主体|定妆构图)[：:][^\r\n]*\r?\n?/gmu, '')
+            .trim();
+    }
+
+    function stripCharacterNegativeBlock(prompt) {
+        return String(prompt || '')
+            .replace(/\r?\n\s*负面提示词[：:][\s\S]*$/u, '')
+            .trim();
+    }
+
+    function ensureCharacterLoraTail(prompt) {
+        const text = stripCharacterNegativeBlock(prompt);
+        if (!text) return '';
+        if (/光影层次感[，,]电影质感[，,]艺术氛围[，,]高级的氛围感[，,]梦幻/u.test(text)) return text;
+        const body = text.replace(/[，,。.\s]+$/u, '');
+        return body + '，' + CHAR_LORA_TAIL;
+    }
+
+    function stripCharacterLoraTail(prompt) {
+        return String(prompt || '')
+            .replace(/[，,\s]*光影层次感[，,]电影质感[，,]艺术氛围[，,]高级的氛围感[，,]梦幻[，,。.\s]*/gu, '')
+            .replace(/[，,、；;\s]*(?:无|不含|不带|没有|不出现)梦幻(?:风格)?(?:效果|修饰|尾句|质感)?/gu, '')
+            .replace(/[，,]{2,}/gu, '，')
             .trim();
     }
 
@@ -31,9 +55,11 @@
         return out || String(episode?.adaptedScript || episode?.originalSource || '').slice(0, maxLen);
     }
 
-    function findBaseCharacterProfile(asset, assets) {
+    function findBaseCharacterProfile(asset, assets, bibleEntry = null) {
         if (asset.kind !== 'character') return null;
-        const baseName = asset.characterName || asset.name.replace(/[（(][^）)]*造型[）)]$/u, '').trim();
+        const baseName = cleanText(bibleEntry?.baseCharacter || asset.characterName || '', 80)
+            || asset.name.replace(/[（(][^）)]*[）)]$/u, '').trim();
+        if (!baseName) return null;
         const peer = (assets || []).find(a =>
             a.kind === 'character' && a.id !== asset.id &&
             (a.name === baseName || a.characterName === baseName) &&
@@ -53,28 +79,36 @@
         return asset.visualType === 'non_human_icon' || asset.entityType === 'voice_only';
     }
 
+    function promptFileForAssetKind(kind) {
+        if (kind === 'character') return '04A-人物资产图.md';
+        if (kind === 'scene') return '04B-场景资产图.md';
+        return '04C-物品资产图.md';
+    }
+
     async function buildAssetImagePrompt(ctx) {
         const { asset, episode, project, llm, message } = ctx;
         const style = project?.style || '真人写实';
-        const is3D = style === '3D 漫剧';
-        const promptFile = is3D ? '03-图片提示词-3D.md' : '03-图片提示词-真人.md';
+        const promptFile = promptFileForAssetKind(asset.kind);
         const promptDoc = await engine.loadPrompt(promptFile);
 
         const kindMap = { character: '人物', scene: '场景', prop: '物品' };
         const nonHuman = isNonHumanIcon(asset);
         const source = gatherEpisodeSourceForAsset(asset, episode);
-        const baseProfile = findBaseCharacterProfile(asset, project?.assets || []);
+        const bibleEntry = engine.bible?.findBibleEntry ? engine.bible.findBibleEntry(project, asset) : null;
+        const baseProfile = findBaseCharacterProfile(asset, project?.assets || [], bibleEntry);
 
         const payload = {
             style,
+            visualTone: project?.visualTone || '通透明亮',
             kind: kindMap[asset.kind] || asset.kind,
             visualType: asset.kind === 'character' ? (nonHuman ? 'non_human_icon' : 'human') : undefined,
             name: asset.name,
             characterName: asset.characterName || undefined,
             englishName: asset.englishName || undefined,
-            gender: asset.gender || baseProfile?.gender || undefined,
-            description: cleanText(asset.description, 2000),
+            gender: asset.gender || bibleEntry?.gender || baseProfile?.gender || undefined,
+            description: cleanText(asset.description || bibleEntry?.description, 2000),
             appearance: cleanText(asset.appearance, 600) || undefined,
+            bibleEntry: bibleEntry || undefined,
             baseProfile: baseProfile || undefined,
             episodeTitle: episode?.title || '',
             episodeContext: source,
@@ -82,25 +116,27 @@
 
         const taskGuide = asset.kind === 'character'
             ? (nonHuman
-                ? '本次为【非人形系统角色】撰写图片提示词，严格按规则中的「非人形系统角色」标准执行，严禁出现人类肉身或人脸。'
-                : '本次为【人物】撰写图片提示词，严格按规则中的「人物」标准执行；出图主体必须是 `' + asset.name + '` 本人，性别与基础外貌严格遵循设定。')
+                ? '本次为【非人形系统角色】撰写图片提示词，按规则中的「分支 C · 非人形系统角色」与当前 `style` 执行，严禁出现人类肉身或人脸。'
+                : '本次为【' + style + '人物】撰写定妆图提示词，出图主体必须是 `' + asset.name + '` 本人，严格遵循性别与干净常态，不另设负面提示词块，末尾附 ComfyUI LoRA 固定尾句。')
             : asset.kind === 'scene'
-                ? '本次为【场景空镜】撰写图片提示词，汇总 `episodeContext` 中该场景全部关键陈设与精确数量，严禁出现人物、人影或手部。'
-                : '本次为【关键剧情物品】撰写单品展示图提示词，原稿要求呈现的文字须逐字写清。';
+                ? '本次为【' + style + '场景空镜】撰写图片提示词，完整吸收 `bibleEntry`（场景总表）与 `episodeContext` 中的全部陈设、精确数量与逐字文字，严禁出现人物、人影或手部。'
+                : '本次为【' + style + '关键剧情物品】撰写单品展示图提示词，完整吸收 `bibleEntry`（关键物品表）中的逐字文字。';
 
         const system = promptDoc + '\n\n' + taskGuide + '\n只输出合法 JSON：`{"prompt":"完整可生图提示词"}`。';
 
-        message?.('正在生成「' + asset.name + '」的' + style + '图片提示词…');
+        message?.('正在依据项目总表生成「' + asset.name + '」的' + style + '图片提示词…');
         let lastErr = '';
-        for (let attempt = 0; attempt < 2; attempt++) {
+        let bestPrompt = '';
+        const is3d = style === '3D 漫剧';
+        const minLen = asset.kind === 'scene'
+            ? (is3d ? 550 : 950)
+            : (asset.kind === 'prop' ? (is3d ? 320 : 230) : (nonHuman ? 60 : (is3d ? 420 : 600)));
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const reqSystem = attempt === 0 ? system : (system + '\n\n【重试修正要求】' + lastErr);
             const reqPayload = attempt === 0 ? payload : { ...payload, retryReason: lastErr };
-            const raw = await llm(system, JSON.stringify(reqPayload), '', true);
-            const prompt = stripMechanicalPrefix(cleanText(raw?.prompt, 6000));
-            if (prompt.length < 60) {
-                lastErr = '提示词过短或为空，请按规则完整展开描写。';
-                continue;
-            }
-            // 底线防串性检查（仅当资产明确标定了男/女且非多面体系统时）
+            const raw = await llm(reqSystem, JSON.stringify(reqPayload), '', true);
+            let prompt = stripMechanicalPrefix(cleanText(raw?.prompt, 6000));
             if (asset.kind === 'character' && !nonHuman && payload.gender) {
                 const head = prompt.slice(0, 120);
                 if (payload.gender === '女' && /(?:中年男性|年轻男性|青年男性|成年男性|中国男性|男性角色|一位男性)/u.test(head) && !/女性|女孩|少女|女士/u.test(head)) {
@@ -112,13 +148,39 @@
                     continue;
                 }
             }
-            return prompt;
+            if (prompt.length > bestPrompt.length) bestPrompt = prompt;
+            if (prompt.length < minLen) {
+                if (attempt < 2) {
+                    lastErr = `上一次仅输出 ${prompt.length} 字过于简略，请完整展开全部空间/外貌/光影与材质细节，确保正文不少于 ${minLen} 字（不要缩短总结）。`;
+                    continue;
+                }
+                if (bestPrompt.length < 60) {
+                    lastErr = '提示词过短或为空，请按规则完整展开描写。';
+                    continue;
+                }
+            }
+            let finalPrompt = bestPrompt.length > prompt.length ? bestPrompt : prompt;
+            if (asset.kind === 'character' && !nonHuman) {
+                finalPrompt = ensureCharacterLoraTail(finalPrompt);
+            } else {
+                finalPrompt = stripCharacterLoraTail(finalPrompt);
+            }
+            return finalPrompt;
+        }
+        if (bestPrompt.length >= 60) {
+            return (asset.kind === 'character' && !nonHuman)
+                ? ensureCharacterLoraTail(bestPrompt)
+                : stripCharacterLoraTail(bestPrompt);
         }
         throw new Error(lastErr || '未能生成有效的图片提示词。');
     }
 
     engine.assetPrompt = {
+        CHAR_LORA_TAIL,
+        promptFileForAssetKind,
         stripMechanicalPrefix,
+        stripCharacterNegativeBlock,
+        ensureCharacterLoraTail,
         gatherEpisodeSourceForAsset,
         isNonHumanIcon,
         buildAssetImagePrompt,
