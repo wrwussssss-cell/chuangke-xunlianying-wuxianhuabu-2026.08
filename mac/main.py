@@ -130,12 +130,37 @@ def save_auth_users(users):
         json.dump(users, f, ensure_ascii=False, indent=2)
     os.replace(temp_path, users_path)
 
-def password_only_auth(users):
-    local_user = users.get(AUTH_LOCAL_USERNAME)
-    return len(users) == 1 and isinstance(local_user, dict) and local_user.get("password_only") is True
+def canvas_login_records():
+    try:
+        users = load_auth_users(strict=True)
+        for key, record in users.items():
+            if (not key or not isinstance(record, dict)
+                    or not isinstance(record.get("salt"), str) or not record["salt"]
+                    or not isinstance(record.get("password_hash"), str) or not record["password_hash"]):
+                raise ValueError("Invalid login record")
+        return users
+    except (OSError, ValueError):
+        raise HTTPException(status_code=503, detail="无法读取本机登录资料，请检查数据目录后重试。")
 
-def auth_username(value):
-    return re.sub(r"[^a-zA-Z0-9_-]", "", str(value or "").strip())[:32]
+
+def login_response(identity):
+    response = JSONResponse({"ok": True})
+    response.set_cookie(AUTH_COOKIE, make_auth_token(identity), max_age=60 * 60 * 24 * 14, httponly=True, samesite="lax")
+    return response
+
+
+async def login_fields(request):
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="登录信息格式错误")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="登录信息格式错误")
+    password = payload.get("password")
+    if not isinstance(password, str) or not password:
+        raise HTTPException(status_code=400, detail="请输入密码")
+    return password, payload.get("confirm_password", payload.get("confirmPassword"))
+
 
 def password_hash(password, salt=None):
     salt = salt or os.urandom(16).hex()
@@ -13826,72 +13851,46 @@ def delete_library_video(video_id: str):
 
 @app.get("/api/auth/status")
 async def auth_status(request: Request):
-    users = load_auth_users()
-    username = auth_user_from_token(request.cookies.get(AUTH_COOKIE, ""))
+    users = canvas_login_records()
+    identity = auth_user_from_token(request.cookies.get(AUTH_COOKIE, ""))
     return {
-        "authenticated": bool(username),
-        "username": username,
+        "authenticated": bool(identity),
+        # 已登录的旧工作台沿用此字段定位原项目和本地偏好。
+        "username": identity,
         "has_users": bool(users),
-        "password_only": password_only_auth(users),
+        "password_only": True,
     }
+
 
 @app.post("/api/auth/register")
 async def auth_register(request: Request):
-    try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="注册信息格式错误")
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="注册信息格式错误")
-    password_only = payload.get("username") in (None, "")
-    username = AUTH_LOCAL_USERNAME if password_only else auth_username(payload.get("username"))
-    password = str(payload.get("password") or "")
-    confirm = str(payload.get("confirm_password") or payload.get("confirmPassword") or "")
-    if len(username) < 3:
-        raise HTTPException(status_code=400, detail="用户名至少 3 位，只能使用字母、数字、下划线或短横线")
-    if not password:
-        raise HTTPException(status_code=400, detail="请输入密码")
+    # 兼容旧接口路径，仅首次使用可设置密码。
+    password, confirm = await login_fields(request)
     if password != confirm:
         raise HTTPException(status_code=400, detail="两次输入的密码不一致")
-    try:
-        users = load_auth_users(strict=True)
-    except (OSError, ValueError):
-        raise HTTPException(status_code=500, detail="无法读取账号数据")
-    if (password_only and users) or password_only_auth(users):
+    if canvas_login_records():
         raise HTTPException(status_code=409, detail="密码已设置，请登录")
-    if username in users:
-        raise HTTPException(status_code=409, detail="用户名已经存在")
     salt, digest = password_hash(password)
-    user = {"salt": salt, "password_hash": digest, "created_at": now_ms()}
-    if password_only:
-        user["password_only"] = True
-    users[username] = user
-    save_auth_users(users)
-    response = JSONResponse({"ok": True, "username": username})
-    response.set_cookie(AUTH_COOKIE, make_auth_token(username), max_age=60 * 60 * 24 * 14, httponly=True, samesite="lax")
-    return response
+    save_auth_users({AUTH_LOCAL_USERNAME: {
+        "salt": salt, "password_hash": digest, "created_at": now_ms(), "password_only": True,
+    }})
+    return login_response(AUTH_LOCAL_USERNAME)
+
 
 @app.post("/api/auth/login")
 async def auth_login(request: Request):
-    try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="登录信息格式错误")
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="登录信息格式错误")
-    users = load_auth_users()
-    password_only = password_only_auth(users)
-    username = auth_username(payload.get("username"))
-    if password_only and not payload.get("username"):
-        username = AUTH_LOCAL_USERNAME
-    password = str(payload.get("password") or "")
-    user = users.get(username)
-    if not user or not verify_password(password, user.get("salt"), user.get("password_hash")):
-        message = "密码错误" if password_only else "用户名或密码错误"
-        raise HTTPException(status_code=401, detail=message)
-    response = JSONResponse({"ok": True, "username": username})
-    response.set_cookie(AUTH_COOKIE, make_auth_token(username), max_age=60 * 60 * 24 * 14, httponly=True, samesite="lax")
-    return response
+    password, _ = await login_fields(request)
+    # 旧版可能保存了多份独立画布。仅在密码唯一匹配时进入原资料空间。
+    matches = [
+        identity for identity, record in canvas_login_records().items()
+        if verify_password(password, record["salt"], record["password_hash"])
+    ]
+    if not matches:
+        raise HTTPException(status_code=401, detail="密码错误")
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail="多份旧画布资料使用了相同密码，请联系管理员区分密码后重试。")
+    return login_response(matches[0])
+
 
 @app.post("/api/auth/logout")
 async def auth_logout():
