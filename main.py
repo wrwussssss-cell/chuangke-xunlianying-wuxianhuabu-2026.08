@@ -19313,6 +19313,47 @@ def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dic
         "saved_at": saved_at,
     }
 
+class PromptDeliveryItem(BaseModel):
+    kind: str
+    name: str
+    text: str
+
+
+class PromptDeliveryRequest(BaseModel):
+    project_title: str
+    items: List[PromptDeliveryItem]
+
+
+@app.post("/api/drama/delivery/prompts")
+def export_drama_prompts(payload: PromptDeliveryRequest):
+    directories = {"script": "剧本", "video": "视频提示词", "character": "图片提示词/人物图",
+                   "scene": "图片提示词/场景图", "prop": "图片提示词/物品图"}
+    items = [entry for entry in payload.items if entry.text.strip()]
+    if not any(entry.kind != "script" for entry in items) or any(entry.kind not in directories for entry in items):
+        raise HTTPException(status_code=400, detail="请选择已完成的图片或视频提示词。")
+    root = Path(drama_delivery_root()).resolve()
+    title = sanitize_delivery_part(payload.project_title, "未命名短剧", 60)
+    project_dir = root / title
+    project_dir.mkdir(exist_ok=True)
+    if project_dir.resolve().parent != root:
+        raise HTTPException(status_code=403, detail="项目目录超出交付范围。")
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    with tempfile.TemporaryDirectory(dir=project_dir) as staging:
+        package = Path(staging) / "提示词"
+        for directory in directories.values():
+            (package / directory).mkdir(parents=True, exist_ok=True)
+        manifest = [f"# {title} · 提取清单", "", "仅含已保存的提示词及对应剧本片段。", ""]
+        for index, entry in enumerate(items, 1):
+            name = sanitize_delivery_part(entry.name, "未命名", 64)
+            relative = f"{directories[entry.kind]}/{index:03d}_{name}.txt"
+            (package / relative).write_text(entry.text, encoding="utf-8")
+            manifest.append(f"- {relative}")
+        (package / "提取清单.md").write_text("\n".join(manifest) + "\n", encoding="utf-8")
+        target = project_dir / f"{title[:28]}_提示词_{stamp}_{Path(staging).name[-6:]}"
+        package.rename(target)
+    return {"folder": str(target), "count": len(items) + 1}
+
+
 @app.post("/api/drama/delivery/export-local")
 async def export_drama_delivery_local(payload: DramaDeliveryExportRequest):
     return await asyncio.to_thread(export_drama_delivery_local_sync, payload)

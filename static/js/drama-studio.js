@@ -7285,7 +7285,9 @@ function renderAutoRun(record){
     }));
     const completed = stats.filter(item=>item.total && item.videos === item.total).length;
     set('autoScopeProgress',stats.length ? '成片已就绪 '+completed+'/'+stats.length+' 集' : '全剧 · 等待分集');
-    $('autoDialogDelivery').hidden = autoWorking || !clips;
+    $('autoDialogDelivery').hidden = autoWorking || (!clips && !stats.some(({episode,prompts})=>
+        prompts || assetsNeeded(episode).some(asset=>!assetPromptNeedsRewrite(asset) && assetPromptBody(asset.prompt))));
+    $('autoDialogDelivery').textContent = '交付';
     renderAutoLog(record);
     renderAutoClock(record,stats);
 }
@@ -7854,8 +7856,53 @@ async function sendDeliveryToCanvas(items,canvasId){
     }),method:'PUT'});
     return canvas.id;
 }
+function promptDeliveryItems(episodes,picked = null){
+    const items = [], seen = new Set();
+    for(const episode of episodes){
+        const folder = deliveryEpisodeFolderName(episode,project.episodes.indexOf(episode));
+        const script = [];
+        episode.segments.forEach((segment,index)=>{
+            if(picked && !picked.has(segment.id)) return;
+            const name = folder+'_P'+String(index+1).padStart(2,'0')+'_'+(segment.title || '');
+            const video = segment.prompt?.trim() && !promptChanged(segment);
+            if(video) items.push({kind:'video',name,text:segment.prompt});
+            let image = false;
+            for(const id of visualAssetIds(segment)){
+                const asset = project.assets.find(a=>a.id === id);
+                if(!asset || !['character','scene','prop'].includes(asset.kind) ||
+                    isDisembodiedVoiceAsset(asset) || assetPromptNeedsRewrite(asset) || !assetPromptBody(asset.prompt)) continue;
+                image = true;
+                if(!seen.has(id)){
+                    items.push({kind:asset.kind,name:asset.name,text:asset.prompt});
+                    seen.add(id);
+                }
+            }
+            if((video || image) && segment.source?.trim()) script.push(name+'\n'+segment.source);
+        });
+        if(script.length) items.push({kind:'script',name:folder,text:script.join('\n\n')});
+    }
+    return items;
+}
+
+function addPromptDelivery(body,episodes,picked,scope){
+    const items = promptDeliveryItems(episodes,picked);
+    const videos = items.filter(item=>item.kind === 'video').length;
+    const images = items.filter(item=>!['script','video'].includes(item.kind)).length;
+    const box = node('div','','delivery-box');
+    box.append(node('strong','仅交付已完成的提示词 · '+scope),
+        node('p','图片提示词 '+images+' 条 · 视频提示词 '+videos+' 条。附对应剧本片段和提取清单，不含图片、视频或未保存的编辑。'));
+    if(images || videos){
+        box.append(dialogAction('保存提示词到交付文件夹',async()=>{
+            set('segmentActionStatus','正在保存提示词…');
+            const result = await api('/api/drama/delivery/prompts',post({project_title:project.title || '未命名短剧',items}));
+            renderLocalDeliveryResult(result);
+        }));
+    } else box.append(node('small','暂无可交付的提示词，请先保存提示词或更新已失效的内容。'));
+    body.append(box);
+}
+
 function openDelivery(episodeIds = null){
-    const body = openSegmentActions(episodeIds ? '全自动 · 成片交付' : '段落视频交付');
+    const body = openSegmentActions(episodeIds ? '全自动 · 交付' : '段落交付');
     const selected = deliverySegments(false,episodeIds);
     const all = episodeIds ? selected : deliverySegments(true);
     const episodes = episodeIds ? fullAutoEpisodes(episodeIds) : project.episodes;
@@ -7878,6 +7925,8 @@ function openDelivery(episodeIds = null){
     const includeAllLabel = node('label','','delivery-check');
     includeAllLabel.append(includeAllInput,'保留各段所有已生成版本（如 版本1 / 版本2；多版本时自动标注「已采用」）');
     infoBox.append(includeAllLabel);
+    addPromptDelivery(body,episodeIds || pickedSegments.size ? episodes : [currentEp].filter(Boolean),
+        !episodeIds && pickedSegments.size ? pickedSegments : null,scope);
     body.append(infoBox);
 
     const currentItems = () => deliverySegmentMediaItems(selected,includeAllInput.checked);
