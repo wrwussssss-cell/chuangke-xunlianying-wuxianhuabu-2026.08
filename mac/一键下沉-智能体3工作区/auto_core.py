@@ -46,6 +46,12 @@ def is_chenyu_video(purpose, route):
 def is_tela_video(purpose, route):
     return purpose == "video" and route.get("providerKind") in ("api", "tela") and route.get("providerId") == "tela"
 
+def is_colab_tela_video(purpose, route):
+    return purpose == "video" and route.get("providerKind") in ("api", "colab-tela") and route.get("providerId") == "colab-tela"
+
+def is_any_tela_video(purpose, route):
+    return is_tela_video(purpose, route) or is_colab_tela_video(purpose, route)
+
 COMFY_H3_RATIOS = {
     "1:1": "1:1 (Square)",
     "2:3": "2:3 (Portrait Photo)",
@@ -257,6 +263,15 @@ class GenerationEngine:
                 credentialConfigured=True,
                 costStatus="local",
             )
+        elif is_colab_tela_video(purpose, caps):
+            caps.update(
+                minReferenceImages=0,
+                maxReferenceImages=8,
+                durationSec={"min": 1, "max": 15},
+                supportsAudio=True,
+                credentialConfigured=True,
+                costStatus="remote",
+            )
         # 参考版工作包：双参考图模型不支持时必须在预检阶段就能拦住
         if provider_kind == "api" and model_id and re.search(r"(single|one[-_]?ref|no[-_]?ref)", model_id, re.I):
             caps["maxReferenceImages"] = 0
@@ -303,7 +318,7 @@ class GenerationEngine:
                     code, message = "REFERENCE_NOT_READY", f"该线路需要至少 {caps['minReferenceImages']} 张参考图"
                 elif len(refs) > (sum(key in params["workflowBindings"] for key in (f"ref{i}" for i in range(8))) if route["providerKind"] == "comfyui" and params.get("workflowBindings") else caps["maxReferenceImages"]):
                     code, message = "MODEL_CAPABILITY_UNSUPPORTED", f"该线路最多支持 {caps['maxReferenceImages']} 张参考图，本次 {len(refs)} 张"
-                elif (is_chenyu_video(purpose, route) or is_tela_video(purpose, route)) and not str(item.get("prompt") or "").strip():
+                elif (is_chenyu_video(purpose, route) or is_any_tela_video(purpose, route)) and not str(item.get("prompt") or "").strip():
                     code, message = "INVALID_PAYLOAD", "视频生成需要视频提示词"
                 elif any(r.get("versionId") is None for r in refs):
                     code, message = "REFERENCE_NOT_READY", "参考素材缺少确定的版本，无法锁定生成快照"
@@ -561,6 +576,8 @@ class GenerationEngine:
                         poll_url = f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{task_id}"
                     elif is_tela_video(purpose, route):
                         poll_url = f"{CANVAS_BASE_URL}/api/canvas-video/tela/{task_id}"
+                    elif is_colab_tela_video(purpose, route):
+                        poll_url = f"{CANVAS_BASE_URL}/api/canvas-video/colab-tela/{task_id}"
                     else:
                         poll_url = f"{CANVAS_BASE_URL}/api/canvas-image-tasks/{task_id}" if purpose != "video" else None
             with LOCK:
@@ -752,6 +769,7 @@ class GenerationEngine:
         provider_id = str(original_route.get("providerId") or "")
         chenyu = is_chenyu_video(purpose, original_route)
         tela = is_tela_video(purpose, original_route)
+        colab_tela = is_colab_tela_video(purpose, original_route)
         jimeng = re.search(r"jimeng|即梦|dreamina", provider_id, re.I) is not None
         async with canvas_client(timeout=25) as client:
             body: Dict[str, Any] = {}
@@ -790,6 +808,15 @@ class GenerationEngine:
                     raise ApiError("UPSTREAM_UNAVAILABLE", str(body.get("detail") or "Tela 任务暂时无法查询。"), 502)
                 state = str(body.get("status") or "")
                 result = body.get("result") or {}
+            elif colab_tela:
+                r = await client.get(f"{CANVAS_BASE_URL}/api/canvas-video/colab-tela/{ext}")
+                body = self._json_or_empty(r)
+                if r.status_code == 404:
+                    raise ApiError("UPSTREAM_TASK_NOT_FOUND", "找不到原远程 Colab Tela 任务记录，请重新生成。", 404)
+                if r.status_code >= 400:
+                    raise ApiError("UPSTREAM_UNAVAILABLE", str(body.get("detail") or "远程 Colab Tela 任务暂时无法查询。"), 502)
+                state = str(body.get("status") or "")
+                result = body.get("result") or {}
             elif purpose == "video" and jimeng:
                 r = await client.post(f"{CANVAS_BASE_URL}/api/jimeng/query-media",
                                       json={"submit_id": ext, "kind": "video"})
@@ -823,7 +850,7 @@ class GenerationEngine:
             accessible_media = [m for m in media if m.get("accessible")]
         with LOCK:
             live = self.jobs[job_id]
-            if (chenyu or tela) and state in ("queued", "running") and live["status"] in TERMINAL:
+            if (chenyu or tela or colab_tela) and state in ("queued", "running") and live["status"] in TERMINAL:
                 return deep(live)
             self._record_progress(live, body)
             if state in ("failed", "error", "cancelled"):
@@ -840,7 +867,7 @@ class GenerationEngine:
                 live["resultMedia"] = accessible_media
                 live["retrieved"] = True
                 live["error"] = None
-            elif (chenyu or tela or kind == "comfyui") and state in ("queued", "running"):
+            elif (chenyu or tela or colab_tela or kind == "comfyui") and state in ("queued", "running"):
                 live["status"] = "running"
                 live["recoveryNote"] = "原任务仍在生成，已恢复进度查询。"
             elif kind == "comfyui" and state == "succeeded" and not accessible_media:
@@ -865,6 +892,8 @@ class GenerationEngine:
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{ext}")
             elif tela and state in ("queued", "running"):
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/tela/{ext}")
+            elif colab_tela and state in ("queued", "running"):
+                self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/colab-tela/{ext}")
             elif kind == "comfyui" and state in ("queued", "running"):
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-comfy-tasks/{ext}")
         message = ("已按原线路取回，媒体可访问。" if live["status"] == "succeeded" else
@@ -986,9 +1015,9 @@ class GenerationEngine:
                 "size": p.get("size", ""), "images": refs, "videos": [], "audios": [],
                 "generate_audio": bool(p.get("audio")),
             }
-            if is_chenyu_video(job["purpose"], route) or is_tela_video(job["purpose"], route):
+            if is_chenyu_video(job["purpose"], route) or is_any_tela_video(job["purpose"], route):
                 payload.update(idempotency_key=job["idempotencyKey"], async_task=True)
-            if is_tela_video(job["purpose"], route) and isinstance(p.get("telaOptions"), dict):
+            if is_any_tela_video(job["purpose"], route) and isinstance(p.get("telaOptions"), dict):
                 payload["tela_options"] = p["telaOptions"]
             if p.get("seed") is not None:
                 payload["seed"] = int(p["seed"])
@@ -1002,8 +1031,8 @@ class GenerationEngine:
                 "quality": p.get("quality") or "auto", "n": 1, "reference_images": refs,
             }
             r = await client.post(f"{CANVAS_BASE_URL}/api/canvas-image-tasks", json=payload)
-        if (is_chenyu_video(job["purpose"], route) or is_tela_video(job["purpose"], route)) and r.status_code >= 400:
-            label = "Tela" if is_tela_video(job["purpose"], route) else "晨羽"
+        if (is_chenyu_video(job["purpose"], route) or is_any_tela_video(job["purpose"], route)) and r.status_code >= 400:
+            label = "远程 Colab Tela" if is_colab_tela_video(job["purpose"], route) else ("Tela" if is_tela_video(job["purpose"], route) else "晨羽")
             raise ApiError("UPSTREAM_FAILED", str(self._json_or_empty(r).get("detail") or f"{label}任务提交失败。"))
         r.raise_for_status()
         body = r.json()
@@ -1059,7 +1088,7 @@ class GenerationEngine:
                 route = live.get("route") or {}
                 is_comfy = str(route.get("providerKind") or "").lower() == "comfyui"
                 if status_code == 200 and state in ("queued", "running") and (
-                    is_comfy or is_tela_video(live["purpose"], route)
+                    is_comfy or is_any_tela_video(live["purpose"], route)
                 ):
                     # Verified local tasks can legitimately wait for the shared GPU slot.
                     remaining_polls = 450
@@ -1097,7 +1126,7 @@ class GenerationEngine:
                 return
         with LOCK:
             live = self.jobs.get(job_id)
-            if live and live["status"] not in TERMINAL and (is_chenyu_video(live["purpose"], live["route"]) or is_tela_video(live["purpose"], live["route"])):
+            if live and live["status"] not in TERMINAL and (is_chenyu_video(live["purpose"], live["route"]) or is_any_tela_video(live["purpose"], live["route"])):
                 live.update(status="restorable", statusLabel=STATUS_LABELS["restorable"], updatedAt=now_ms())
                 self.save_jobs()
 

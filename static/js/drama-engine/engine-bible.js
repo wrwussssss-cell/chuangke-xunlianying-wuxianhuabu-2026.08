@@ -17,6 +17,7 @@
     }
 
     function isPronounName(name) {
+        if (engine.skills?.isExcludedGenericExtra) return engine.skills.isExcludedGenericExtra(name);
         return /^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|本人|自己|对方|众人|大家)$/u.test(String(name || '').trim());
     }
 
@@ -39,6 +40,20 @@
             .replace(/[①②③④⑤⑥⑦⑧⑨⑩]\s*/gu, '')
             .replace(/[；;，,。.\s]*(?:负向边界|负面边界|禁止)[：:][^。\n]*/gu, '')
             .replace(/[；;]{2,}/gu, '；')
+            .trim();
+    }
+
+    function cleanAppearanceDescription(value, limit = 1500) {
+        return cleanText(value, limit)
+            .replace(/\r?\n\s*负面提示词[：:][\s\S]*$/u, '')
+            .replace(/画面左侧是超大人物脸部胸像[^。]*。?/gu, '')
+            .replace(/纯白色背景[，,]?\s*3D次世代动漫渲染[^。]*非对称剪影设计。?/gu, '')
+            .replace(/16:9\s*横版[^。]*(?:四视图|三视图|三张全身|同脸)[^。]*。?/gu, '')
+            .replace(/85mm\s*人像镜头感[^。]*。?/gu, '')
+            .replace(/最高画质[，,]\s*杰作[，,]\s*超精细[，,]?\s*/gu, '')
+            .replace(/[，,]?\s*全身可见[，,]\s*从头到脚都在画面内[，,]\s*正常透视[，,]\s*50mm标准镜头[，,]?/gu, '')
+            .replace(/[，,]{2,}/gu, '，')
+            .replace(/\n{3,}/gu, '\n\n')
             .trim();
     }
 
@@ -103,6 +118,8 @@
             if (!name || isPronounName(name)) continue;
             const aliases = uniqueStrings(raw?.aliases, 60);
             const found = matchEntry(next.characters, name, aliases);
+            const rawDesc = cleanAppearanceDescription(raw?.description, 1500);
+            const foundDesc = cleanAppearanceDescription(found?.description, 1500);
             const entry = {
                 name: found?.name || name,
                 baseCharacter: found?.baseCharacter || cleanText(raw?.baseCharacter, 80),
@@ -110,11 +127,8 @@
                 gender: found?.gender || normalizeGender(raw?.gender),
                 visualType: found?.visualType || normalizeVisualType(raw?.visualType),
                 aliases: uniqueStrings([...(found?.aliases || []), ...aliases, ...(found && found.name !== name ? [name] : [])].filter(x => x !== (found?.name || name)), 60),
-                description: found?.description
-                    ? (cleanText(raw?.description, 1500) && !found.description.includes(cleanText(raw?.description, 120))
-                        ? cleanText(found.description + '\n' + cleanText(raw.description, 800), 2200)
-                        : found.description)
-                    : cleanText(raw?.description, 2000),
+                // 已有完整外貌锚点（>=40字）时锁定沿用，严禁跨集叠加第二段冲突描写（如左右脸胎记互换）
+                description: foundDesc.length >= 40 ? foundDesc : (rawDesc || foundDesc),
                 voice: found?.voice || cleanVoice(raw?.voice),
                 firstAppearance: found?.firstAppearance || cleanText(raw?.firstAppearance, 80),
                 stageLook: found?.stageLook || cleanText(raw?.stageLook, 200),
@@ -191,13 +205,24 @@
         const source = cleanText(scriptText || episode?.adaptedScript || '', 50000);
         if (!source) return { bible: normalizeBible(project?.bible), assets: project?.assets || [], warnings: [] };
 
-        const promptDoc = await engine.loadPrompt('02-项目资产总表.md');
+        const skillDoc = engine.skills?.getBibleInstructions
+            ? await engine.skills.getBibleInstructions()
+            : await engine.loadPrompt('02-项目资产总表.md');
         const existingBible = normalizeBible(project?.bible);
 
         if (isCancelled?.()) throw new Error('已停止拆解。');
-        message?.('正在通读「' + (episode?.title || '本集') + '」并增量更新项目资产总表…');
+        message?.('正在按 3.0.9 Skill 通读「' + (episode?.title || '本集') + '」并增量更新项目资产总表…');
 
-        const system = promptDoc + (settings ? '\n\n' + settings : '');
+        const jsonContract =
+            '\n\n## 工作台资产建档输出合同（严格遵守）\n' +
+            '- 遵循上方 3.0.9 资产规则：只为实际在画面中出镜（含闪切回忆）或推动剧情发声的核心人物、独立物理场景与关键特写道具建档；路人群演（含「村民甲/村民乙/婆子甲/路人乙」等带甲乙丙丁编号的围观龙套）与仅口头提及未出镜的物件一律不建人物/物品卡，其简短对白在视频分镜中行内发声即可。\n' +
+            '- 人物 `description` 只写纯可视外貌与身上穿戴（严禁写剧情简介或内心活动），`gender` 必填 `男`/`女`/`无`，`englishName` 用 `Xiao Chen` 格式，`voice` 写一段自然白话听感（不含编号标签）；换装或年龄体态巨变另建造型条目并填写 `baseCharacter` 与 `stageLook`。\n' +
+            '- 场景按独立物理空间、时段与天气/布置状态分别建档，保留原稿时段，`inventory` 与 `spatialAnchors` 只写固定结构与陈设，不写人物手持物。\n' +
+            '- 若 `existingBible` 已存在相同定义，严格沿用既有 `name`/`englishName`/`gender`/`voice` 并增量合并。\n' +
+            '- 仅输出合法 JSON：\n' +
+            '`{"characters":[{"name":"","baseCharacter":"","englishName":"","gender":"男|女|无","visualType":"human|non_human_icon","firstAppearance":"","stageLook":"","aliases":[],"description":"","voice":""}],"scenes":[{"name":"","aliases":[],"timeOfDay":"","lighting":"","spatialAnchors":"","inventory":[],"visibleText":[],"description":""}],"props":[{"name":"","aliases":[],"role":"","visibleText":[],"description":""}],"warnings":[]}`';
+
+        const baseSystem = skillDoc + jsonContract + (settings ? '\n\n' + settings : '');
         const payload = {
             episodeTitle: episode?.title || '',
             style: project?.style || '真人写实',
@@ -219,8 +244,43 @@
             script: source,
         };
 
-        const raw = await llm(system, JSON.stringify(payload), context || '', true);
-        const bible = mergeBibleIncremental(existingBible, raw || {}, episode?.title || '');
+        // 通用完整性检查：识别剧本中有 ≥2 句对白/电话发声的命名角色，防止 02 漏建电话角色（如亲属/关键配角）
+        const isGenericExtra = (n) => /(?:甲|乙|丙|丁|同事|员工|邻居|村民|路人|群众|同学|学生|男生|女生|男人|女人|众人|大家|某人|服务员|保安|司机|婆子|丫鬟)$/u.test(n);
+        const speakerCounts = new Map();
+        for (const line of source.split(/\r?\n/u)) {
+            const m = line.trim().match(/^([^\s：:（(△\d]{2,6})(?:[（(](?:电话|消息)画外音[）)])?[：:]/u);
+            if (!m) continue;
+            const sp = m[1].replace(/内心声$/u, '').trim();
+            if (!sp || isPronounName(sp) || isGenericExtra(sp)) continue;
+            speakerCounts.set(sp, (speakerCounts.get(sp) || 0) + 1);
+        }
+        const importantSpeakers = [...speakerCounts.entries()].filter(([, cnt]) => cnt >= 2).map(([sp]) => sp);
+        // 同时收集 △（闪切）行里紧跟在「少女/年轻/少年」后的 2–3 字人名或明确出场人物线索
+        const flashbackText = source.split(/\r?\n/u).filter(l => /闪切|闪回/u.test(l)).join('\n');
+        const flashbackNames = new Set();
+        for (const m of flashbackText.matchAll(/(?:少女|少年|年轻的|年幼的|小时候的)?([\u4e00-\u9fa5]{2,3})(?:背对|微笑|笑着|站|端|递|摸|把|将|拦|推|喊|叫|说)/gu)) {
+            const cand = m[1];
+            if (!cand || isPronounName(cand) || isGenericExtra(cand) || /(?:大家|自己|别人|孩子|家长|老师|妈妈|爸爸|姐姐|哥哥|叔叔|阿姨|房间|客厅|门口|楼道|桌子|米饭|零钱|画面|镜头|身影|时间)/u.test(cand)) continue;
+            if ((source.match(new RegExp(cand, 'gu')) || []).length >= 2) flashbackNames.add(cand);
+        }
+
+        let raw = null;
+        let bible = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const reqSystem = attempt === 0
+                ? baseSystem
+                : (baseSystem + '\n\n【重试补漏要求】以下角色在本集剧本中明确有多次对白/电话发声或在 `△（闪切）` 回忆画面中出镜，但上一次输出漏建了人物卡，必须补充进 `characters`（完整填写 gender、纯可视外貌 description 与自然白话 voice）：' + raw.__missingChars.join('、'));
+            raw = await llm(reqSystem, JSON.stringify(payload), context || '', true);
+            bible = mergeBibleIncremental(existingBible, raw || {}, episode?.title || '');
+            const missing = [...new Set([...importantSpeakers, ...flashbackNames])].filter(
+                sp => !matchEntry(bible.characters, sp, [])
+            );
+            if (attempt === 0 && missing.length > 0) {
+                raw = { __missingChars: missing };
+                continue;
+            }
+            break;
+        }
         const mergedAssets = engine.plan?.mergeExtractedAssets
             ? engine.plan.mergeExtractedAssets(project?.assets || [], {
                 characters: bible.characters,

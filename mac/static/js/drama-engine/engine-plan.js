@@ -61,6 +61,7 @@
     }
 
     function isPronounName(name) {
+        if (engine.skills?.isExcludedGenericExtra) return engine.skills.isExcludedGenericExtra(name);
         return /^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|本人|自己|对方|众人|大家)$/u.test(String(name || '').trim());
     }
 
@@ -146,16 +147,30 @@
 
     function normalizeDialogueList(rawDialogue, source) {
         if (!Array.isArray(rawDialogue)) return [];
-        const src = String(source || '');
+        const srcLines = String(source || '').split(/\r?\n/u).map(l => l.trim()).filter(Boolean);
+        const stripPunct = s => String(s || '').replace(/[\s，,。\.、!！?？:：;；“”"'‘’…—–\-]/gu, '');
         return rawDialogue.map(item => {
             const speaker = cleanText(item?.speaker, 60);
             const text = cleanText(item?.text, 1000);
             if (!speaker || !text) return null;
-            const mode = cleanText(item?.mode, 20).toLowerCase();
-            const isInner = mode === 'inner' || new RegExp(speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*(?:内心声|心声|内心独白)[：:]', 'u').test(src);
-            const isMessage = mode === 'message' || new RegExp(speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[（(]消息(?:画外音)?[）)][：:]', 'u').test(src);
-            const isPhone = mode === 'phone' || item?.phoneOnly === true || new RegExp(speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[（(]电话(?:画外音|那头|中|里)?[）)][：:]', 'u').test(src);
-            const voiceover = Boolean(item?.voiceover || isInner || isMessage || isPhone);
+            const escSpeaker = speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const cleanSnippet = stripPunct(text).slice(0, 12);
+            // 逐行精准定位本句在原稿中的对应行，彻底杜绝同一角色有一句内心声就把该段全部开口台词都污染成画外音的 Bug！
+            const matchedLine = cleanSnippet.length >= 2
+                ? srcLines.find(line => stripPunct(line).includes(cleanSnippet))
+                : '';
+            const lineIsSpoken = Boolean(matchedLine && new RegExp('^' + escSpeaker + '[：:]', 'u').test(matchedLine));
+            const lineIsInner = Boolean(matchedLine && new RegExp('^' + escSpeaker + '\\s*(?:内心声|心声|内心独白)[：:]', 'u').test(matchedLine));
+            const lineIsMessage = Boolean(matchedLine && new RegExp('^' + escSpeaker + '[（(]消息(?:画外音)?[）)][：:]', 'u').test(matchedLine));
+            const lineIsPhone = Boolean(matchedLine && new RegExp('^' + escSpeaker + '[（(]电话(?:画外音|那头|中|里)?[）)][：:]', 'u').test(matchedLine));
+
+            const rawMode = cleanText(item?.mode, 20).toLowerCase();
+            const isInner = lineIsInner || (!lineIsSpoken && !lineIsMessage && !lineIsPhone && rawMode === 'inner');
+            const isMessage = lineIsMessage || (!lineIsSpoken && !lineIsInner && !lineIsPhone && rawMode === 'message');
+            const isPhone = lineIsPhone || (!lineIsSpoken && !lineIsInner && !lineIsMessage && (rawMode === 'phone' || item?.phoneOnly === true));
+            const voiceover = lineIsSpoken
+                ? false
+                : Boolean(isInner || isMessage || isPhone || (!matchedLine && item?.voiceover));
             return {
                 speaker,
                 text,
@@ -172,13 +187,43 @@
         const ids = [];
         const add = asset => { if (asset && !ids.includes(asset.id)) ids.push(asset.id); };
 
+        const actionLines = String(segSource || '')
+            .split(/\r?\n/u)
+            .filter(line => /^\s*△/u.test(line))
+            .join('\n');
+        const speakerSet = new Set((dialogue || []).map(l => nameKey(l.speaker)));
+        const hasActionText = actionLines.length > 0;
+
+        const isPureFlashback = hasActionText
+            && !/^\s*\d+-\d+[、\s]/mu.test(String(segSource || ''))
+            && String(segSource || '').split(/\r?\n/u).filter(l => /^\s*△/u.test(l)).every(l => /闪切|闪回/u.test(l));
+        const innerLines = String(segSource || '')
+            .split(/\r?\n/u)
+            .filter(line => /内心声[：:]/u.test(line))
+            .join('\n');
+
+        // 1) 人物：
+        //    - 纯闪回段：仅保留在 △ 闪回画面出镜或发声的角色，剔除现实场景未出镜的幽灵角色；
+        //    - 常规段：保留模型指定角色（即使 △ 行用「少女/她」代称也不误删），但剔除“只在内心声里被提及且未在 △ 出镜也未发声”的幽灵角色。
         for (const name of (Array.isArray(rawSeg?.characters) ? rawSeg.characters : [])) {
-            add(findAssetByName(assets, 'character', name));
+            const asset = findAssetByName(assets, 'character', name);
+            if (!asset) continue;
+            const charNames = [asset.name, ...(asset.aliases || [])].filter(n => n && n.length >= 2);
+            const speaks = speakerSet.has(nameKey(asset.name)) || (asset.aliases || []).some(al => speakerSet.has(nameKey(al)));
+            const inAction = !hasActionText || charNames.some(n => actionLines.includes(n));
+            const mentionedOnlyInInner = !speaks && !inAction && charNames.some(n => innerLines.includes(n));
+            if (isPureFlashback) {
+                if (speaks || inAction) add(asset);
+            } else if (!mentionedOnlyInInner) {
+                add(asset);
+            }
         }
         for (const line of dialogue) {
             const speakerAsset = findAssetByName(assets, 'character', line.speaker);
             if (speakerAsset) add(speakerAsset);
         }
+
+        // 2) 场景：区分纯闪回段（正文全部是 △（闪切）且无主场景场头）与常规/多场景段，杜绝把现实场景误绑到纯闪回段
 
         const sceneNames = [
             ...(rawSeg?.scene ? [rawSeg.scene] : []),
@@ -187,23 +232,22 @@
         let sceneId = '';
         for (const sName of sceneNames) {
             const found = findAssetByName(assets, 'scene', sName);
-            if (found) {
-                if (!sceneId) sceneId = found.id;
-                add(found);
+            if (!found) continue;
+            if (isPureFlashback) {
+                const bare = found.name.replace(/[（(][^）)]*[）)]/gu, '').trim();
+                const matchesFb = [found.name, bare, ...(found.aliases || [])].filter(n => n && n.length >= 3).some(n => actionLines.includes(n));
+                if (!matchesFb) continue;
             }
+            if (!sceneId) sceneId = found.id;
+            add(found);
         }
 
         for (const pName of (Array.isArray(rawSeg?.props) ? rawSeg.props : [])) {
             add(findAssetByName(assets, 'prop', pName));
         }
 
-        // 兜底补绑（仅扫描 △ 画面动作/闪回描写行，排除「人物：」表头、纯对白与内心声，上限 6 项）：
-        // 1) 闪回/动作行明确出镜的总表人物与场景必补绑，防漏参考图；
-        // 2) 总表关键物品仅按精确全名或显式别名（≥2字，不再盲目按「的」截短防误绑通用词）在 △ 画面行出现时补绑。
-        const actionLines = String(segSource || '')
-            .split(/\r?\n/u)
-            .filter(line => /^\s*△/u.test(line))
-            .join('\n');
+        // 3) 兜底补绑（仅扫描 △ 画面动作/闪回描写行，上限 6 项）：
+        //    确保闪回/动作行明确出镜的总表人物、场景与精确道具不漏绑，且绝不按「的」截短防误绑。
         if (actionLines) {
             for (const asset of (assets || [])) {
                 if (ids.length >= 6) break;
@@ -225,6 +269,12 @@
             }
         }
 
+        // 若纯闪回过滤后未命中任何场景，回退使用第一个有效场景避免空场景
+        if (!sceneId && sceneNames.length) {
+            const fallback = findAssetByName(assets, 'scene', sceneNames[0]);
+            if (fallback) { sceneId = fallback.id; add(fallback); }
+        }
+
         return { assets: ids, sceneId };
     }
 
@@ -233,7 +283,13 @@
         const source = cleanText(scriptText || episode?.adaptedScript || '', 50000);
         if (!source) throw new Error('本集缺少可拆段的正文内容。');
 
-        const promptDoc = await engine.loadPrompt('03-拆段与资产绑定.md');
+        const genreMode = engine.skills?.normalizeGenreMode
+            ? engine.skills.normalizeGenreMode(project?.genreMode || 'drama')
+            : 'drama';
+        const isFightMode = genreMode === 'fight-wild' || genreMode === 'fight-stable';
+        const skillDoc = engine.skills?.getPlanInstructions
+            ? await engine.skills.getPlanInstructions(genreMode)
+            : await engine.loadPrompt('03-拆段与资产绑定.md');
         const projectBible = project?.bible ? {
             characters: (project.bible.characters || []).map(c => ({
                 name: c.name, baseCharacter: c.baseCharacter, englishName: c.englishName,
@@ -255,12 +311,28 @@
         };
 
         if (isCancelled?.()) throw new Error('已停止拆解。');
-        message?.('正在依据项目资产总表拆分「' + (episode?.title || '本集') + '」段落并绑定资产…');
+        message?.('正在按 3.0.9 Skill 拆分「' + (episode?.title || '本集') + '」段落并绑定资产…');
 
-        const system = promptDoc + (settings ? '\n\n' + settings : '');
+        const jsonContract = isFightMode
+            ? '\n\n## 工作台武戏分段输出合同\n' +
+              '- 按动作交锋与阶段升级把本集划分为连续动作段落（每段 12–30 秒，按真实动作负荷定秒数，不套用文戏 48 字对白限制），保持原文完整覆盖。\n' +
+              '- 绑定本段实际出镜的 `projectBible` 人物、场景与兵器道具。\n' +
+              '- 仅输出合法 JSON：`{"synopsis":"本集概要","segments":[{"title":"","seconds":15,"paceMode":"dialogue","summary":"起势+交锋升级+胜负落点","shortReason":"","source":"","dialogue":[{"speaker":"","text":"","voiceover":false,"mode":"spoken|inner|message|phone"}],"scene":"","scenes":[],"characters":[],"props":[],"start":"起始站位与兵器","end":"出口状态与受力结果","boundaryAfter":"continuous|scene|time_short|time_long|parallel|flashback_in|flashback_out|match|sound_lead"}]}`。'
+            : '\n\n## 工作台分段与资产绑定输出合同（严格遵循上方 plan-reading.md + 运行时覆盖规则）\n' +
+              '- ' + (engine.skills?.RUNTIME_RULES?.DIVISION_TIMING || '画内台词按每秒 5 字、内心声按每秒 4 字计时；同地同时间装满 15 秒再切，最后一段不少于 5 秒。') + '\n' +
+              '- ' + (engine.skills?.RUNTIME_RULES?.CHARACTER_ADMISSION || '甲乙丙丁路人群演不建人物卡。') + '\n' +
+              '- ' + (engine.skills?.RUNTIME_RULES?.PROP_ADMISSION || '每件核心道具单独建卡，日常普通物件不建卡。') + '\n' +
+              '- 所有段落 `source` 依次拼接 100% 覆盖本集剧本，严禁相邻两段重复粘贴同一段原文；绝不把单句台词、单句内心反应或 2 句群演议论拆成独立碎片段。\n' +
+              '- 只绑定本段真实出镜或发声的 `projectBible` 资产（纯闪回段只绑闪回人物/场景，不误绑未出镜的现实角色/场景；多场景/闪回段在 `scenes` 列出本段实际拍到的全部场景）。\n' +
+              '- `dialogue` 严格逐行区分现场开口（`voiceover:false, mode:"spoken"`）与内心声/电话/消息画外音（`voiceover:true`，单人场景内心声也保持 `voiceover:true`）。\n' +
+              '- 本步只交付大纲，严禁提前输出 `shots`、`blocking`、`<Subject>` 或视频尾部。\n' +
+              '- 仅输出合法 JSON：`{"synopsis":"本集概要","segments":[{"title":"","seconds":12,"paceMode":"dialogue|performance","summary":"事件+关系变化+结尾落点","shortReason":"","source":"","dialogue":[{"speaker":"","text":"","voiceover":false,"mode":"spoken|inner|message|phone"}],"scene":"","scenes":[],"characters":[],"props":[],"start":"起始站位与道具","end":"结尾落点与状态","boundaryAfter":"continuous|scene|time_short|time_long|parallel|flashback_in|flashback_out|match|sound_lead"}]}`。';
+
+        const system = skillDoc + jsonContract + (settings ? '\n\n' + settings : '');
         const payload = {
             episodeTitle: episode?.title || '',
             style: project?.style || '真人写实',
+            genreMode,
             ratio: project?.ratio || '9:16',
             projectBible,
             existingAssets: existingAssetsSummary,
@@ -285,6 +357,10 @@
                 if (bestRaw) break;
                 throw new Error('模型未返回有效的视频段落列表，请重试。');
             }
+            if (isFightMode) {
+                bestRaw = cand;
+                break;
+            }
             const overloaded = [];
             let tinyCount = 0;
             let totalSpoken = 0;
@@ -294,30 +370,116 @@
                 const dlg = normalizeDialogueList(seg?.dialogue, segSrc);
                 const chars = dlg.reduce((n, l) => n + countSpokenChars(l.text), 0);
                 totalSpoken += chars;
-                if (chars > 65) severeCount += 1;
-                if (chars > 54) overloaded.push(`P${String(idx + 1).padStart(2, '0')}（${chars}字）`);
-                if (chars < 15 && segSrc.length < 120) tinyCount += 1;
+                if (chars > 88) severeCount += 1;
+                if (chars > 72) overloaded.push(`P${String(idx + 1).padStart(2, '0')}（${chars}字）`);
+                if (chars < 18 && segSrc.length < 180) tinyCount += 1;
             });
-            const targetSegs = Math.max(7, Math.min(18, Math.round(totalSpoken / 45) || 8));
-            const idealMaxSegs = Math.max(10, Math.min(20, targetSegs + 2));
-            const tooFew = nonSpaceSourceLen >= 1100 && cand.segments.length < Math.min(targetSegs - 1, 14);
-            const tooMany = nonSpaceSourceLen <= 2400 && (cand.segments.length > idealMaxSegs || tinyCount >= 3);
-            const score = severeCount * 100 + overloaded.length * 25 + tinyCount * 15 + (tooFew ? 40 : 0) + (tooMany ? 40 : 0);
+            const targetSegs = Math.max(6, Math.min(11, Math.round(totalSpoken / 56) || 8));
+            const idealMaxSegs = Math.max(9, Math.min(12, targetSegs + 2));
+            const tooFew = nonSpaceSourceLen >= 1300 && cand.segments.length < Math.min(targetSegs - 1, 7);
+            const tooMany = nonSpaceSourceLen <= 2600 && (cand.segments.length > idealMaxSegs || tinyCount >= 2);
+            const score = severeCount * 100 + overloaded.length * 25 + tinyCount * 30 + (tooFew ? 35 : 0) + (tooMany ? 55 : 0);
             if (score < bestScore) {
                 bestScore = score;
                 bestRaw = cand;
             }
             if (attempt < 2 && (overloaded.length || tooFew || tooMany)) {
                 const parts = [];
-                if (overloaded.length) parts.push(`以下段落有效口播超载：${overloaded.join('、')}，请把超过 54 字的段落按自然句号/问号拆到相邻两段（每段 35–52 字，严禁出现 65 字以上巨型段）`);
-                if (tooFew) parts.push(`本集总口播约 ${totalSpoken} 字，当前只拆了 ${cand.segments.length} 段过于拥挤，请均匀拆成约 ${targetSegs} 段（每段 12–15 秒、35–52 字）`);
-                if (tooMany) parts.push(`本集拆出 ${cand.segments.length} 段（含 ${tinyCount} 个碎片短段）过碎，请合并碎片收拢到约 ${targetSegs} 段`);
+                if (overloaded.length) parts.push(`以下段落有效口播超载：${overloaded.join('、')}，请把超过 72 字的段落按完整话轮拆到相邻两段（每段 40–65 字）`);
+                if (tooFew) parts.push(`本集总口播约 ${totalSpoken} 字，当前只拆了 ${cand.segments.length} 段偏少，请均匀拆成约 ${targetSegs} 个完整戏剧回合段（每段 12–15 秒、40–65 字）`);
+                if (tooMany) parts.push(`本集拆出 ${cand.segments.length} 段（含 ${tinyCount} 个过短碎片段）太碎，请将无对白过场（如楼下进门）与短反应合并进相邻完整回合，收拢到约 ${targetSegs} 段（不超过 ${idealMaxSegs} 段）`);
                 lastRetryReason = parts.join('；') + '。保持原文 100% 覆盖不删戏。';
                 continue;
             }
             break;
         }
         raw = bestRaw;
+
+        const stripNorm = s => String(s || '').replace(/\s+/gu, '');
+        const dedupeRawSegments = (list) => {
+            const out = [];
+            for (const item of (Array.isArray(list) ? list : [])) {
+                const cur = stripNorm(item?.source);
+                if (!cur) continue;
+                const prev = out.length ? stripNorm(out[out.length - 1]?.source) : '';
+                if (prev && (cur === prev || (cur.length >= 30 && prev.includes(cur)) || (prev.length >= 30 && cur.includes(prev) && cur.length <= prev.length * 1.15))) {
+                    continue;
+                }
+                out.push(item);
+            }
+            return out.length ? out : list;
+        };
+
+        const HARD_MERGE_BLOCKERS = new Set(['scene', 'time_long', 'flashback_in', 'flashback_out', 'parallel']);
+        const mergeTinySameSceneSegments = (list) => {
+            if (!Array.isArray(list) || list.length <= 2) return list;
+            const calc = (seg) => {
+                const src = cleanText(seg?.source, 4000);
+                const dlg = normalizeDialogueList(seg?.dialogue, src);
+                const spoken = dlg.reduce((n, l) => n + countSpokenChars(l.text), 0);
+                return { src, dlg, spoken };
+            };
+            const sameScene = (a, b) => {
+                const sa = nameKey(a?.scene || (Array.isArray(a?.scenes) ? a.scenes[0] : ''));
+                const sb = nameKey(b?.scene || (Array.isArray(b?.scenes) ? b.scenes[0] : ''));
+                return Boolean(sa && sb && sa === sb);
+            };
+            const combine = (a, b) => {
+                const srcA = cleanText(a?.source, 4000);
+                const srcB = cleanText(b?.source, 4000);
+                const mergedSource = srcA && srcB ? (srcA + '\n\n' + srcB) : (srcA || srcB);
+                const mergedDlg = [...(Array.isArray(a?.dialogue) ? a.dialogue : []), ...(Array.isArray(b?.dialogue) ? b.dialogue : [])];
+                const uniq = (x, y) => [...new Set([...(Array.isArray(x) ? x : []), ...(Array.isArray(y) ? y : [])].filter(Boolean))];
+                return {
+                    ...a,
+                    title: cleanText((a?.title || '') + (b?.title && b.title !== a?.title ? '·' + b.title : ''), 60),
+                    seconds: Math.min(15, Math.max(12, Math.round(((Number(a?.seconds) || 12) + (Number(b?.seconds) || 12)) * 0.6))),
+                    summary: [a?.summary, b?.summary].filter(Boolean).join('；').slice(0, 400),
+                    source: mergedSource,
+                    dialogue: mergedDlg,
+                    scenes: uniq(a?.scenes, b?.scenes),
+                    characters: uniq(a?.characters, b?.characters),
+                    props: uniq(a?.props, b?.props),
+                    end: b?.end || a?.end || '',
+                    boundaryAfter: b?.boundaryAfter || a?.boundaryAfter || 'continuous',
+                };
+            };
+            let arr = list.slice();
+            let changed = true;
+            while (changed && arr.length > 2) {
+                changed = false;
+                for (let i = 0; i < arr.length; i++) {
+                    const cur = calc(arr[i]);
+                    const isTiny = (cur.spoken < 22 && cur.src.length < 180) || (cur.spoken < 12 && cur.src.length < 240);
+                    if (!isTiny) continue;
+                    const canPrev = i > 0 && sameScene(arr[i - 1], arr[i]) && !HARD_MERGE_BLOCKERS.has(normalizeBoundary(arr[i - 1]?.boundaryAfter));
+                    const canNext = i + 1 < arr.length && sameScene(arr[i], arr[i + 1]) && !HARD_MERGE_BLOCKERS.has(normalizeBoundary(arr[i]?.boundaryAfter));
+                    let target = -1;
+                    if (canPrev && canNext) {
+                        const prevStat = calc(arr[i - 1]);
+                        const nextStat = calc(arr[i + 1]);
+                        if (prevStat.spoken + cur.spoken <= 72 && prevStat.src.length + cur.src.length <= 560 && prevStat.spoken <= nextStat.spoken) target = i - 1;
+                        else if (nextStat.spoken + cur.spoken <= 72 && nextStat.src.length + cur.src.length <= 560) target = i + 1;
+                    } else if (canPrev) {
+                        const prevStat = calc(arr[i - 1]);
+                        if (prevStat.spoken + cur.spoken <= 72 && prevStat.src.length + cur.src.length <= 560) target = i - 1;
+                    } else if (canNext) {
+                        const nextStat = calc(arr[i + 1]);
+                        if (nextStat.spoken + cur.spoken <= 72 && nextStat.src.length + cur.src.length <= 560) target = i + 1;
+                    }
+                    if (target === i - 1) {
+                        arr.splice(i - 1, 2, combine(arr[i - 1], arr[i]));
+                        changed = true;
+                        break;
+                    } else if (target === i + 1) {
+                        arr.splice(i, 2, combine(arr[i], arr[i + 1]));
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            return arr;
+        };
 
         const mergedAssets = mergeExtractedAssets(project?.assets || [], raw.assets || {}, newAsset);
         const expandOverloadedRawSegments = async (rawList) => {
@@ -326,14 +488,14 @@
                 const segSource = cleanText(item?.source, 4000);
                 const dlg = normalizeDialogueList(item?.dialogue, segSource);
                 const spoken = dlg.reduce((n, l) => n + countSpokenChars(l.text), 0);
-                if (spoken <= 72 || dlg.length < 2) {
+                if (spoken <= 95 || dlg.length < 2) {
                     out.push(item);
                     continue;
                 }
-                const pieces = Math.max(2, Math.min(5, Math.ceil(spoken / 48)));
-                const splitSystem = '你是短剧段落拆分编辑。以下单个段落有效口播达 ' + spoken + ' 字，远超 15 秒容量上限（48–52 字）。' +
-                    '请按自然话轮与动作节拍，将其均匀拆成 ' + pieces + ' 个连续段落（每段 10–15 秒、30–54 字口播），保持原场次、角色、场景、道具和全部原文对白/动作 100% 完整不删戏。' +
-                    '仅输出合法 JSON：{"segments":[{"title":"","seconds":12,"paceMode":"dialogue","summary":"","scene":"","scenes":[],"characters":[],"props":[],"source":"","dialogue":[{"speaker":"","text":"","mode":"spoken","voiceover":false}],"start":"","end":"","boundaryAfter":"continuous"}]}。';
+                const pieces = Math.max(2, Math.min(4, Math.ceil(spoken / 60)));
+                const splitSystem = '你是短剧段落拆分编辑。以下单个段落有效口播达 ' + spoken + ' 字，超过 15 秒容量。' +
+                    '请按完整话轮与动作节拍，将其拆成 ' + pieces + ' 个连续段落（每段 12–15 秒、42–65 字口播，绝不切碎，且严禁多段复制同一段原文），保持原场次、角色、场景、道具和全部原文对白/动作 100% 完整不删戏。' +
+                    '仅输出合法 JSON：{"segments":[{"title":"","seconds":14,"paceMode":"dialogue","summary":"","scene":"","scenes":[],"characters":[],"props":[],"source":"","dialogue":[{"speaker":"","text":"","mode":"spoken","voiceover":false}],"start":"","end":"","boundaryAfter":"continuous"}]}。';
                 try {
                     const splitRes = await llm(splitSystem, JSON.stringify({
                         targetPieces: pieces,
@@ -349,17 +511,22 @@
                         },
                     }), '', true);
                     if (Array.isArray(splitRes?.segments) && splitRes.segments.length >= 2) {
-                        splitRes.segments.forEach((sub, sIdx) => {
-                            out.push({
-                                ...sub,
-                                scene: sub.scene || item.scene,
-                                scenes: Array.isArray(sub.scenes) && sub.scenes.length ? sub.scenes : item.scenes,
-                                characters: Array.isArray(sub.characters) && sub.characters.length ? sub.characters : item.characters,
-                                props: Array.isArray(sub.props) ? sub.props : item.props,
-                                boundaryAfter: sIdx === splitRes.segments.length - 1 ? (sub.boundaryAfter || item.boundaryAfter) : (sub.boundaryAfter || 'continuous'),
+                        const dedupedSplit = dedupeRawSegments(splitRes.segments);
+                        const splitTotalLen = dedupedSplit.reduce((n, s) => n + stripNorm(s?.source).length, 0);
+                        const origLen = stripNorm(segSource).length;
+                        if (dedupedSplit.length >= 2 && splitTotalLen <= Math.max(origLen * 1.4, origLen + 120)) {
+                            dedupedSplit.forEach((sub, sIdx) => {
+                                out.push({
+                                    ...sub,
+                                    scene: sub.scene || item.scene,
+                                    scenes: Array.isArray(sub.scenes) && sub.scenes.length ? sub.scenes : item.scenes,
+                                    characters: Array.isArray(sub.characters) && sub.characters.length ? sub.characters : item.characters,
+                                    props: Array.isArray(sub.props) ? sub.props : item.props,
+                                    boundaryAfter: sIdx === dedupedSplit.length - 1 ? (sub.boundaryAfter || item.boundaryAfter) : (sub.boundaryAfter || 'continuous'),
+                                });
                             });
-                        });
-                        continue;
+                            continue;
+                        }
                     }
                 } catch (_) {}
                 out.push(item);
@@ -367,16 +534,19 @@
             return out;
         };
 
-        const balancedRawSegments = await expandOverloadedRawSegments(raw.segments);
+        const rawClean = dedupeRawSegments(raw.segments);
+        const balancedRawSegments = isFightMode ? rawClean : mergeTinySameSceneSegments(dedupeRawSegments(await expandOverloadedRawSegments(rawClean)));
         const segments = balancedRawSegments.map((item, idx) => {
             const segSource = cleanText(item?.source, 4000);
             const dialogue = normalizeDialogueList(item?.dialogue, segSource);
             const bound = bindSegmentAssets(item, dialogue, mergedAssets, segSource);
             const spokenChars = dialogue.reduce((n, l) => n + countSpokenChars(l.text), 0);
+            const naturalSpeechSec = dialogue.reduce((n, l) => n + countSpokenChars(l.text) / (l.voiceover ? 4 : 5), 0);
             const rawSec = Number(item?.seconds);
-            const seconds = Number.isFinite(rawSec) && rawSec >= 10 && rawSec <= 20
+            const maxSec = isFightMode ? 30 : 15;
+            const seconds = Number.isFinite(rawSec) && rawSec >= 8 && rawSec <= maxSec
                 ? Math.round(rawSec)
-                : Math.max(10, Math.min(15, Math.ceil(spokenChars / 3.5 + 2)));
+                : Math.max(10, Math.min(maxSec, Math.ceil(naturalSpeechSec + 2)));
             const paceMode = spokenChars > 36 ? 'dialogue' : normalizePaceMode(item?.paceMode);
             return {
                 id: uid(),
@@ -385,7 +555,7 @@
                 paceMode,
                 summary: cleanText(item?.summary, 400),
                 shortReason: cleanText(item?.shortReason, 200),
-                naturalSeconds: Number((spokenChars / 3.5 + 2).toFixed(2)),
+                naturalSeconds: Number((naturalSpeechSec + 2).toFixed(2)),
                 spokenChars,
                 source: segSource,
                 dialogue,
@@ -416,7 +586,9 @@
         const segments = episode?.segments || [];
         if (!segments.length) throw new Error('本集尚无段落，请先拆段。');
 
-        const promptDoc = await engine.loadPrompt('03-拆段与资产绑定.md');
+        const promptDoc = engine.skills?.getPlanInstructions
+            ? await engine.skills.getPlanInstructions(project?.genreMode || 'drama')
+            : await engine.loadPrompt('03-拆段与资产绑定.md');
         message?.('正在依据项目资产总表为「' + (episode?.title || '本集') + '」重新识别与绑定资产…');
 
         const system = promptDoc +

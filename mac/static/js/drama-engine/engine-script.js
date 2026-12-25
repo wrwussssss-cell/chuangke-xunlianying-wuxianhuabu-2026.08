@@ -1,20 +1,8 @@
-/* global window, fetch */
+/* global window */
 (function () {
     'use strict';
     const root = typeof window !== 'undefined' ? window : globalThis;
     const engine = root.DramaEngine = root.DramaEngine || {};
-
-    const PROMPT_DIR = '/static/drama-prompts/';
-
-    async function loadPrompt(fileName) {
-        if (typeof engine.promptLoader === 'function') {
-            return String(await engine.promptLoader(fileName) || '').trim();
-        }
-        const url = PROMPT_DIR + encodeURIComponent(fileName) + '?t=' + Date.now();
-        const resp = await fetch(url, { cache: 'no-store' });
-        if (!resp.ok) throw new Error('无法读取外置提示词文件：' + fileName + '（HTTP ' + resp.status + '）');
-        return String(await resp.text() || '').trim();
-    }
 
     function cleanText(value, limit = 6000) {
         return String(value ?? '').replace(/\r\n?/gu, '\n').trim().slice(0, limit);
@@ -41,14 +29,14 @@
 
     function scriptHash(source, kind) {
         const text = String(source || '').trim();
-        return ['clean-v2', kind || '剧本', text.length, text.slice(0, 80), text.slice(-80)].join('::');
+        return ['skill-3.0.9', kind || '剧本', text.length, text.slice(0, 80), text.slice(-80)].join('::');
     }
 
     function normalizeDropped(raw) {
         if (!Array.isArray(raw)) return [];
         return raw.map(item => {
-            if (typeof item === 'string') return { text: cleanText(item, 200), reason: '标题/备注' };
-            return { text: cleanText(item?.text, 200), reason: cleanText(item?.reason, 40) || '标题/备注' };
+            if (typeof item === 'string') return { text: cleanText(item, 200), reason: '非剧情标注' };
+            return { text: cleanText(item?.text, 200), reason: cleanText(item?.reason, 40) || '非剧情标注' };
         }).filter(item => item.text);
     }
 
@@ -104,6 +92,13 @@
         };
     }
 
+    const JSON_OUTPUT_CONTRACT =
+        '\n\n## 工作台输出格式要求（严格遵守）\n' +
+        '- 严格按上方 Skill 完成整理/改编，若 `existingBible` 已存在既有角色与场景名称，沿用其标准称谓保持跨集一致。\n' +
+        '- 当小说原稿中出现交代前因、暗中作案、回忆或过往经历的插叙段落（例如「前天夜里亲手下毒」「小时候去蹭饭」「那年母亲惨死」），必须将其写成可视化的 `△（闪切）` 画面行（明确写出闪回地点、时间与关键动作/道具，如 `△（闪切）前夜昏暗的牛棚里，柳翠娘蹲在牛槽前，把半包碾碎的断肠草拌进麦麸。`），再配角色内心声画外音，严禁压缩成纯一句内心声跳过画面。\n' +
+        '- 仅输出合法 JSON（禁止额外说明文字）：\n' +
+        '`{"script":"完整标准可拍剧本纯文本（含场次标题、人物行、△动作行、角色：台词、角色内心声：、独立音效行）","summary":"本集一句话梗概","droppedText":[{"text":"剥离的非剧情原文","reason":"原因"}],"adaptedVoiceovers":[{"speaker":"角色名","line":"内心声原句","sourceEvidence":"原稿依据"}]}`';
+
     async function adaptEpisodeScript(ctx) {
         const { episode, outlineEntry, settings = '', context = '', kind = '剧本', project, llm, message, isCancelled } = ctx;
         const rawSource = String(outlineEntry?.originalSource || episode?.originalSource || outlineEntry?.source || '').trim();
@@ -122,7 +117,9 @@
             };
         }
 
-        const promptDoc = await loadPrompt('01-剧本整理.md');
+        const skillDoc = engine.skills?.getScriptInstructions
+            ? await engine.skills.getScriptInstructions(kind)
+            : await engine.loadPrompt('01-剧本整理.md');
         const crossBatch = buildCrossBatchContext(project, episode);
 
         const chunks = splitIntoChunks(rawSource, 12000);
@@ -134,7 +131,7 @@
         for (let i = 0; i < chunks.length; i++) {
             if (isCancelled?.()) throw new Error('已停止拆解。');
             const partTag = chunks.length > 1 ? '（第 ' + (i + 1) + '/' + chunks.length + ' 段）' : '';
-            message?.('正在整理「' + (episode?.title || '本集') + '」为标准可拍剧本' + partTag + '…');
+            message?.('正在按 3.0.9 Skill 整理「' + (episode?.title || '本集') + '」为标准可拍剧本' + partTag + '…');
             const payload = {
                 episodeTitle: episode?.title || '',
                 kind,
@@ -144,14 +141,14 @@
                 context: context || undefined,
                 source: chunks[i],
             };
-            const baseSystem = promptDoc + (settings ? '\n\n' + settings : '');
-            const hasMemoryCues = kind === '小说' && /(?:回忆|小时候|前夜|恍惚间出现|眼前恍惚|记忆中|过往|曾经被|想当初)/u.test(chunks[i]);
+            const baseSystem = skillDoc + JSON_OUTPUT_CONTRACT + (settings ? '\n\n' + settings : '');
+            const hasMemoryCues = kind === '小说' && /(?:回忆|小时候|前夜|前天夜里|前天|昨夜|昨晚|那夜|那晚|多年前|几年前|恍惚间出现|眼前恍惚|记忆中|过往|曾经被|想当初|根本不是.*而是)/u.test(chunks[i]);
             let raw = null;
             let script = '';
             for (let attempt = 0; attempt < 2; attempt++) {
                 const reqSystem = attempt === 0
                     ? baseSystem
-                    : (baseSystem + '\n\n【重试修正要求】原稿包含明确的回忆/过往人物与空间画面，上一次输出遗漏了 `△（闪切）` 画面！请把每处不同地点的回忆具象化为 `△（闪切）[具体回忆空间名（回忆·时段）]：[具体人物与画面动作]`，并把闪回里出镜的人物写入本场 `人物：` 行。');
+                    : (baseSystem + '\n\n【重试修正】原稿包含回忆/过往画面信息，请依 Skill「看得见的演出来」原则，将回忆空间与画面写为 `△（闪切）…` 并把闪回中出镜的人物列入本场 `人物：` 行。');
                 raw = await llm(reqSystem, JSON.stringify(payload), context || '', true);
                 script = cleanText(raw?.script || raw?.adaptedScript || '', 50000);
                 if (!script || script.length < Math.min(20, chunks[i].length)) {
@@ -165,7 +162,7 @@
             }
             scriptParts.push(script);
             if (!summary && raw?.summary) summary = cleanText(raw.summary, 240);
-            droppedAll.push(...normalizeDropped(raw?.droppedText));
+            droppedAll.push(...normalizeDropped(raw?.droppedText || raw?.removed));
             adaptedVoiceoversAll.push(...normalizeAdaptedVoiceovers(raw?.adaptedVoiceovers));
         }
 
@@ -180,7 +177,16 @@
         };
     }
 
-    engine.loadPrompt = loadPrompt;
+    if (typeof engine.loadPrompt !== 'function') {
+        engine.loadPrompt = async function loadPrompt(fileName) {
+            if (typeof engine.promptLoader === 'function') {
+                return String(await engine.promptLoader(fileName) || '').trim();
+            }
+            const resp = await fetch('/static/drama-prompts/' + encodeURIComponent(fileName) + '?t=' + Date.now(), { cache: 'no-store' });
+            if (!resp.ok) throw new Error('无法读取外置提示词文件：' + fileName + '（HTTP ' + resp.status + '）');
+            return String(await resp.text() || '').trim();
+        };
+    }
     engine.cleanText = cleanText;
     engine.script = {
         scriptHash,

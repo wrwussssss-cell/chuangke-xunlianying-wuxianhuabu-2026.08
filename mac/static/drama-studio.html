@@ -322,6 +322,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <div class="config">
         <label>内容类型<select id="homeKind"><option>剧本</option><option>小说</option></select></label>
         <label>制作风格<select id="homeStyle"></select></label>
+        <label>题材模式<select id="homeGenreMode"></select></label>
         <label>成片比例<select id="homeRatio"></select></label>
         <label>文字模型<select id="homePlanner"><option value="">正在读取文字模型…</option></select></label>
     </div>
@@ -362,7 +363,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <div id="plan" class="stack"></div>
     <div class="script-settings stack">
       <div class="project-fields"><label>项目名<input id="title" maxlength="100" autocomplete="off"></label><label id="novelSplitField" hidden>小说分集方式<select id="novelSplit"><option value="story">AI 按情节分集（每集 1–2 分钟）</option><option value="even">按字数平均分</option><option value="single">整段作为一集</option></select></label><label id="targetEpisodesField" hidden>集数<input id="targetEpisodes" type="number" min="2" max="200"></label></div>
-      <div class="config"><label>内容类型<select id="inputKind"><option>剧本</option><option>小说</option></select></label><label>制作风格<select id="style"><option>真人写实</option><option>3D 漫剧</option></select></label><label>成片比例<select id="ratio"><option>9:16</option><option>16:9</option><option>1:1</option></select></label><label>文字模型<select id="planner"></select></label></div>
+      <div class="config"><label>内容类型<select id="inputKind"><option>剧本</option><option>小说</option></select></label><label>制作风格<select id="style"><option>真人写实</option><option>3D 漫剧</option></select></label><label>题材模式<select id="genreMode"><option value="drama">文戏 · MiniMax H3（10–15秒）</option><option value="fight-wild">武戏 · 仙侠疯癫多镜</option><option value="fight-stable">武戏 · 30秒一镜到底</option></select></label><label>成片比例<select id="ratio"><option>9:16</option><option>16:9</option><option>1:1</option></select></label><label>文字模型<select id="planner"></select></label></div>
       <div class="bar"><small id="planWait" class="muted" aria-live="off"></small><div class="actions"><button id="save" type="button">保存项目</button><button id="analyze" class="primary" type="button">AI 拆段</button><button id="cancelPlan" type="button" hidden>停止拆解</button><button id="confirmPlan" type="button">确认计划</button></div></div>
     </div>
   </div>
@@ -370,7 +371,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <section id="assets" class="panel stack" hidden>
   <div class="bar"><div><h2>本集资产</h2><p id="assetProgress" class="muted"></p></div>
     <div id="assetEpisodeSelect"><label id="episodeField" class="episode-select"><span class="screen-reader">当前分集</span><select id="episode"></select></label></div>
-    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.24.6" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
+    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.25.1" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
   </div>
   <div class="actions"><small id="characterArchiveStatus" role="status"></small><button id="retryCharacterArchive" type="button" hidden>重试归档</button><a id="characterArchiveLink" target="_blank" rel="noopener">查看本项目人物 ↗</a></div>
   <p id="assetBatchProgress" class="muted" role="status"></p>
@@ -585,7 +586,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted"></small></div>
       <div class="actions">
         <button id="libraryPickerRefresh" type="button">刷新</button>
-        <a class="action" href="/static/asset-manager.html?v=2026.12.24.6" target="_blank" rel="noopener">打开素材库管理 ↗</a>
+        <a class="action" href="/static/asset-manager.html?v=2026.12.25.1" target="_blank" rel="noopener">打开素材库管理 ↗</a>
         <button data-close-dialog="libraryPickerDialog" type="button">关闭</button>
       </div>
     </div>
@@ -633,9 +634,9 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <dialog id="workflows"><div class="stack">
 <div class="bar"><h2>生成线路</h2><button id="closeConfig" type="button">关闭</button></div>
 <div class="config"><label>用途<select id="workflowKind"><option value="image">资产图</option><option value="storyboard">分镜图</option><option value="video">段落视频</option></select></label>
-<label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI（127.0.0.1:8188）</option><option value="tela">本机 Tela（RTX 4080 · FL2VA / Ref2VA）</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
+<label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI（127.0.0.1:8188）</option><option value="tela">本机 Tela（RTX 4080 · FL2VA / Ref2VA）</option><option value="colab-tela" hidden>远程 Colab Pro（Tela · H3 Ref2VA）</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
 <div id="comfyGeneration" class="stack">
-  <div class="bar"><small class="muted">支持本机自动连接 ComfyUI、短剧三流自动匹配（场景/物品、3D漫剧人物、真人人物）与 8 图视频映射。</small><a class="action" href="/static/comfyui-settings.html?v=2026.12.24.6" target="_blank" rel="noopener">打开工作流设置 ↗</a></div>
+  <div class="bar"><small class="muted">支持本机自动连接 ComfyUI、短剧三流自动匹配（场景/物品、3D漫剧人物、真人人物）与 8 图视频映射。</small><a class="action" href="/static/comfyui-settings.html?v=2026.12.25.1" target="_blank" rel="noopener">打开工作流设置 ↗</a></div>
   <div id="comfyConnectBar" class="stack" style="gap:6px;padding:8px 10px;border:1px solid var(--line,#2a3242);border-radius:8px;background:rgba(255,255,255,.02)">
     <div class="bar" style="gap:8px;flex-wrap:wrap">
       <small id="comfyConnectStatus" class="muted" role="status">正在检测本地 ComfyUI 连接…</small>
@@ -733,14 +734,70 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     </div>
   </details>
 </div>
+<div id="colabTelaGeneration" class="stack" hidden>
+  <div class="stack" style="gap:8px;padding:10px 12px;border:1px solid var(--line,#2a3242);border-radius:8px;background:rgba(255,255,255,.02)">
+    <small class="muted">专属远程 Google Colab Pro（L4 / A100）Linux 版 Tela 路线：仅使用 H3 Ref2VA 权重（支持 0–8 张参考图 + 同步音频），不占用本地显卡、不卸载本地 ComfyUI 显存。</small>
+    <div class="config">
+      <label style="grid-column:span 2">Colab Pro 隧道地址（https://xxx.trycloudflare.com）<input id="colabTelaServerUrl" type="url" placeholder="https://xxxx.trycloudflare.com"></label>
+      <label>访问令牌 Token（可选）<input id="colabTelaAuthToken" type="password" placeholder="留空则保持已保存令牌" autocomplete="off"></label>
+    </div>
+    <div class="bar" style="gap:8px;flex-wrap:wrap">
+      <div class="actions" style="gap:6px">
+        <button id="colabTelaTestBtn" type="button">测试连接并扫描远程模型</button>
+        <a class="action" id="colabTelaDownloadNotebook" href="/api/colab-tela/notebook" download="Colab_Pro_Tela_Ref2VA.ipynb">下载 Colab Pro 启动笔记本 (.ipynb)</a>
+      </div>
+      <small id="colabTelaRemoteStatus" class="muted" role="status">尚未连接远程 Colab Pro</small>
+    </div>
+  </div>
+  <div class="config">
+    <label>模型模式<input type="text" value="H3 Ref2VA（0–8 张参考图 + 同步音频）" readonly></label>
+    <label>画面像素数（MP）<input id="colabTelaMegapixels" type="number" min="0.5" max="1.5" step="0.01" value="1"></label>
+    <label>成片尺寸（跟随项目）<output id="colabTelaFrameSize" for="colabTelaMegapixels" aria-live="polite"></output></label>
+  </div>
+  <div class="config">
+    <label>主模型（--checkpoint）<select id="colabTelaCheckpoint"></select></label>
+    <label>文本编码器（--text-encoder）<select id="colabTelaTextEncoder"></select></label>
+  </div>
+  <div class="config">
+    <label>LoRA 1（如 Turbo / Pika 加速）<select id="colabTelaLora"></select></label>
+    <label>LoRA 1 权重<input id="colabTelaLoraWeight" value="1.0" placeholder="1.0"></label>
+    <label>LoRA 1 模式<select id="colabTelaLoraMode"><option value="fold">fold（折叠加速）</option><option value="branch">branch</option><option value="ref">ref</option></select></label>
+  </div>
+  <div class="config">
+    <label>LoRA 2（可选叠加）<select id="colabTelaLora2"></select></label>
+    <label>LoRA 2 权重<input id="colabTelaLora2Weight" value="0.4" placeholder="0.4"></label>
+    <label>LoRA 2 模式<select id="colabTelaLora2Mode"><option value="fold">fold</option><option value="branch">branch</option><option value="ref">ref</option></select></label>
+  </div>
+  <div class="config">
+    <label>采样步数（--steps，无 knots 时生效）<input id="colabTelaSteps" type="number" min="1" max="60" placeholder="8"></label>
+    <label>采样器（--sampler）<select id="colabTelaSampler"><option value="euler">euler（默认）</option><option value="lcm">lcm</option><option value="res_multistep">res_multistep</option><option value="res_2s">res_2s</option><option value="er_sde">er_sde</option><option value="euler_ancestral">euler_ancestral</option><option value="dpmpp_2m">dpmpp_2m</option><option value="dpmpp_2m_sde">dpmpp_2m_sde</option><option value="dpmpp_3m_sde">dpmpp_3m_sde</option><option value="piflow">piflow</option></select></label>
+    <label>CFG<input id="colabTelaCfg" value="1.0" placeholder="1.0"></label>
+    <label>Shift<input id="colabTelaShift" value="6/3" placeholder="6/3"></label>
+  </div>
+  <div class="config">
+    <label>音频<select id="colabTelaAudio"><option value="generate">生成同步音频（--audio generate）</option><option value="none">静音无音轨（--audio none）</option></select></label>
+    <label>远程显存预算（auto 自动适配 L4/A100）<input id="colabTelaVramBudget" value="auto" placeholder="auto"></label>
+    <label>Spark 加速<select id="colabTelaSpark"><option value="on">开启（on）</option><option value="off">关闭（off）</option></select></label>
+    <label>Ref2VA 参考图修饰<select id="colabTelaRefModifier"><option value="match">match（对齐 ComfyUI）</option><option value="max">max</option><option value="none">不加修饰</option></select></label>
+  </div>
+  <div class="bar" style="gap:8px;flex-wrap:wrap">
+    <label style="flex:1;min-width:220px">时间表（--knots，留空则按上方步数采样）<input id="colabTelaKnots" placeholder="留空按 --steps；Pika Flex 6步可点击快捷填入"></label>
+    <div class="actions" style="align-self:end">
+      <button id="colabTelaQuickTurbo" type="button" title="自动选中 H3 Turbo 加速 LoRA 并设为 8 步">⚡ 一键挂 Turbo 8 步</button>
+      <button id="colabTelaQuickPika" type="button">填入 Pika Flex 6 步</button>
+      <button id="colabTelaResetPreset" type="button">恢复 Colab Ref2VA 默认</button>
+    </div>
+  </div>
+</div>
 <div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label><label id="apiImageConcurrencyField" hidden>生图并发数<select id="apiImageConcurrency"><option value="1">1 路</option><option value="2">2 路</option><option value="3" selected>3 路</option><option value="5">5 路</option></select></label><label id="apiVideoConcurrencyField" hidden>视频并发数<select id="apiVideoConcurrency"><option value="1">1 路</option><option value="3">3 路</option><option value="5">5 路</option><option value="10">10 路</option></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button type="button" hidden id="setupT8">前往 API 设置</button><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
-<script src="/static/js/drama-b/bridge.js?v=2026.12.24.6"></script>
-<script src="/static/js/drama-engine/engine-script.js?v=2026.12.24.6"></script>
-<script src="/static/js/drama-engine/engine-bible.js?v=2026.12.24.6"></script>
-<script src="/static/js/drama-engine/engine-plan.js?v=2026.12.24.6"></script>
-<script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.24.6"></script>
-<script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.24.6"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.24.6"></script>
+<script src="/static/js/drama-b/bridge.js?v=2026.12.25.1"></script>
+<script src="/static/js/drama-engine/engine-skills.js?v=2026.12.25.1"></script>
+<script src="/static/js/drama-engine/engine-script.js?v=2026.12.25.1"></script>
+<script src="/static/js/drama-engine/engine-bible.js?v=2026.12.25.1"></script>
+<script src="/static/js/drama-engine/engine-plan.js?v=2026.12.25.1"></script>
+<script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.25.1"></script>
+<script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.25.1"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.25.1"></script>
 </body></html>

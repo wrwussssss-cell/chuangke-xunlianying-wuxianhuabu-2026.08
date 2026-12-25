@@ -1,0 +1,7 @@
+interface:
+  display_name: "MiniMax 文戏资产与提示词"
+  short_description: "剧本计划、角色形象与声音资产、逐段或一键编排、审阅后创建文戏"
+  default_prompt: "使用 $minimax-drama-prompt 读取剧本并生成计划卡，先审核人物、场景、文字声线与剧情；确认计划后再显示资产制作卡，一起准备人物场景图片和可选声音；素材确认后逐段或一键编排分镜，审阅后创建带提示词和角色声音的文戏节点。"
+
+policy:
+  allow_implicit_invocation: true

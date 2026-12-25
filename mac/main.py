@@ -2398,12 +2398,15 @@ def check_update():
 UPDATE_DRAMA_RUNTIME_FILES = {
     "drama_integration.py",
     "tela_runner.py",
+    "colab_tela_runner.py",
     "一键下沉-智能体1工作区/drama_base.py",
     "一键下沉-智能体3工作区/auto_core.py",
     "一键下沉-智能体3工作区/auto_runs.py",
     "一键下沉-智能体3工作区/drama_auto_router.py",
 }
 UPDATE_WORKFLOW_RUNTIME_FILES = {
+    "tools/colab-tela/colab_tela_worker.py",
+    "tools/colab-tela/Colab_Pro_Tela_Ref2VA.ipynb",
     "workflows/LTXDirectorv2-API.json",
     "workflows/LTXDirectorv2-API.config.json",
     "workflows/drama-moss-scene-prop.json",
@@ -2833,6 +2836,77 @@ def validate_staged_update(staging_root: str, root_files: List[str], static_file
             "static/drama-prompts/06-题材扩展-动作武侠打猎.md",
             "static/drama-prompts/README.md",
         )
+        if b"/api/colab-tela/" in main_source or b"engine-skills.js" in studio_html.read_bytes():
+            required += (
+                "static/js/drama-engine/engine-skills.js",
+                "static/drama-skills/README.md",
+                "static/drama-skills/closed-drama/SKILL.md",
+                "static/drama-skills/closed-drama/agent-skill.json",
+                "static/drama-skills/closed-drama/agents/openai.yaml",
+                "static/drama-skills/closed-drama/references/approved-format-example.md",
+                "static/drama-skills/closed-drama/references/emotion-performance-library.md",
+                "static/drama-skills/closed-fight-stable/SKILL.md",
+                "static/drama-skills/closed-fight-wild/SKILL.md",
+                "static/drama-skills/closed-fight-wild/agent-skill.json",
+                "static/drama-skills/closed-fight-wild/agents/openai.yaml",
+                "static/drama-skills/closed-fight-wild/references/action-patterns.md",
+                "static/drama-skills/closed-fight-wild/references/cases/00-original-style-excerpts.md",
+                "static/drama-skills/closed-fight-wild/references/cases/01-coin-swordsman.md",
+                "static/drama-skills/closed-fight-wild/references/cases/02-blood-umbrella.md",
+                "static/drama-skills/closed-fight-wild/references/cases/03-phoenix-buddha.md",
+                "static/drama-skills/closed-fight-wild/references/cases/04-taoist-dragon.md",
+                "static/drama-skills/closed-fight-wild/references/cases/index.md",
+                "static/drama-skills/closed-fight-wild/references/directing-manual.md",
+                "static/drama-skills/closed-fight-wild/references/prompt-template.md",
+                "static/drama-skills/closed-fight-wild/references/revision-checklist.md",
+                "static/drama-skills/closed-fight-wild/references/style-contract.md",
+                "static/drama-skills/closed-mj-assets/SKILL.md",
+                "static/drama-skills/closed-mj-assets/agent-skill.json",
+                "static/drama-skills/closed-mj-assets/references/approach-matrix.md",
+                "static/drama-skills/closed-mj-assets/references/construction-method.md",
+                "static/drama-skills/closed-mj-assets/references/failure-modes.md",
+                "static/drama-skills/closed-mj-assets/references/grading-rubric.md",
+                "static/drama-skills/closed-mj-assets/references/model-parameters.md",
+                "static/drama-skills/closed-mj-assets/references/params-shared.md",
+                "static/drama-skills/closed-mj-assets/references/translation-zh.md",
+                "static/drama-skills/closed-mj-assets/references/vocabulary.md",
+                "static/drama-skills/drama-ip-scout/SKILL.md",
+                "static/drama-skills/gpt-3d-drama-assets/SKILL.md",
+                "static/drama-skills/gpt-3d-drama-assets/references/character.md",
+                "static/drama-skills/gpt-3d-drama-assets/references/scene.md",
+                "static/drama-skills/gpt-live-action-character-sheet/SKILL.md",
+                "static/drama-skills/manju-character-design/SKILL.md",
+                "static/drama-skills/manju-character-design/assets/示例-单人卡-陈师元.txt",
+                "static/drama-skills/manju-character-design/references/出稿规范.md",
+                "static/drama-skills/manju-character-design/references/已定稿人物.md",
+                "static/drama-skills/manju-character-design/references/提示词模板.md",
+                "static/drama-skills/manju-character-design/references/设计法则.md",
+                "static/drama-skills/manju-character-design/references/质检清单.md",
+                "static/drama-skills/manju-character-design/references/项目设定总表.md",
+                "static/drama-skills/minimax-drama-prompt/SKILL.md",
+                "static/drama-skills/minimax-drama-prompt/agent-skill.json",
+                "static/drama-skills/minimax-drama-prompt/agents/openai.yaml",
+                "static/drama-skills/minimax-drama-prompt/references/approved-format-example.md",
+                "static/drama-skills/minimax-drama-prompt/references/plan-reading.md",
+                "static/drama-skills/minimax-drama-prompt/references/prompt-contract.md",
+                "static/drama-skills/minimax-drama-prompt/references/script-asset-workflow.md",
+                "static/drama-skills/minimax-drama-prompt/references/single-image-flow.md",
+                "static/drama-skills/minimax-drama-prompt/scripts/count_dialogue_budget.py",
+                "static/drama-skills/minimax-drama-prompt/scripts/validate_prompt_contract.py",
+                "static/drama-skills/minimax-fight-assets/SKILL.md",
+                "static/drama-skills/novel-to-script/SKILL.md",
+                "static/drama-skills/novel-to-script/agent-skill.json",
+                "static/drama-skills/novel-to-script/references/hooks.md",
+                "static/drama-skills/script-normalize/SKILL.md",
+                "static/drama-skills/script-normalize/agent-skill.json",
+                "static/drama-skills/shared-assets/SKILL.md",
+                "static/drama-skills/studio-assets-3d/SKILL.md",
+                "static/drama-skills/studio-character-assets/SKILL.md",
+                "static/drama-skills/studio-scene-assets/SKILL.md",
+                "static/release-runtime/tools/colab-tela/colab_tela_worker.py",
+                "static/release-runtime/tools/colab-tela/Colab_Pro_Tela_Ref2VA.ipynb",
+                "static/release-runtime/colab_tela_runner.py",
+            )
         for rel in required:
             target = Path(staging_root) / rel
             if rel not in static_files or not target.is_file() or not target.stat().st_size:
@@ -18173,8 +18247,117 @@ async def canvas_tela_video_cancel(task_id: str):
         raise HTTPException(status_code=404, detail="找不到对应的本机 Tela 任务。")
     return job
 
+
+_COLAB_TELA_RUNNER = None
+_COLAB_TELA_RUNNER_LOCK = Lock()
+
+def get_colab_tela_runner():
+    global _COLAB_TELA_RUNNER
+    import colab_tela_runner as _ctr
+    with _COLAB_TELA_RUNNER_LOCK:
+        if _COLAB_TELA_RUNNER is None or os.path.abspath(_COLAB_TELA_RUNNER.runtime_dir) != os.path.abspath(RUNTIME_DIR):
+            _COLAB_TELA_RUNNER = _ctr.ColabTelaRunner(RUNTIME_DIR, OUTPUT_OUTPUT_DIR, output_file_from_url)
+        else:
+            _COLAB_TELA_RUNNER.assets_output_dir = os.path.abspath(OUTPUT_OUTPUT_DIR)
+        return _COLAB_TELA_RUNNER
+
+def _colab_tela_notebook_path() -> str:
+    return os.path.join(BASE_DIR, "tools", "colab-tela", "Colab_Pro_Tela_Ref2VA.ipynb")
+
+@app.get("/api/colab-tela/config")
+async def get_colab_tela_config():
+    runner = get_colab_tela_runner()
+    return {
+        "ok": True,
+        "config": runner.public_config(),
+        "notebook_available": os.path.isfile(_colab_tela_notebook_path()),
+    }
+
+@app.put("/api/colab-tela/config")
+async def put_colab_tela_config(payload: Dict[str, Any] = None):
+    runner = get_colab_tela_runner()
+    try:
+        runner.save_config(payload or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "config": runner.public_config(),
+        "notebook_available": os.path.isfile(_colab_tela_notebook_path()),
+    }
+
+@app.post("/api/colab-tela/preset/reset")
+async def reset_colab_tela_preset():
+    runner = get_colab_tela_runner()
+    runner.reset_config_to_defaults()
+    return {"ok": True, "config": runner.public_config()}
+
+@app.post("/api/colab-tela/test")
+async def test_colab_tela_connection(payload: Optional[Dict[str, Any]] = None):
+    runner = get_colab_tela_runner()
+    return await asyncio.to_thread(
+        runner.test_connection,
+        payload if isinstance(payload, dict) and payload else None,
+    )
+
+@app.get("/api/colab-tela/notebook")
+async def download_colab_tela_notebook():
+    path = _colab_tela_notebook_path()
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="找不到 Colab Pro 启动笔记本文件。")
+    return FileResponse(
+        path,
+        media_type="application/x-ipynb+json",
+        filename="Colab_Pro_Tela_Ref2VA.ipynb",
+    )
+
+@app.get("/api/canvas-video/colab-tela/{task_id}")
+async def canvas_colab_tela_video_status(task_id: str):
+    runner = get_colab_tela_runner()
+    job = runner.get_job(task_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="找不到对应的远程 Colab Tela 任务。")
+    return job
+
+@app.post("/api/canvas-video/colab-tela/{task_id}/cancel")
+async def canvas_colab_tela_video_cancel(task_id: str):
+    runner = get_colab_tela_runner()
+    job = runner.cancel_job(task_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="找不到对应的远程 Colab Tela 任务。")
+    return job
+
+
 @app.post("/api/canvas-video")
 async def canvas_video(payload: CanvasVideoRequest):
+    if payload.provider_id == "colab-tela":
+        runner = get_colab_tela_runner()
+        try:
+            job = runner.submit_job(
+                prompt=payload.prompt,
+                model=payload.model,
+                duration=payload.duration,
+                aspect_ratio=payload.aspect_ratio,
+                images=[ref.model_dump() if hasattr(ref, "model_dump") else dict(ref) for ref in (payload.images or [])],
+                seed=payload.seed,
+                generate_audio=True if payload.generate_audio is None else bool(payload.generate_audio),
+                idempotency_key=payload.idempotency_key,
+                options=payload.tela_options,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.async_task:
+            return job
+        for _ in range(900):
+            status = runner.get_job(job["task_id"])
+            if not status:
+                raise HTTPException(status_code=404, detail="远程 Colab Tela 任务记录丢失。")
+            if status["status"] == "succeeded":
+                return {"task_id": status["task_id"], **status.get("result", {})}
+            if status["status"] in ("failed", "cancelled"):
+                raise HTTPException(status_code=502, detail=status.get("error") or "远程 Colab Tela 渲染失败。")
+            await asyncio.sleep(2)
+        raise HTTPException(status_code=504, detail=f"远程 Colab Tela 任务仍在运行，任务 ID：{job['task_id']}")
     if payload.provider_id == "tela":
         runner = get_tela_runner()
         try:
