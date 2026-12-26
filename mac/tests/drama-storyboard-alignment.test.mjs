@@ -389,3 +389,151 @@ test('临时人物的行内台词提及异地、人物、物品，不因此挂�
     assert.deepEqual([...res.compiledRefs].map(r=>r.id),['room']);
     assert.ok(res.prompt.includes(text));
 });
+
+test('导演方案只给声画分离段，审镜采纳动作但不改对白、引用和末帧',async()=>{
+    const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
+    const steps=[];
+    const ctx=setup(async(system,input)=>{
+        const data=userDoc(input);
+        if(system===R.CAMERA_PLAN){
+            steps.push('规划');
+            assert.equal(data.segments.length,1);
+            assert.ok(data.episodeScript.includes('小晴收拾展柜'));
+            assert.doesNotMatch(input,/过期动作|旧提示词/);
+            return {segments:[{id:'now',plan:['隔着展柜观察对方。']}]};
+        }
+        if(system===R.CAMERA_REVIEW){
+            steps.push('审镜');
+            const row=data.segments[0];
+            assert.equal(row.id,'now');
+            assert.match(row.storyboard.shots[0].action,/小晴抬眼/);
+            assert.match(row.neighbours.previous.endState,/走进展厅/);
+            return {segments:[{id:'now',changes:[{shot:1,action:'中景，小晴隔着展柜看向阿宁。音效：风声。'}],questions:['请核对展柜的高度。']}]};
+        }
+        steps.push('编排');
+        assert.deepEqual(data.cameraPlan[0].plan,['隔着展柜观察对方。']);
+        assert.doesNotMatch(input,/过期动作|旧提示词/);
+        return wrap(board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('阿宁转头',[line('friend','真的？')])));
+    });
+    ctx.segment.prompt='旧提示词';
+    ctx.segment.storyboardData=board(shot('过期动作'));
+    const result=await vp.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+    assert.deepEqual(steps,['规划','编排','审镜']);
+    assert.match(result.prompt,/隔着展柜看向阿宁/);
+    assert.doesNotMatch(result.prompt,/小晴抬眼|核对展柜/);
+    assert.ok(result.questions.includes('请核对展柜的高度。'));
+    assert.match(result.prompt,/off-screen voiceover: <d>\[Chinese\]我昨天把信寄走了。/);
+    assert.equal(result.endState,'小晴停下。');
+    assert.deepEqual(Array.from(result.compiledRefs,a=>a.id),['lead','friend','room']);
+    assert.equal(vp.needsCameraPlan({source:'小晴：我回来了。'}),false);
+    assert.equal(vp.needsCameraPlan({source:'△群聊文字：小晴回来了'}),true);
+});
+test('错段方案降级并留提示；镜号、声音或字段异常均整段保留首稿',async()=>{
+    const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
+    const patch={shot:1,action:'近景，朝窗外望去。音效：风声。'};
+    for(const [kind,changes,expected] of [
+        ['wrong-plan',[],/镜头方案未完成/],
+        ['wrong-review',[],/段号/],
+        ['duplicated',[patch,patch],/镜号/],
+        ['range',[{...patch,shot:3}],/镜号/],
+        ['voice',[{...patch,action:'阿宁（画外）：“走吧。”音效：风声。'}],/人声/],
+        ['sound',[{...patch,action:'近景，朝窗外望去。'}],/声音格式/],
+        ['fields',[{...patch,dialogue:[]}],/字段/],
+    ]){
+        let calls=0;
+        const ctx=setup(async(system)=>{
+            calls++;
+            if(system===R.CAMERA_PLAN)return {segments:[{id:kind==='wrong-plan'?'other':'now',plan:['小晴看着展柜。']}]};
+            if(system===R.CAMERA_REVIEW)return {segments:[{id:kind==='wrong-review'?'other':'now',changes}]};
+            return wrap(board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('阿宁转头',[line('friend','真的？')])));
+        });
+        const result=await vp.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        assert.equal(calls,kind==='wrong-plan'?2:3);
+        assert.match(result.prompt,/小晴抬眼/);
+        assert.doesNotMatch(result.prompt,/朝窗外望去|走吧/);
+        assert.match(result.questions.join(''),expected);
+    }
+});
+
+test('断点恢复仅审同段首稿，无改动也结清待审，末镜改成相反持物手保留原稿',async()=>{
+    const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
+    const ctx=setup(async(system)=>{
+        if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['钥匙留在右手。']}]};
+        const draft=board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('特写，阿宁右手握住钥匙',[line('friend','真的？')]));
+        draft.endState='阿宁右手仍握钥匙。';
+        return wrap(draft);
+    });
+    const cameraBatch=vp.createCameraBatch({...ctx,segments:[ctx.segment]});
+    const draft=await vp.composeSegmentVideoPrompt({...ctx,cameraBatch});
+    assert.ok(draft.cameraPending);
+    for(const [changes,rejected] of [
+        [[],false],
+        [[{shot:2,action:'近景，阿宁左手握住钥匙。音效：轻响。'}],true],
+        [[{shot:2,action:'特写，阿宁右手仍握着钥匙。音效：轻响。'}],false],
+    ]){
+        const steps=[];
+        const batch=vp.createCameraBatch({...ctx,segments:[ctx.segment],llm:async(system)=>{
+            steps.push(system);
+            return {segments:[{id:'now',changes}]};
+        }});
+        let saved;
+        assert.equal(batch.resume(ctx,{...draft.cameraPlan,id:'other'},draft,()=>{}),false);
+        assert.equal(batch.resume(ctx,draft.cameraPlan,draft,r=>saved=r),true);
+        await batch.flush();
+        assert.deepEqual(steps,[R.CAMERA_REVIEW]);
+        assert.equal(saved.cameraPending,false);
+        assert.doesNotMatch(saved.prompt,/左手握住钥匙/);
+        if(rejected) assert.match(saved.questions.join(''),/末镜持物手/);
+        else if(changes.length) assert.match(saved.prompt,/右手仍握着钥匙/);
+        else assert.equal(saved.prompt,draft.prompt);
+    }
+});
+
+test('同场有编号的临时说话人跨段沿用声线，换场、改名、变声或删段不跨用',async()=>{
+    const eng=createEngineSandbox();
+    for(const scenario of ['same','changedScene','changedSpeaker','impersonation','archived','unlabelled']){
+        const speaker=scenario==='unlabelled'?'保安':'保安甲';
+        const other=scenario==='changedSpeaker'?'保安乙':speaker;
+        const ctx=setup(async(_,input)=>{
+            const voice=userDoc(input).requiredSoundLines.now[0].voice;
+            assert.equal(voice.includes('青年男声'),scenario==='same');
+            return wrap(board(shot('一名女保安从门口探头说话。'+speaker+'（声源在画面中，女声）：“等一下！”'),shot('小晴停下脚步')));
+        },[{speaker,text:'等一下！'}]);
+        ctx.segment.source=speaker+(scenario==='impersonation'?'（模仿女声）':'')+'：等一下！';
+        Object.assign(ctx.episode.segments[0],{
+            sceneId:scenario==='changedScene'?'garden':'room',archived:scenario==='archived',
+            storyboardData:board(shot('窗外传来一声招呼。'+other+'（声源在画外，青年男声，音色低沉）：“快来。”')),
+        });
+        const r=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+        assert.equal(r.prompt.includes('保安甲（声源在画面中，青年男声，音色低沉）'),scenario==='same');
+        assert.equal(r.prompt.includes('女保安从门口'),scenario!=='same');
+        assert.equal(r.prompt.split('等一下！').length,2);
+        assert.doesNotMatch(r.prompt,/快来/);
+    }
+});
+
+test('与场地无关的取景、遮挡和持物疑点给审镜，原稿保留且不污染提示词',async()=>{
+    const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
+    for(const fix of [false,true]){
+        let inspected=false;
+        const ctx=setup(async(sys,input)=>{
+            if(sys===R.CAMERA_PLAN) return {segments:[{id:'now',plan:['看见展厅来客。']}]};
+            if(sys===R.CAMERA_REVIEW){
+                inspected=true;
+                const checks=userDoc(input).segments[0].checks;
+                assert.equal(checks.length,fix?0:3);
+                return {segments:[{id:'now',changes:[]}]};
+            }
+            return wrap(board(
+                shot('特写，只拍鞋尖。她从后台冲出，'+(fix?'镜头拉远跟拍，':'')+'跑过整个舞台。',[line('lead',dialogue[0].text,true)]),
+                shot('小晴在左前景，阿宁在右后景。小晴的视线穿过对方落向画面'+(fix?'右':'左')+'侧。',[line('friend','真的？')]),
+                shot('小晴双手捧花，阿宁左手抱着包，右手提箱。'+(fix?'小晴放下花，阿宁放下箱。':'')+'两人握手。')
+            ));
+        });
+        const r=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        assert.ok(inspected);
+        assert.equal(r.checks.length,fix?0:3);
+        assert.match(r.prompt,/整个舞台/);
+        assert.doesNotMatch(r.prompt,/限定了近景|核对视线|取消额外接触/);
+    }
+});

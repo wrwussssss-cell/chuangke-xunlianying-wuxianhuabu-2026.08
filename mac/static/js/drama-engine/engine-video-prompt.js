@@ -1009,7 +1009,12 @@
                     if (key && cue && (!label || same(cue)) && cue.remaining.startsWith(key)) {
                         cue.remaining = cue.remaining.slice(key.length);
                         if (!cue.remaining) pending.shift();
-                        kept.push({voice:cue.fixed || !direction ? cue.voice : label+direction,text:sanitizeSpokenText(text)});
+                        const other=cue.previous?.gender==='男'?'女':'男';
+                        const conflict=cue.previous && direction?.includes(other+'声');
+                        const voice=conflict ? cue.voice.replace('画面中或画外',
+                            direction.match(/画面中或画外|画面中|画外/u)?.[0] || '画面中或画外') :
+                            cue.fixed || !direction ? cue.voice : label+direction;
+                        kept.push({voice,text:sanitizeSpokenText(text),conflict:conflict && cue});
                     } else if (!bound.some(d=>(!label || same(d)) && dialogueKey(d.text)===key &&
                         shot.dialogue.some(row=>row.characterId===d.characterId && dialogueKey(row.text)===key))) {
                         errors.push('行内声音与 requiredSoundLines 的说话人、文字或顺序不一致：'+match);
@@ -1017,6 +1022,18 @@
                     }
                     return '';
                 });
+            // Only relabel a single unambiguous speaking extra. Preserve quotes,
+            // other actors and the current on/off-screen direction.
+            if (kept.length===1 && kept[0].conflict && !shot.dialogue.length) {
+                const {speaker,previous}=kept[0].conflict;
+                const role=(previous.gender==='男'?'女':'男')+previous.role;
+                const at=shot.action.indexOf(role);
+                if (at>=0 && at===shot.action.lastIndexOf(role) && !/[“”]/u.test(shot.action) &&
+                    /^(?:从|站|走|探|开口|说|喊|抬|向|压低|低声|[，、])/u.test(shot.action.slice(at+role.length)) &&
+                    /开口|插话|嘴唇|出声|说|喊|发言|口型/u.test(shot.action.slice(at))) {
+                    shot.action=shot.action.replace(role,speaker);
+                }
+            }
             for (const sl of kept) insert(shot, sl);
         }
         function insert(shot, line) {
@@ -1152,10 +1169,12 @@
             const {checks,...data} = board;
             return data;
         };
+        const activeById = new Map(active.map(a=>[a.id,a]));
         const rows = segments.map(seg => ({
             id:seg.id, episodeId:seg.episodeId || episode?.id,
             title:seg.title, sourceText:seg.source || '', prompt:seg.prompt || '', duration:seg.seconds || 12,
-            assetIds:seg.assets || references.map(r=>r.id), storyboard:asBoard(seg.storyboardData),
+            assetIds:seg.assets || references.map(r=>r.id), sceneId:seg.sceneId,
+            ...engine.plan?.bindingPresence?.(seg.presence,activeById),storyboard:asBoard(seg.storyboardData),
         }));
         return {
             sourceScript:{name:project.title || '', text:project.sourceScript?.text || episode?.originalSource || episode?.adaptedScript || ''},
@@ -1244,7 +1263,7 @@
             const {id,kind,name,description,prompt,voice,englishName} = target;
             data.assets.push({id,kind,name,description,prompt,voice,englishName});
         }
-        if (targetKind==='segment') Object.assign(data,storyboardContext(episode,target,references,project));
+        if (targetKind==='segment') Object.assign(data,storyboardContext(episode,target,references,project),boardCues({...ctx,segment:target}));
         const notes = isAsset && target.kind==='character' ?
             engine.script.collectCharacterNotes(project,episode,[target.name,...(target.aliases || [])]) : [];
         const contract = [rules.REVISE_CONTRACT,notes.length && rules.CHARACTER_NOTES_TARGET_RULE,
@@ -1282,6 +1301,40 @@
         });
     }
 
+
+    // Extras can recur without becoming image assets. Only carry an explicitly
+    // numbered speaker in this scene, not a nameless crowd or an unrelated set.
+    function earlierVoice(episode,segment,speaker) {
+        const label=/^([\p{Script=Han}]{1,12})(?:[甲乙丙丁戊己庚辛壬癸]|[A-Z]|\d{1,3})$/u.exec(speaker);
+        if (!label || !segment.sceneId) return;
+        const at=episode?.segments?.findIndex(s=>s.id===segment.id) ?? -1;
+        for (let i=0;i<at;i++) {
+            const s=episode.segments[i];
+            if (s.archived || s.deletedAt || s.sceneId!==segment.sceneId) continue;
+            for (const shot of s.storyboardData?.shots || []) {
+                const text=String(shot.action || '');
+                const cue=[...text.matchAll(/(?:^|[\s，,。！？；;])([^\s，,。！？；：\n]{1,20})（(?:声源在)?(?:画面中或画外|画面中|画外)[，,]?([^）\n]{1,100})）[：:]\s*“/gu)]
+                    .find(m=>m[1]===speaker);
+                const profile=cue?.[2].match(/^([^，,。；]{0,14}([男女])声)(?:[，,]((?:嗓音|音色|声线)[^，,。；]{1,14}))?/u);
+                if (profile) return {role:label[1],gender:profile[2],description:profile[0]};
+            }
+        }
+    }
+
+    function anchoredSound(line,ctx) {
+        const {speaker}=line;
+        const cue=engine.core?.soundSource?.(speaker,'',ctx.project) ||
+            {voice:speaker+'（声源在画面中或画外，嗓音按剧本里此人的年龄、性别和情绪）'};
+        const previous=!cue.fixed && earlierVoice(ctx.episode,ctx.segment,speaker);
+        if (!previous) return cue;
+        const opposite=previous.gender==='男'?'女':'男';
+        // Source-directed changes (including disguise and imitations) take precedence.
+        const source=String(ctx.segment.source || '');
+        if (source.includes(opposite+previous.role) ||
+            source.split('\n').some(l=>l.includes(speaker) && /[男女]声|变声|模仿|配音|改口音/u.test(l))) return cue;
+        return {...cue,voice:speaker+'（声源在画面中或画外，'+previous.description+'）',previous};
+    }
+
     function segmentLines(ctx) {
         const {segment,references,project} = ctx;
         const lines = mapDialogueToSubjects(segment.dialogue || [],references,project.assets);
@@ -1297,8 +1350,7 @@
         }
         const sounds = lines.filter(line=>line.inlineExtra && line.speaker && line.text).map(line=>({
             speaker:line.speaker, text:sanitizeSpokenText(line.text),
-            ...(engine.core?.soundSource?.(line.speaker,'',project) ||
-                {voice:line.speaker+'（声源在画面中或画外，嗓音按剧本里此人的年龄、性别和情绪）'}),
+            ...anchoredSound(line,ctx),
         }));
         return {lines,bound,sounds};
     }
@@ -1328,8 +1380,39 @@
 
     // Flag high-confidence unit changes and axis reversals for the editor. A
     // reverse shot or an intentional prop change must not block delivery.
+
+    // Only surface inconsistencies as director notes. The script may call for
+    // unusual blocking, so a heuristic must never cut or rewrite the action.
+    function shotContinuityNotes(board) {
+        const notes=[];
+        for (const [index,shot] of board.shots.entries()) {
+            const action=shot.action.split(/音效[：:]/u)[0]
+                .replace(/“[^”]*”/gu,'').replace(/（[^）]*）/gu,'');
+            const label='镜 '+(index+1)+'：';
+            const movement=/摇向|摇到|移向|移到|跟拍|跟随|拉远|拉开|推近|转向|变焦|转焦|移焦|转场|切到/u;
+            if (/(?:近景|特写)[^。]{0,42}(?:只收[入进]|只拍|仅拍|只框住|仅框住)/u.test(action) &&
+                /(?:推搡|拖拽|抛出|扔出|摔出|冲出|飞出|跑出|踉跄|追赶|追逐|穿过|跨过)/u.test(action) &&
+                !movement.test(action)) {
+                notes.push(label+'限定了近景取景范围，又有跨位置动作。核对起点和落点能否同时入画，必要时跟移或切镜。');
+            }
+            const transfer=/换手|松开|放开|放下|腾出|抽回|撒手|交给|递给|收回/u;
+            if (/双手[^，。；]{0,16}(?:攥|握|抓|捏|按|托|捧|抱|拽|扶|提|举|扣|捂|压|拎)/u.test(action) &&
+                /左手/u.test(action) && /右手/u.test(action) &&
+                /(?:两人|二人|彼此|相互|互相|对方)[^。；]{0,12}(?:交握|握手|牵手|十指相扣|手拉手)/u.test(action) &&
+                !transfer.test(action)) {
+                notes.push(label+'双方双手已有动作，又发生手部接触。核对是否需要先放下物品、换手或取消额外接触。');
+            }
+            const layouts=[...action.matchAll(/(?:在|居|处于)(?:画面)?([左右])(?:侧|边)?(?:前景|中景|后景|近景|远景)/gu)];
+            const look=action.match(/(?:目光|视线)[^，。；]{0,8}(?:越过|穿过|经过)(?:她|他|对方)[^，。；]{0,12}?(?:画面|画外)([左右])/u);
+            if (look && layouts.length===2 && layouts[0][1]===look[1] && layouts[1][1]!==look[1] && !movement.test(action)) {
+                notes.push(label+'视线要越过对侧人物，却落向起始一侧画外。核对视线、遮挡和目标的相对位置。');
+            }
+        }
+        return notes;
+    }
+
     function continuityChecks(segment,board,neighbours) {
-        const notes = [];
+        const notes = shotContinuityNotes(board);
         const actions = board.shots.map(s=>s.action.split('音效：')[0]).join('\n');
         const source = String(segment.source || '').split(/\r?\n/u).filter(l=>/^\s*△/u.test(l)).join('\n');
         for (const [phrase,item] of source.matchAll(/[零一二三四五六七八九十百千万两\d]+(?:公斤|千克|毫升|克拉|斤|两|升|万元|元)([\p{Script=Han}]{2,6})(?=[，。：；、！？\n]|$)/gu)) {
@@ -1385,6 +1468,186 @@
         return {...compiled,storyboard,dialogue:lines,review,checks};
     }
 
+
+    // Direct speech is handled by reboard alone. These two cases require deciding
+    // what can be shown independently of the speaker and reviewing the resulting cuts.
+    function needsCameraPlan(segment) {
+        const text = String(segment.source || '');
+        return /^\s*△\s*群聊文字[：:]/mu.test(text) ||
+            engine.script?.parseScriptLines?.(text).some(line=>line.kind==='voiceover') ||
+            (segment.dialogue || []).some(d=>d.voiceover || ['inner','voiceover','message','phone'].includes(d.mode));
+    }
+
+    function boardCues(ctx) {
+        const {segment,references=[]} = ctx;
+        const {bound,sounds}=segmentLines({...ctx,references});
+        const id=segment.id || 'seg_current';
+        return {
+            requiredDialogue:{[id]:bound.map(({characterId,text,voiceover})=>({characterId,text:sanitizeSpokenText(text),voiceover}))},
+            requiredSoundLines:sounds.length ? {[id]:sounds.map(({voice,text})=>({voice,text}))} : {},
+            pictureAssetIds:{[id]:references.filter(r=>r.mode==='image' && !r.voiceOnlyInSegment).map(r=>r.id)},
+        };
+    }
+
+    function directorInput(episode,segment,project) {
+        const index=episode.segments.findIndex(s=>s.id===segment.id);
+        const names=Object.fromEntries((project.assets || []).filter(a=>!a.archived && segment.assets?.includes(a.id)).map(a=>[a.id,a.name]));
+        return {id:segment.id,sourceText:segment.source,duration:segment.seconds,
+            scene:names[segment.sceneId],assets:names,precedingSceneText:extractPrecedingSceneText(episode,index,segment),
+            dialogue:(segment.dialogue || []).map(d=>({speaker:d.speaker,text:d.text,mode:d.mode,voiceover:d.voiceover})),
+            messages:String(segment.source||'').split(/\n/u).filter(s=>/^\s*△\s*群聊文字[：:]/u.test(s))};
+    }
+
+    function matchingSegments(response,items) {
+        const rows=response?.segments;
+        const wanted=new Set(items.map(s=>s.id));
+        if (!Array.isArray(rows) || rows.length!==items.length || rows.some(row=>!wanted.delete(row?.id))) {
+            throw new Error('镜头方案的段号有遗漏、重复或越界');
+        }
+        return new Map(rows.map(row=>[row.id,row]));
+    }
+
+
+    // The following scene may already have been composed from this last frame.
+    // Compare only explicit states of the same object; a camera reversal is not a hand swap.
+    function checkLastFrame(action,prior,endState) {
+        const facts=text=>{
+            const states=new Map();
+            for (const [,hand,item] of String(text || '').matchAll(/([左右])手(?:里|中)?(?:依然|仍然|正|仍|还|紧紧|一直|死死|紧)*(?:握|攥|拿|拎|抱|提|捏|持|托|抓|夹|捧)(?:紧|住|稳|有|着|起|的)*(?:了|那|这)?([^，；。：、！？\s]{1,10})/gu)) {
+                if (/^(?:住|紧|着|住了|稳|起|了|那|这|的|不放|不松)$/u.test(item)) continue;
+                if (!states.has(item)) states.set(item,new Set());
+                states.get(item).add(hand);
+            }
+            return states;
+        };
+        const old=facts(prior), next=facts(action);
+        for (const [item,hands] of facts(endState)) {
+            if (hands.size!==1 || next.get(item)?.size!==1) continue;
+            const [hand]=hands;
+            if (!next.get(item).has(hand) && (!old.has(item) || old.get(item).has(hand))) {
+                throw new Error('末镜持物手与下一段承接的末帧冲突');
+            }
+        }
+    }
+
+    function applyCameraReview(entry,review) {
+        const {result,ctx}=entry;
+        const board=result.storyboard;
+        const changes=review.changes;
+        if (!Array.isArray(changes)) throw new Error('未返回镜头修改清单');
+        const notes=Array.isArray(review.questions)?review.questions.filter(q=>typeof q==='string' && q.trim()):[];
+        if (!changes.length && !notes.length) return;
+        const questions=[...new Set([...(result.questions || []),...notes])];
+        if (!changes.length) return {...result,questions};
+        const seen=new Set();
+        const shots=board.shots.map(shot=>({...shot}));
+        for (const patch of changes) {
+            const n=patch?.shot;
+            if (!Number.isInteger(n) || n<1 || n>shots.length || seen.has(n)) throw new Error('镜号重复或越界');
+            seen.add(n);
+            const shot=shots[n-1];
+            const action=typeof patch.action==='string' ? patch.action.trim() : '';
+            if (!action || action.length>2200 || /<\s*\/?(?:Subject|Picture|d)\b|\[Shot\s|\bvoice\s*[：:]/iu.test(action) ||
+                (/音效[：:]/u.test(shot.action) && !/音效[：:]/u.test(action))) throw new Error('镜头动作或声音格式异常');
+            const voices=s=>[...s.matchAll(/（(?:画外|声源|画面中)[^）\n]*）[：:]\s*“([^”\n]+)”/gu)].map(m=>m[0]);
+            if (JSON.stringify(voices(action))!==JSON.stringify(voices(shot.action))) throw new Error('审片修改了行内人声');
+            if (Object.keys(patch).some(k=>!['shot','action'].includes(k))) throw new Error('审片试图修改动作以外的字段');
+            if (n===shots.length) checkLastFrame(action,shot.action,board.endState);
+            shot.action=action;
+        }
+        // Reuse the same voice, reference and shot validation as first compilation.
+        const revised=finishStoryboard(ctx,{...board,shots},result.compiledRefs);
+        if (revised.review || JSON.stringify(revised.compiledRefs.map(r=>r.id))!==JSON.stringify(result.compiledRefs.map(r=>r.id))) {
+            throw new Error('审片改变了拍摄对象或地点');
+        }
+        if (revised.checks.some(note=>!result.checks?.includes(note))) throw new Error('修改引入新的连续性冲突');
+        const cues=b=>JSON.stringify(b.shots.map(s=>s.dialogue.map(d=>[d.characterId,d.text,d.voiceover])));
+        if (cues(board)!==cues(revised.storyboard)) throw new Error('台词或声源变化');
+        return {...revised,questions:[...questions.filter(q=>!result.checks?.includes(q)),...revised.checks]};
+    }
+
+    function createCameraBatch({episode,segments,project,llm,llmOptions={},message}) {
+        const targets=segments.filter(s=>!s.archived && !s.deletedAt && needsCameraPlan(s));
+        const items=targets.map(s=>directorInput(episode,s,project));
+        const entries=new Map();
+        let pendingPlans,planWarning;
+        const task=async(type,data,label)=>{
+            message?.(label);
+            return llm(engine.skills.RUNTIME_RULES[type],studioInput(data),'',true,[],llmOptions.planner,label,
+                {...llmOptions,maxRepairs:0});
+        };
+        async function prepare() {
+            const script=episode.adaptedScript || episode.originalSource || episode.segments.map(s=>s.source).join('\n');
+            const data={segments:items,...(script.length<30000 && {episodeScript:script})};
+            const response=await task('CAMERA_PLAN',data,'规划画外音与群聊镜头 · '+items.length+' 段');
+            const plans=matchingSegments(response,items);
+            for (const plan of plans.values()) {
+                if (!Array.isArray(plan.plan) || !plan.plan.length || !plan.plan.every(t=>typeof t==='string' && t.trim())) {
+                    throw new Error('未返回有效的镜头方案');
+                }
+            }
+            return plans;
+        }
+        return {
+            async plan(ctx) {
+                const info=items.find(s=>s.id===ctx.segment.id);
+                if (!info || info.sourceText!==ctx.segment.source || info.duration!==ctx.segment.seconds) return;
+                pendingPlans ??=prepare().catch(error=>{
+                    if (error?.name==='AbortError') throw error;
+                    planWarning='镜头方案未完成，已按本段原文编排。'+error.message;
+                    return new Map();
+                });
+                const plans=await pendingPlans;
+                if (planWarning) return {warning:planWarning};
+                const plan=plans.get(info.id);
+                entries.set(info.id,{ctx,info,plan});
+                return {plan};
+            },
+            resume(ctx,plan,result,save) {
+                const info=items.find(s=>s.id===ctx.segment.id);
+                if (!info || info.sourceText!==ctx.segment.source || info.duration!==ctx.segment.seconds ||
+                    !Array.isArray(plan?.plan) || !plan.plan.length || plan.id!==info.id ||
+                    !result?.storyboard?.shots?.length || !Array.isArray(result.compiledRefs)) return false;
+                entries.set(info.id,{ctx,info,plan,result,save});
+                return true;
+            },
+            record(id,result,save) {
+                const entry=entries.get(id);
+                if (entry && result.cameraPending) Object.assign(entry,{result,save});
+            },
+            async flush() {
+                const reviewing=[...entries.values()].filter(e=>e.result);
+                entries.clear();
+                if (!reviewing.length) return;
+                const segments=reviewing.map(({info,plan,result,ctx})=>({
+                    ...info,plan,storyboard:result.storyboard,
+                    requiredSoundLines:boardCues(ctx).requiredSoundLines[info.id] || [],
+                    checks:result.checks || [],
+                    characters:Object.fromEntries(result.compiledRefs.filter(isCharacterRef).map(r=>[r.id,r.name])),
+                    neighbours:neighboursOf(ctx.episode,ctx.segment,ctx.references),
+                }));
+                const scenes=Object.fromEntries(project.assets.filter(a=>a.kind==='scene' && !a.archived).map(a=>[a.id,a.name]));
+                const report=(entry,msg)=>entry.save({...entry.result,cameraPending:false,questions:[
+                    ...(entry.result.questions || []),'镜头审核未采用，已保留首稿。'+msg]});
+                let reviewed;
+                try {
+                    const raw=await task('CAMERA_REVIEW',{segments,scenes},'核对声画与人物走位 · '+segments.length+' 段');
+                    reviewed=matchingSegments(raw,segments);
+                } catch (error) {
+                    if (error.name==='AbortError') throw error;
+                    for (const entry of reviewing) report(entry,error.message);
+                    return;
+                }
+                for (const entry of reviewing) {
+                    let revised;
+                    try { revised=applyCameraReview(entry,reviewed.get(entry.info.id)); }
+                    catch (error) { report(entry,error.message); continue; }
+                    entry.save({...(revised || entry.result),cameraPending:false});
+                }
+            },
+        };
+    }
+
     async function composeSegmentVideoPrompt(ctx) {
         const {segment, episode, project, references = []} = ctx;
         const genreMode = engine.skills.normalizeGenreMode(project?.genreMode || 'drama');
@@ -1392,27 +1655,35 @@
         const skillDoc = await engine.skills.getVideoPromptInstructions('drama');
         const segIndex = (episode?.segments || []).findIndex(s=>s.id===segment.id);
         const prevSeg = segIndex > 0 ? episode.segments.slice(0,segIndex).reverse().find(s=>!s.archived && !s.deletedAt) : null;
-        const {bound,sounds} = segmentLines(ctx);
+        const batch=ctx.cameraBatch || (ctx.cameraDirection && needsCameraPlan(segment) &&
+            createCameraBatch({...ctx,segments:[segment]}));
+        const plan=batch ? await batch.plan(ctx) : null;
         const segId = segment.id || 'seg_current';
         const payload = {
-            ...studioDocument(project,episode,[prevSeg,{...segment,id:segId}].filter(Boolean),references),
+            ...studioDocument(project,episode,[prevSeg,{...segment,id:segId,prompt:'',storyboardData:null}].filter(Boolean),references),
             requestedSegmentIds:[segId],
-            requiredDialogue:{[segId]:bound.map(({characterId,text,voiceover})=>({characterId,text:sanitizeSpokenText(text),voiceover}))},
-            requiredSoundLines:sounds.length ? {[segId]:sounds.map(({voice,text})=>({voice,text}))} : {},
+            ...boardCues(ctx),
+            ...(plan?.plan && {cameraPlan:[plan.plan]}),
             ...storyboardContext(episode,{...segment,id:segId},references,project),
         };
         if (segment.holdFinalFrame) payload.holdFinalFrame = segment.finalFrameDescription;
         const system = studioSystem(skillDoc,engine.skills.RUNTIME_RULES.REBOARD_CONTRACT);
         ctx.message?.('正在编排第 '+(segIndex+1)+' 段视频提示词…');
-        return checkedStudioCall(ctx,system,payload,'编写视频提示词 · '+segment.title,(raw,attempt)=>{
+        let result=await checkedStudioCall(ctx,system,payload,'编写视频提示词 · '+segment.title,(raw,attempt)=>{
             const board = raw?.segments ? oneTarget(raw,'segments',segId).storyboard : raw?.storyboard || raw;
             const result = finishStoryboard(ctx,board,raw?.characters);
             if (result.review && attempt===0) invalid(result.review);
-            return {...result,questions:[...(Array.isArray(raw?.questions) ? raw.questions : []),...result.checks,result.review].filter(Boolean)};
+            return {...result,questions:[...(Array.isArray(raw?.questions) ? raw.questions : []),...result.checks,result.review,plan?.warning].filter(Boolean)};
         });
+        if (!plan?.plan) return result;
+        if (ctx.cameraBatch) return {...result,cameraPending:true,cameraPlan:plan.plan};
+        batch.record(segId,{...result,cameraPending:true},revised=>{ result=revised; });
+        await batch.flush();
+        return result;
     }
 
     engine.videoPrompt = {
+        createCameraBatch, needsCameraPlan,
         VIDEO_TAIL,
         withoutGpt3dSheet,
         resolveCharacterSubjectAppearance,

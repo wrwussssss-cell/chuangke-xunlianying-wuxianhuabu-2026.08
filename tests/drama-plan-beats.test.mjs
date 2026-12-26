@@ -71,6 +71,101 @@ test('重新绑定移除拍点道具后不沿用旧计划，绑定请求出错�
     assert.equal(fallback.source,rebound.source);
 });
 
+test('二次绑定独立记录段末在场与移除，离场者仍可入镜，画外在场者不挂图', async () => {
+    const engine = load();
+    const episode = {id:'e',title:'车站送别',adaptedScript:lines.join('\n')};
+    const project = {episodes:[episode],assets:[...assets,
+        {id:'friend',kind:'character',name:'小江'},
+        {id:'bag',kind:'prop',name:'箱子'},
+        {id:'old',kind:'prop',name:'旧盒',archived:true},
+        {id:'voice',kind:'character',name:'车站广播',entityType:'voice_only'},
+    ]};
+    let calls = 0, seq = 0, bindingSystem;
+    const {segments} = await engine.plan.planEpisodeAndAssets({
+        episode,project,uid:()=> 's'+(++seq),llm:async(system,user)=>{
+            calls++;
+            if (!user.startsWith('{')) return {segments:proposals};
+            bindingSystem = system;
+            return {bindings:[{
+                segmentId:'s1',primarySceneId:'hall',characterIds:['actor'],propIds:['letter'],
+                presence:{
+                    presentCharacterIds:['friend','actor','friend','hall','letter','voice','missing',null],
+                    departedCharacterIds:['actor','actor','letter'],
+                    presentPropIds:['bag','letter','bag','old','friend','missing',3],
+                    removedPropIds:['letter','letter','actor'],
+                    reason:'  艾琳离开，朋友和行李仍在现场。  ',
+                },
+            },{segmentId:'s2',presence:{presentCharacterIds:['friend'],presentPropIds:['bag']}}]};
+        },
+    });
+    assert.equal(calls,2);
+    assert.match(bindingSystem,/presentCharacterIds/);
+    const [first,last] = JSON.parse(JSON.stringify(segments));
+    assert.deepEqual(first.assets,['actor','hall','letter']);
+    assert.deepEqual(first.presence,{
+        presentCharacterIds:['friend'],departedCharacterIds:['actor'],
+        presentPropIds:['bag'],removedPropIds:['letter'],reason:'艾琳离开，朋友和行李仍在现场。',
+    });
+    assert.deepEqual(last.assets,['hall']);
+    assert.deepEqual(last.presence.presentPropIds,['bag']);
+    assert.equal(first.plannedBeats.length,3);
+});
+
+test('重切、旧版绑定、错误返回不继承旧在场记录，纯在场信息不截断已有8个引用', async () => {
+    const engine = load();
+    const stale = {presentCharacterIds:['actor'],reason:'旧段尾'};
+    const parsed = engine.script.parseScriptLines(lines.join('\n'));
+    const fitted = engine.plan.fitStudioProposals(parsed,proposals.map(x=>({...x,presence:stale})),15,assets);
+    assert.ok(fitted.every(s=>!Object.hasOwn(s,'presence')));
+    const catalog = [...assets,...Array.from({length:5},(_,i)=>({id:'p'+i,name:'物件'+i,kind:'prop'}))];
+    const segment = {id:'s',source:'△门关上。',assets:catalog.map(a=>a.id),sceneId:'hall',presence:stale};
+    const bind = async response => structuredClone((await engine.plan.bindEpisodeSegmentsPass({
+        assets:catalog,segments:[segment],llm:async()=>response,
+    }))[0]);
+    for (const binding of [null,{segmentId:'other',presence:stale},{segmentId:'s',sceneIds:[]},
+        {segmentId:'s',presence:{presentPropIds:['hall','unknown']}},
+        {segmentId:'s',presence:{presentCharacterIds:'actor'}},
+    ]) {
+        const row = await bind({bindings:binding ? [binding] : []});
+        assert.ok(!Object.hasOwn(row,'presence'));
+    }
+    const fresh = await bind({bindings:[{segmentId:'s',presence:{
+        presentCharacterIds:[],departedCharacterIds:[],presentPropIds:[],removedPropIds:[],
+    }}]});
+    assert.deepEqual(fresh.assets,segment.assets);
+    assert.deepEqual(fresh.presence.presentCharacterIds,[]);
+    assert.equal(segment.presence,stale);
+});
+
+test('重新识别在清理资产后重新核对在场 ID，不把清理项或未返回的旧状态带到下一段', async () => {
+    const engine = load();
+    const episode = {id:'e',title:'告别',segments:['s1','s2'].map(id=>({
+        id,source:'△门关上。',assets:['actor','hall','letter'],sceneId:'hall',
+        presence:{presentCharacterIds:['actor'],presentPropIds:['letter'],reason:'旧记录'},
+    }))};
+    let calls = 0;
+    const result = await engine.plan.reextractEpisodeAssets({
+        episode,project:{assets,episodes:[episode]},llm:async(system,user)=>{
+            calls++;
+            assert.match(system,/presentPropIds/);
+            assert.ok(!user.includes('旧记录'));
+            return {drop:['letter'],bindings:[{
+                segmentId:'s1',scene:'车站',characters:['艾琳'],props:[],
+                presence:{presentCharacterIds:['actor'],departedCharacterIds:['actor'],presentPropIds:['letter']},
+            }]};
+        },
+    });
+    assert.equal(calls,1);
+    const [first,last] = structuredClone(result.segments);
+    assert.deepEqual(first.assets,['actor','hall']);
+    assert.deepEqual(first.presence.presentPropIds,[]);
+    assert.deepEqual(first.presence.presentCharacterIds,[]);
+    assert.deepEqual(first.presence.departedCharacterIds,['actor']);
+    assert.deepEqual(last.assets,['actor','hall']);
+    assert.ok(!Object.hasOwn(last,'presence'));
+    assert.equal(episode.segments[1].presence.reason,'旧记录');
+});
+
 test('先拆超长拍再并相邻短拍，仅记录实际装入本段的行，单拍不记', () => {
     const {script,plan} = load();
     const text = Array.from({length:5},(_,i) => '艾琳：' + (i+1) + '回来'.repeat(15) + '。');
@@ -98,7 +193,7 @@ test('缺行或重叠时不把不完整拍点带给编排', () => {
     }
 });
 
-test('同一闪回只首拍有标记，动作和内心声连续装段。段内不沿用现实场次，编排收到完整拍点', async () => {
+test('同一闪回只首拍有标记，动作和内心声连续装段。段内不沿用现实场次', async () => {
     const engine = load();
     const episode = {id:'e',title:'最后一班车',adaptedScript:[
         '1-1、车站 日 外','人物：艾琳','△艾琳抬头望向站牌。',
@@ -126,6 +221,18 @@ test('同一闪回只首拍有标记，动作和内心声连续装段。段内�
     assert.equal(segment.plannedBeats.length,3);
     assert.equal(segment.dialogue.length,2);
     assert.ok(segment.dialogue.every(d=>d.voiceover));
+});
+
+test('普通对白编排收到完整拍点和独立的段末在场记录', async () => {
+    const engine = load();
+    const episode = {id:'e',title:'告别',segments:await plan(()=>({bindings:[{
+        segmentId:'seg1',presence:{departedCharacterIds:['actor'],reason:'艾琳告别离开。'},
+    }]}))};
+    const project = {assets:[...assets,{id:'past',kind:'character',name:'旧角色',archived:true}],episodes:[episode]};
+    const segment = episode.segments[0];
+    // A persisted record can outlive an asset removal, archival or kind change.
+    segment.presence.presentCharacterIds = ['past','deleted','hall','actor'];
+    segment.presence.presentPropIds = ['letter','actor','hall'];
     const references = segment.assets.map((id,i)=>({...project.assets.find(a=>a.id===id),subject:i+1}));
     let payload;
     await assert.rejects(engine.videoPrompt.composeSegmentVideoPrompt({
@@ -135,6 +242,12 @@ test('同一闪回只首拍有标记，动作和内心声连续装段。段内�
         },
     }),/离线截取编排请求/);
     assert.deepEqual(payload.plannedBeats[segment.id],segment.plannedBeats.map(({sourceText,assetIds})=>({sourceText,assetIds})));
+    const row = payload.segments.find(s=>s.id===segment.id);
+    assert.deepEqual(row.presence.departedCharacterIds,['actor']);
+    assert.deepEqual(row.presence.presentCharacterIds,[]);
+    assert.deepEqual(row.presence.presentPropIds,['letter']);
+    assert.deepEqual(row.assetIds,segment.assets);
+    assert.deepEqual(segment.presence.presentCharacterIds,['past','deleted','hall','actor']);
 });
 
 test('同地点的显式回切、手动硬断点与新场次都分开，台词提到闪回和普通反打不另拆', () => {

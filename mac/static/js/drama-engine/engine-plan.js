@@ -559,7 +559,7 @@
         let flashbackScene = null; // null = outside, '' = inside but the scene hasn't been bound yet
         for (let idx = 0; idx < (rawSegments || []).length; idx += 1) {
             // Only FSe/VSe's final pieces can describe the packed beat boundaries.
-            const { plannedBeats: _ignored, ...item } = rawSegments[idx];
+            const { plannedBeats: _ignored, presence: _unbound, ...item } = rawSegments[idx];
             const start = Math.max(0, Number(item.startLine) - 1);
             const end = Math.min(lines.length, Number(item.endLine));
             if (end <= start) continue;
@@ -1079,16 +1079,41 @@
         };
     }
 
-    /**
-     * Verbatim port of AIFISHER 2.0.39/3.0.9 2nd-step `bind-segment-assets` (D0e + B0e):
-     * Separates rhythm/line segmentation from precise per-segment asset binding so neither compromises the other.
-     */
+    // Presence describes the end of the scene, independently of who/what the camera shows.
+    // An actor can leave during a shot and still need a reference for that shot.
+    const presenceFields = ['presentCharacterIds', 'departedCharacterIds', 'presentPropIds', 'removedPropIds'];
+    function bindingPresence(value, byId) {
+        if (!value || !presenceFields.some(key => Array.isArray(value[key]))) return {};
+        const ids = (key, kind) => [...new Set((Array.isArray(value[key]) ? value[key] : []).filter(id => {
+            const asset = typeof id === 'string' && id && byId.get(id);
+            return asset && asset.kind === kind && !asset.archived && !asset.deletedAt && asset.entityType !== 'voice_only';
+        }))];
+        const departedCharacterIds = ids('departedCharacterIds', 'character');
+        const removedPropIds = ids('removedPropIds', 'prop');
+        const presentCharacterIds = ids('presentCharacterIds', 'character').filter(id => !departedCharacterIds.includes(id));
+        const presentPropIds = ids('presentPropIds', 'prop').filter(id => !removedPropIds.includes(id));
+        const presence = {presentCharacterIds, departedCharacterIds, presentPropIds, removedPropIds};
+        // Keep explicit empty sets. If every supplied ID was invalid, the state is unknown.
+        if (presenceFields.some(key => value[key]?.length) && !presenceFields.some(key => presence[key].length)) return {};
+        presence.reason = typeof value.reason === 'string' ? cleanText(value.reason, 400) : '';
+        return {presence};
+    }
+
+    // A new binding pass supersedes the previous snapshot even for legacy replies without presence.
+    function withoutPresence(segment) {
+        if (!Object.hasOwn(segment, 'presence')) return segment;
+        const {presence, ...rest} = segment;
+        return rest;
+    }
+
+    // The existing binding request also carries 3.0.9 scene continuity, with no extra model call.
     async function bindEpisodeSegmentsPass({ episode, segments, assets, llm, message, context = '' }) {
         const activeAssets = (assets || []).filter(a => a && !a.archived);
+        segments = segments.map(withoutPresence);
         if (!activeAssets.length || !segments.length) return segments;
 
         const system = engine.skills?.RUNTIME_RULES?.BIND_SEGMENT_ASSETS ||
-            '按最终段落绑定资产。只返回 {"bindings":[{"segmentId":"","primarySceneId":null,"sceneIds":[],"characterIds":[],"propIds":[]}],"questions":[]}。';
+            '按最终段落绑定资产。可附段末在场记录，独立于挂图。只返回 {"bindings":[{"segmentId":"","primarySceneId":null,"sceneIds":[],"characterIds":[],"propIds":[],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}。';
         const byId = new Map(activeAssets.map(a => [a.id, a]));
         const payload = {
             operation: 'bind-segment-assets',
@@ -1125,6 +1150,10 @@
             return segments.map(seg => {
                 const b = bindMap.get(seg.id);
                 if (!b) return seg;
+                const state = bindingPresence(b.presence, byId);
+                if (!['primarySceneId','sceneIds','characterIds','propIds'].some(key => Object.hasOwn(b, key))) {
+                    return {...seg, ...state};
+                }
                 const reqChars = (seg.dialogue || [])
                     .map(d => findAssetByName(activeAssets, 'character', d.speaker)?.id)
                     .filter(Boolean);
@@ -1149,6 +1178,7 @@
                 }
                 return {
                     ...seg,
+                    ...state,
                     sceneId: finalSceneId || seg.sceneId,
                     assets: combined.length ? combined : seg.assets,
                 };
@@ -1160,7 +1190,7 @@
 
     async function reextractEpisodeAssets(ctx) {
         const { episode, project, settings = '', context = '', llm, message, newAsset } = ctx;
-        const segments = episode?.segments || [];
+        const segments = (episode?.segments || []).map(withoutPresence);
         if (!segments.length) throw new Error('本集尚无段落，请先拆段。');
 
         const promptDoc = await engine.skills.getPlanInstructions(project?.genreMode || 'drama');
@@ -1179,7 +1209,8 @@
             (rescanDrop ? '- ' + rescanDrop + '\n' : '') +
             (charAdmission ? '- ' + charAdmission + '\n' : '') +
             (propAdmission ? '- ' + propAdmission + '\n' : '') +
-            '- 请严格按输入的 segments 编号（不改动、不增删任何段落）返回 JSON：`{"assets":{"characters":[],"scenes":[],"props":[]},"drop":["应清理的已有误建资产id"],"bindings":[{"segmentId":"...","scene":"主场景名","scenes":["主场景名"],"characters":["角色名"],"props":["物品名"]}],"questions":[]}`。只返回 JSON。' +
+            '- 可附 presence 记录本段结束时同一现场仍在或已离开的人物、仍在或已移除的道具及简短依据。只用 existingAssets 中仍有效的对应类型 ID。画外提及不代表在场，在场不代表入镜，不据此增删挂图。换场时重新判断，无法判断可省略。\n' +
+            '- 请严格按输入的 segments 编号（不改动、不增删任何段落）返回 JSON：`{"assets":{"characters":[],"scenes":[],"props":[]},"drop":["应清理的已有误建资产id"],"bindings":[{"segmentId":"...","scene":"主场景名","scenes":["主场景名"],"characters":["角色名"],"props":["物品名"],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}`。只返回 JSON。' +
             (settings ? '\n' + settings : '');
         const payload = {
             episodeTitle: episode.title,
@@ -1228,16 +1259,21 @@
             });
         }
 
-        const byId = new Map((raw?.bindings || []).map(b => [b?.segmentId, b]));
+        const byId = new Map((Array.isArray(raw?.bindings) ? raw.bindings : []).map(b => [b?.segmentId, b]));
+        const assetsById = new Map(mergedAssets.map(a => [a.id, a]));
         const updatedSegments = segments.map(seg => {
             const binding = byId.get(seg.id);
             const fallbackAssets = (seg.assets || []).filter(id => !dropSet.has(id));
             const fallbackSceneId = dropSet.has(seg.sceneId) ? '' : seg.sceneId;
-            if (!binding) return { ...seg, sceneId: fallbackSceneId, assets: fallbackAssets, assetPlanPending: false };
+            const state = bindingPresence(binding?.presence, assetsById);
+            if (!binding || !['scene','scenes','characters','props','assetIds'].some(key => Object.hasOwn(binding,key))) {
+                return { ...seg, ...state, sceneId: fallbackSceneId, assets: fallbackAssets, assetPlanPending: false };
+            }
             const headings = engine.script?.extractScriptHeadings ? engine.script.extractScriptHeadings(seg.source) : [];
             const bound = bindSegmentAssets(binding, seg.dialogue || [], mergedAssets, seg.source, headings[0] || null);
             return {
                 ...seg,
+                ...state,
                 sceneId: bound.sceneId || fallbackSceneId,
                 assets: bound.assets.length ? bound.assets : fallbackAssets,
                 assetPlanPending: false,
@@ -1266,6 +1302,7 @@
         mergeExtractedAssets,
         normalizeDialogueList,
         bindSegmentAssets,
+        bindingPresence,
         bindEpisodeSegmentsPass,
         planEpisodeAndAssets,
         reextractEpisodeAssets,

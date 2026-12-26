@@ -15,7 +15,7 @@ function harness(segments,options={}){
     const fields = {segmentSeconds:{value:12},videoPrompt:{value:'手改稿'},finalFrameDescription:{value:''},holdFinalFrame:{checked:false}};
     const asset = {id:'s',kind:'scene',name:'站台',description:'空站台',adopted:'a',photoLayoutVersion:'a',photoLayout:'旧站台',
         versions:[{id:'a',url:'/assets/a.jpg',visualDescription:'原图外观'},{id:'b',url:'/assets/b.jpg'}]};
-    const initial = {id:'p',style:'真人写实',ratio:'9:16',episodes:[{id:'ep',confirmed:true,segments}],assets:[asset]};
+    const initial = options.initial || {id:'p',style:'真人写实',ratio:'9:16',episodes:[{id:'ep',confirmed:true,segments}],assets:[asset]};
     const calls = [],layouts = [],verified = [],videos = [];
     const window = {prompt:()=> '修改镜头'};
     runInNewContext(engine,{window});
@@ -26,7 +26,13 @@ function harness(segments,options={}){
         return options.compose ? options.compose(input) : {prompt:'新稿'+id,endState:'开门'+id,
             storyboard:{endState:'开门'+id,shots:[{action:'开门'+id}]}};
     };
-    vp.composeSegmentVideoPrompt = vp.reviseDramaTarget = compose;
+    if(options.model){
+        window.DramaEngine.skillLoader = path=>read('../drama-skills/'+path);
+        runInNewContext(read('drama-engine/engine-skills.js'),{window});
+    } else {
+        vp.composeSegmentVideoPrompt = vp.reviseDramaTarget = compose;
+        vp.createCameraBatch = options.createCameraBatch;
+    }
     vp.analyzeScenePhotoLayout = async ({imageUrl})=>{
         layouts.push(imageUrl);
         if(options.analyze) await options.analyze();
@@ -39,12 +45,16 @@ function harness(segments,options={}){
         visionPlannerCandidates=()=>['vision'];
         requestReferenceAppearance=async(a,v)=>{verified.push(v.id);return '识图'+v.id;};
         generateVideo=async s=>{videos.push(s.id);};
+        llm=model || (async()=>{throw new Error('离线测试不调用模型');});
         return {writePrompt,reviseActiveSegment,withAsset,withSegment,segmentReferenceBindings,restoreVersionPrompt,
             rewriteSegmentStructure,runPipelinedVideos,runFullAutoPromptsOnly,healWipedPromptsFromAdoptedOutput,
+            promptWorkPending,slimProjectForLocalCache,
             edit:()=>{promptEditing=activeSegment;saveSegmentPrompt();},
+            pause:()=>{pauseBatch=true;autoWorking=true;},
+            leave:()=>{project={...project,id:'another'};},
             project:()=>project,asset:()=>project.assets[0],ep:()=>project.episodes[0],seg:()=>selectedSegment()};
         })();
-    `),{window,initial,location:{hash:''},document:{getElementById:id=>fields[id] || {value:''}},confirm:()=>true,verified,videos});
+    `),{window,initial,location:{hash:''},document:{getElementById:id=>fields[id] || {value:''}},confirm:()=>true,verified,videos,model:options.model});
     return {...api,calls,layouts,verified,videos,vp};
 }
 
@@ -59,7 +69,10 @@ test('手改、恢复历史、拆并段、改正文和换版均不沿用旧末�
     assertReset(k.seg());
     assert.match(k.seg().prompt,/历史稿/u);
     const j=harness([part('a',old)]);
-    assertReset(j.rewriteSegmentStructure(j.seg(),{source:'新边界'}));
+    const adjusted=j.rewriteSegmentStructure({...j.seg(),presence:{s:true},plannedBeats:[{sourceText:'旧边界'}]},{source:'新边界'});
+    assertReset(adjusted);
+    assert.equal(adjusted.presence,undefined);
+    assert.equal(adjusted.plannedBeats,undefined);
     j.withSegment({...j.seg(),source:'新正文'});
     assertReset(j.seg());
     const v=harness([part('a',old),part('b',{...old,versions:{s:'a'}})]);
@@ -166,6 +179,7 @@ test('全自动视频流水线和只写提示词均串行取得最新末帧，�
         assert.equal(failures.length,1);
         assert.equal(failures[0].error.message,'模拟编排失败');
         assert.deepEqual(h.calls.map(c=>c.segment.id),['1','2','3']);
+        assert.ok(h.calls.every(c=>c.cameraDirection && !c.cameraBatch));
         assert.equal(h.calls[1].episode.segments[0].endState,'开门');
         assert.equal(h.calls[1].episode.segments[0].storyboardData.shots[0].action,'抬手');
         const prior=h.calls[2].episode.segments[1];
@@ -176,6 +190,192 @@ test('全自动视频流水线和只写提示词均串行取得最新末帧，�
         assert.equal(h.ep().segments[1].prompt,old.prompt);
         assert.deepEqual(h.videos,only ? [] : ['1','3']);
     }
+});
+
+function draft({segment}){
+    return {prompt:'初稿'+segment.id,cameraPending:segment.id!=='3',questions:['初稿待查'],
+        cameraPlan:{id:segment.id,plan:['站台全景']},
+        storyboard:{endState:'初稿末帧'+segment.id,shots:[{action:'起身'}]}};
+}
+
+test('仅提示词按待写段分组 8 + 2，普通段不登记，下一批接收上一批复核后的末帧',async()=>{
+    const events=[],progress=[];
+    const segments=[part('0',{prompt:'已有稿件'}),...Array.from({length:10},(_,i)=>part(String(i+1)))];
+    const h=harness(segments,{
+        compose:input=>{
+            assert.equal(input.cameraDirection,true);
+            assert.equal(input.cameraBatch.options,input.llmOptions);
+            events.push('写'+input.segment.id);
+            return draft(input);
+        },
+        createCameraBatch:({episode,segments:group,project,llmOptions})=>{
+            assert.equal(project.episodes[0],episode);
+            assert.equal(llmOptions.allowThinking,true);
+            events.push('建'+group.length);
+            const records=[];
+            return {options:llmOptions,record(id,composed,apply){
+                assert.equal(h.ep().segments.find(s=>s.id===id).prompt,composed.prompt);
+                records.push([id,apply]);
+            },async flush(){
+                events.push('审'+records.length);
+                for(const [id,apply] of records){
+                    if(id==='1'){apply({...draft({segment:{id}}),cameraPending:false});continue;}
+                    apply({prompt:'修订'+id,questions:['修订待查'],storyboard:{endState:'修订末帧'+id,shots:[{action:'站定'}]}});
+                }
+            }};
+        },
+    });
+    const issues=await h.runFullAutoPromptsOnly('ep','本集',detail=>progress.push(detail));
+    assert.equal(issues.length,0);
+    assert.deepEqual(events,['建8','写1','写2','写3','写4','写5','写6','写7','写8','审7','建2','写9','写10','审2']);
+    const saved=h.ep().segments;
+    assert.equal(saved[0].prompt,'已有稿件');
+    assert.equal(saved[1].prompt,'初稿1');
+    assert.equal(saved[1].cameraReviewPending,undefined);
+    assert.equal(saved[3].prompt,'初稿3');
+    assert.deepEqual([...saved[2].storyboardData.checks],['修订待查']);
+    assert.equal(saved[2].prompt,'修订2');
+    assert.equal(h.calls[8].episode.segments[8].endState,'修订末帧8');
+    assert.equal(progress.filter(s=>s.includes('导演核对')).length,2);
+    assert.equal(h.videos.length,0);
+});
+
+test('批量审核期间换图、手改、切项目、暂停、产生任务时，迟到的回调不覆盖最新稿',async()=>{
+    for(const edit of ['换图','改稿','任务','暂停','切项目']){
+        let apply;
+        const h=harness([part('1')],{compose:draft,createCameraBatch:()=>({
+            record(id,composed,cb){apply=cb;},
+            async flush(){
+                if(edit==='暂停') h.pause();
+                if(edit==='切项目') h.leave();
+                if(edit==='换图') h.withSegment({...h.seg(),versions:{s:'b'}});
+                if(edit==='改稿') h.withSegment({...h.seg(),prompt:'手写'});
+                if(edit==='任务') h.withSegment({...h.seg(),requestKey:'pending'});
+                apply({prompt:'过期回调',questions:['过期核对']});
+            }
+        })});
+        const issues=await h.runFullAutoPromptsOnly('ep','本集',()=>{});
+        assert.equal(issues.length,0);
+        assert.equal(h.seg().prompt,edit==='改稿'?'手写':'初稿1');
+        assert.ok(!h.project().questions?.includes('过期核对'));
+    }
+});
+
+test('批次中止不再调度下一段和审核，审核失败保留首稿并定位问题',async()=>{
+    for(const event of ['暂停','切项目','失败']){
+        let flushed=0;
+        let request;
+        const h=harness([part('1'),part('2')],{compose:draft,createCameraBatch:({llm})=>({
+            record(){
+                request=llm;
+                if(event==='暂停') h.pause();
+                if(event==='切项目') h.leave();
+            },
+            async flush(){flushed++;throw new Error('模拟审核故障');}
+        })});
+        const issues=await h.runFullAutoPromptsOnly('ep','本集',()=>{});
+        assert.equal(flushed,event==='失败'?1:0);
+        assert.equal(h.calls.length,event==='失败'?2:1);
+        assert.equal(issues.length,event==='失败'?1:0);
+        if(issues.length) assert.equal(issues[0].location.currentSegmentId,'1');
+        assert.equal(h.seg().prompt,'初稿1');
+        if(event!=='失败'){
+            assert.equal(request,h.calls[0].llm);
+            await assert.rejects(request(),{name:'AbortError'});
+        }
+    }
+});
+
+function offlineCameraModel(events,review){
+    return async (system,input,_context,_structured,_images,_planner,label)=>{
+        assert.ok(system);
+        const data=JSON.parse(input.slice(input.indexOf('{')));
+        if(label.startsWith('规划')){
+            events.push('计划'+data.segments.map(s=>s.id));
+            return {segments:data.segments.map(s=>({id:s.id,plan:['站台全景']}))};
+        }
+        if(label.startsWith('核对')){
+            events.push('审核'+data.segments.map(s=>s.id));
+            if(review) return review(data);
+            return {segments:data.segments.map(s=>({id:s.id,changes:[{shot:1,action:'全景，列车停稳。音效：制动声。'}],questions:['核对列车位置']}))};
+        }
+        const id=data.requestedSegmentIds[0];
+        events.push('编排'+id+(data.cameraPlan?'有计划':''));
+        return {storyboard:{blocking:'站台左侧为列车，右侧为空地。',sceneId:'s',characterIds:[],propIds:[],
+            shots:['全景，列车进站。','近景，车窗反光。','特写，车门打开。','全景，站台安静。'].map(action=>({
+                action:action+'音效：风声。',visibleCharacterIds:[],dialogue:[]})),endState:'列车停靠站台左侧。'}};
+    };
+}
+const chat={source:'△群聊文字：车到了。'};
+test('工作台与实际导演引擎联调，群聊共用计划和审核，普通段不增加请求',async()=>{
+    const events=[];
+    const h=harness([part('1',chat),part('2'),part('3',chat)],{model:offlineCameraModel(events)});
+    const issues=await h.runFullAutoPromptsOnly('ep','本集',()=>{});
+    assert.deepEqual(Array.from(issues,i=>i.error.message),[]);
+    assert.deepEqual(events,['计划1,3','编排1有计划','编排2','编排3有计划','审核1,3']);
+    assert.match(h.seg().prompt,/列车停稳/u);
+    assert.doesNotMatch(h.seg().prompt,/核对列车位置/u);
+    assert.deepEqual([...h.seg().storyboardData.checks],['核对列车位置']);
+    assert.match(h.ep().segments[1].prompt,/列车进站/u);
+    events.length=0;
+    await h.writePrompt();
+    assert.deepEqual(events,['计划1','编排1有计划','审核1']);
+});
+
+test('审核中暂停，序列化后重启只恢复审核。无改动也清除待审标记，重复恢复不再请求',async()=>{
+    const events=[];
+    const h=harness([part('1',chat),part('2',chat)],{model:offlineCameraModel(events,data=>{
+        h.pause();
+        return {segments:data.segments.map(s=>({id:s.id,changes:[]}))};
+    })});
+    await h.runFullAutoPromptsOnly('ep','本集',()=>{});
+    assert.deepEqual(events,['计划1,2','编排1有计划','编排2有计划','审核1,2']);
+    assert.ok(h.ep().segments.every(h.promptWorkPending));
+    const initial=JSON.parse(JSON.stringify(h.slimProjectForLocalCache(h.project())));
+    for(const s of initial.episodes[0].segments){
+        assert.equal(s.cameraReviewPending.plan.id,s.id);
+        assert.equal(s.cameraReviewPending.compiledRefs[0].id,'s');
+        assert.equal(s.storyboardData.shots.length,4);
+    }
+    events.length=0;
+    const k=harness([],{initial,model:offlineCameraModel(events,data=>({
+        segments:data.segments.map(s=>({id:s.id,changes:[]})),
+    }))});
+    for(let i=0;i<2;i++){
+        const issues=await k.runFullAutoPromptsOnly('ep','本集',()=>{});
+        assert.deepEqual(Array.from(issues,e=>e.error.message),[]);
+    }
+    assert.deepEqual(events,['审核1,2']);
+    assert.equal(k.seg().prompt,h.seg().prompt);
+    assert.equal(k.seg().cameraReviewPending,undefined);
+    assert.ok(!k.ep().segments.some(k.promptWorkPending));
+    assert.deepEqual(k.verified,[]);
+});
+
+test('未提交审核时暂停，恢复后先核对首稿再编排后续段，手改或切图会废弃旧方案',async()=>{
+    const events=[];
+    const h=harness([part('1',chat)],{model:offlineCameraModel(events)});
+    await h.runFullAutoPromptsOnly('ep','本集',detail=>{if(detail.includes('导演核对')) h.pause();});
+    assert.deepEqual(events,['计划1','编排1有计划']);
+    const snapshot=JSON.stringify(h.project());
+    for(const change of ['编辑','换图','拆段']){
+        const t=harness([],{initial:JSON.parse(snapshot)});
+        assert.ok(t.seg().cameraReviewPending);
+        if(change==='编辑') t.edit();
+        if(change==='换图') t.withSegment({...t.seg(),versions:{s:'b'}});
+        if(change==='拆段') t.withSegment(t.rewriteSegmentStructure(t.seg(),{source:'改稿'}));
+        assert.equal(t.seg().cameraReviewPending,undefined);
+    }
+    events.length=0;
+    const initial=JSON.parse(snapshot);
+    initial.episodes[0].segments.push(part('2',chat));
+    const k=harness([],{initial,model:offlineCameraModel(events)});
+    const issues=await k.runFullAutoPromptsOnly('ep','本集',()=>{});
+    assert.deepEqual(Array.from(issues,e=>e.error.message),[]);
+    assert.deepEqual(events,['审核1','计划2','编排2有计划','审核2']);
+    assert.match(k.seg().prompt,/列车停稳/u);
+    assert.deepEqual([...k.seg().storyboardData.checks],['核对列车位置']);
+    assert.ok(!k.ep().segments.some(k.promptWorkPending));
 });
 
 test('本段编排疑问随分镜保存，重写替换，手改后清除',async()=>{

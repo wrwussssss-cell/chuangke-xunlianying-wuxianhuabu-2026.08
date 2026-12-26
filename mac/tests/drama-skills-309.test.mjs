@@ -974,7 +974,7 @@ test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ub
     const eng = createEngineSandbox();
     const R = eng.skills.RUNTIME_RULES;
 
-    // 1) Exact AIFISHER verbatim contract length & phrase parity (1-char delta from '一键下沉剧' -> '一键短剧')
+    // 1) Check the relevant planning and filming obligations across contract revisions.
     // The current storyboard also exposes per-shot visibility and the effective beat plan.
     const schema=JSON.parse(R.VIDEO_STORYBOARD_RUNTIME.split('storyboard 严格为 ')[1].split('。纯环境')[0].split('。propIds')[0]);
     assert.deepEqual(schema.propIds,[]);
@@ -986,11 +986,17 @@ test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ub
     assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/哪怕只有一句，也不要让人物站着念/);
     assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('"blocking":"明确起始站位、机位轴线、姿态、视线和道具状态"'), 'Omt blocking must be AIFISHER verbatim 21-char definition');
     assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('每段镜头数不少于时长除以 3 向上取整、不多于时长除以 2 向下取整'));
-    assert.equal(R.SEGMENTS_CONTRACT.length, 2544, 'iht must match full 2,544-char verbatim rebranded AIFISHER contract (incl. ritual & rule #9 shotList)');
+    assert.match(R.SEGMENTS_CONTRACT,/闪回仍是硬边界/);
+    assert.match(R.SEGMENTS_CONTRACT,/假设、传闻和计划不据此新增画面/);
+    assert.match(R.SEGMENTS_CONTRACT,/仪式段例外/);
     assert.ok(R.SEGMENTS_CONTRACT.includes('9. shotList 为 true 时'));
     assert.equal(R.PLAN_EPISODES_CONTRACT.length, 1739, 'ebe must match full 1,739-char verbatim rebranded AIFISHER contract');
     assert.equal(R.TRANSITIONS_CONTRACT.length, 959, 'oht must match full 959-char verbatim AIFISHER contract');
-    assert.equal(R.ASSETS_EXTRACT_CONTRACT.length, 2945, 'ube must match full 2,945-char verbatim rebranded AIFISHER contract');
+    assert.match(R.ASSETS_EXTRACT_CONTRACT,/只在心声或 OS 中提及的打算、假设与背景不另建/);
+    assert.match(R.ASSETS_EXTRACT_CONTRACT,/屏幕里播放的画面/);
+    assert.match(R.CAMERA_PLAN,/只拍 sourceText/);
+    assert.match(R.CAMERA_REVIEW,/不重复|不可重复/);
+    assert.match(R.REBOARD_CONTRACT,/在场不等于入镜/);
     assert.equal(R.EPISODE_REFERENCE_RULE.length, 203, 'Lmt reference hook continuity rule must be present verbatim');
     for (const token of ['requestedSegmentIds','requiredDialogue','voiceover','neighbours','characters','storyboard']) {
         assert.ok(R.REBOARD_CONTRACT.includes(token),token);
