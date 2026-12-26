@@ -1195,7 +1195,8 @@
             const episodeIds = new Set([...ids,...targets.map(s=>s.episodeId)]);
             const used = new Set([...ids,...targets.flatMap(s=>s.assetIds || []),
                 ...Object.values(payload.requiredDialogue || {}).flat().map(d=>d.characterId)]);
-            const compact = {...payload,sourceScript:{...payload.sourceScript,text:''},
+            const compact = {...payload,sourceScript:payload.targets?.some(t=>t.kind==='episode')
+                    ? payload.sourceScript : {...payload.sourceScript,text:''},
                 segments:targets,episodes:payload.episodes.filter(e=>episodeIds.has(e.id)),
                 assets:payload.assets.map(a=>used.has(a.id) ? a : {id:a.id,kind:a.kind,name:a.name,description:a.description})};
             if (!compact.episodes.length && payload.episodes.length) {
@@ -1266,7 +1267,14 @@
         if (targetKind==='segment') Object.assign(data,storyboardContext(episode,target,references,project),boardCues({...ctx,segment:target}));
         const notes = isAsset && target.kind==='character' ?
             engine.script.collectCharacterNotes(project,episode,[target.name,...(target.aliases || [])]) : [];
-        const contract = [rules.REVISE_CONTRACT,notes.length && rules.CHARACTER_NOTES_TARGET_RULE,
+        // Keep the requested episode's evidence even when other episodes are compacted away.
+        if (isScript) {
+            data.sourceScript.text = episode.originalSource || episode.adaptedScript || data.sourceScript.text;
+            Object.assign(data,engine.script.movementBrief(data.sourceScript.text));
+        }
+        const contract = [rules.REVISE_CONTRACT,
+            isScript && 'sourceScript 是本集原文。除非修改要求明确改变剧情，按原文核对各轮问答、旁人反应和转场前后的动作顺序。movementEvidence 如有摘录，核对移动者、进出方向和停留者的位置。原文省略的路程可以直接切到抵达动作。',
+            notes.length && rules.CHARACTER_NOTES_TARGET_RULE,
             isAsset && rule==='gpt-3d' && rules.GPT_3D_ASSET_NOTE].filter(Boolean).join('\n');
         const payload = {...data, ...(notes.length && {characterNotes:notes}),
             targets:[{kind:targetKind,id:target.id}],modificationRequest:cleanInst};

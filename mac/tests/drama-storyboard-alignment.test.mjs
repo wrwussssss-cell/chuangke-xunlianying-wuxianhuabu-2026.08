@@ -145,6 +145,24 @@ test('未拆集定向修改仅接收目标 id，保留原稿并重排场次',asy
     assert.match(ctx.episode.adaptedScript,/收拾展柜/);
 });
 
+test('定向修改只参照本集原稿，压缩其他集后仍能核对进出动作', async()=>{
+    const eng=createEngineSandbox();
+    const source='小晴从车站赶来，跑进展厅，收起雨伞。';
+    const ctx=setup(async (system,input)=>{
+        const data=userDoc(input);
+        assert.equal(data.sourceScript.text,source);
+        assert.match(data.movementEvidence.join(''),/跑进展厅/);
+        assert.equal(data.episodes.length,1);
+        assert.match(system,/抵达动作/);
+        return {episodes:[{id:'e',script:'1-1、展厅 日 内\n人物：小晴\n△小晴跑进展厅，收起雨伞。'}]};
+    });
+    ctx.episode.originalSource=source;
+    ctx.project.sourceScript={text:'其他集，小晴走出展厅。'};
+    ctx.project.episodes.push({id:'other',adaptedScript:'别集'.repeat(54000),segments:[]});
+    const result=await eng.videoPrompt.reviseDramaTarget({...ctx,targetKind:'episode',target:ctx.episode,instruction:'压缩本集'});
+    assert.match(result.script,/跑进展厅/);
+});
+
 test('超长项目只收窄上下文，不截断目标分镜或原对白',async()=>{
     const eng=createEngineSandbox();
     const ctx=setup(async(_,input)=>{

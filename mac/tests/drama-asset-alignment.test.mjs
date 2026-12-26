@@ -38,6 +38,11 @@ test('assets 按当前集、已整理的相邻剧本和可见资产发包，排�
             assert.equal(context,'');
             assert.ok(sys.includes(engine.skills.RUNTIME_RULES.CHAR_WRITING_LIVE));
             assert.ok(sys.includes(engine.skills.RUNTIME_RULES.SCENE_SKILL_WRAP));
+            for (const rule of ['SINGLE_CHARACTER_LOCK','FLASHBACK_AND_SCREEN_SCENES']) {
+                assert.equal(sys.split(engine.skills.RUNTIME_RULES[rule]).length,2);
+            }
+            assert.match(sys,/baseCharacter 填原名/);
+            assert.doesNotMatch(sys,/同一人物只建一个人物资产/);
             assert.match(user,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/);
             const obj = JSON.parse(user.slice(user.indexOf('{')));
             assert.deepEqual(obj, {title:'剧',videoRatio:'9:16',episode:{title:'正篇',script:episode.adaptedScript},

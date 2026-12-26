@@ -161,3 +161,94 @@ test('小说改编与加快节奏使用不同输入合同，无剧本清洗阈�
     assert.equal(payload(messages[1]).episode.novelText,'她在雨中等人。');
     assert.equal(payload(messages[1]).episode.script,result.script);
 });
+
+test('小说按先后核对移动者和停留者，误把进门改成门前只修一次',async()=>{
+    const {script}=runtime().engine;
+    const episode={id:'e',title:'最后一班车'};
+    const good='1-1、候车室 夜 内\n\n人物：小安、小江\n\n△小安跑进候车室，隔着玻璃望见外面的小江。';
+    const bad=good.replace('跑进候车室','站在候车室门前');
+    const req=[];
+    const ctx={kind:'小说',episode,project:{episodes:[episode]},
+        outlineEntry:{source:'小安跑进候车室，在靠窗处停步。他看见了屋外的小江。'},
+        llm:async(_,user)=>{req.push(user);return {script:req.length===1?bad:good};}};
+    const out=await script.adaptEpisodeScript(ctx);
+    assert.equal(req.length,2);
+    assert.equal(out.script,good);
+    assert.match(payload(req[0]).movementEvidence[0],/跑进候车室/);
+    assert.match(req[1],/进出动作/);
+    let calls=0;
+    const unsure=await script.adaptEpisodeScript({...ctx,llm:async()=>{calls++;return {script:bad};}});
+    assert.equal(calls,2);
+    assert.match(unsure.questions.join(''),/移动者/);
+    assert.equal(unsure.script,bad);
+});
+test('精修不覆盖正确的出场动作，口头计划与否定句不作已发生的移动',async()=>{
+    const {script}=runtime().engine;
+    const episode={id:'e',title:'暂别'};
+    const good='1-1、仓库门口 日 外\n\n人物：小李\n\n△小李走出仓库，站在屋外。'+'\n△他在门外抬手擦汗，蹲下整理鞋带。'.repeat(6);
+    const bad=good.replace('走出仓库，站在屋外','仍留在仓库里');
+    const novelText='“我准备走进礼堂，等你。”小李没有跑进车间。他走出仓库，系好鞋带。';
+    const req=[];
+    const result=await script.tightenEpisodeScript({episode,project:{episodes:[episode]},script:good,novelText,
+        llm:async(_,user)=>{req.push(user);return {script:bad};}});
+    assert.equal(payload(req[0]).movementEvidence.length,1);
+    assert.equal(req.length,2);
+    assert.match(req[1],/走出仓库/);
+    assert.equal(result.paced,false);
+    assert.equal(result.script,good);
+});
+
+test('地名在动作前可作起点，假设和否定不触发复核，后句实行动作仍保留',async()=>{
+    const {script}=runtime().engine;
+    const episode={id:'e',title:'归来'};
+    for (const [source,action,count] of [
+        ['小安走出仓库。','小安从仓库里走了出来。',1],
+        ['小安跑进候车室。','小安从候车室门口跑进去，坐在长椅上。',1],
+        ['如果小安走进仓库，就会触发警报。他没有擅自跑进车间。','小安站在仓库门前，望向车间门口。',0],
+        ['假如小安走进仓库，就会触发警报。他转身跑进候车室。','小安停在仓库门前，转身跑进候车室。',1],
+    ]) {
+        const requests=[];
+        const out=await script.adaptEpisodeScript({kind:'小说',episode,project:{episodes:[episode]},outlineEntry:{source},
+            llm:async(_,user)=>{requests.push(user);return {script:'1-1、街道 夜 外\n\n人物：小安\n\n△'+action};}});
+        assert.equal(requests.length,1,action);
+        assert.equal(payload(requests[0]).movementEvidence?.length || 0,count);
+        assert.deepEqual(payload(requests[0]).movementEvidence || [],Array.from(script.movementBrief(source).movementEvidence || []));
+        assert.equal(out.questions.length,0);
+    }
+});
+
+test('有明确人名时，另一人的入场不能抵消原移动者站在门前的错误',async()=>{
+    const {script}=runtime().engine;
+    const episode={id:'e',title:'车站'};
+    const scene='1-1、车站 夜 外\n\n人物：小安、小江\n\n△';
+    const correct=scene+'小安跑进候车室，小江停在门前。';
+    let count=0;
+    const out=await script.adaptEpisodeScript({kind:'小说',episode,project:{episodes:[episode]},
+        outlineEntry:{source:'小安跑进候车室，小江停在门前。'},
+        llm:async()=>({script:++count===1?scene+'小安站在候车室门前，小江跑进候车室。':correct})});
+    assert.equal(count,2);
+    assert.equal(out.script,correct);
+    assert.equal(out.questions.length,0);
+});
+
+test('动作复核格式或请求失败保留首稿和元数据，取消或首次请求失败照常退出',async()=>{
+    const {script}=runtime().engine;
+    const episode={id:'e',title:'车站'};
+    const first={script:'1-1、车站 夜 外\n\n人物：小安\n\n△小安站在候车室门前。',summary:'初稿',questions:['初稿疑问']};
+    const ctx={kind:'小说',episode,project:{episodes:[episode]},outlineEntry:{source:'小安跑进候车室。'}};
+    for (const second of [()=>({}),()=>{throw new Error('网络中断');}]) {
+        let calls=0;
+        const out=await script.adaptEpisodeScript({...ctx,llm:async()=>++calls===1?first:second()});
+        assert.equal(calls,2);
+        assert.equal(out.script,first.script);
+        assert.equal(out.summary,first.summary);
+        assert.match(out.questions.join(''),/移动者.*首稿.*初稿疑问/);
+    }
+    let stopped=false, calls=0;
+    await assert.rejects(script.adaptEpisodeScript({...ctx,isCancelled:()=>stopped,llm:async()=>{
+        if (++calls===1) return first;
+        stopped=true;
+        return {};
+    }}),/已停止拆解/);
+    await assert.rejects(script.adaptEpisodeScript({...ctx,llm:async()=>{throw new Error('首次失败');}}),/首次失败/);
+});
