@@ -48,6 +48,10 @@ class RunEngine:
         self.read_project = read_project
         self.mock = read_project is None and os.getenv("DRAMA_AUTO_MOCK", "1") != "0"
 
+    def run_in_flight(self, run_id: str) -> bool:
+        task = self.tasks.get(run_id)
+        return bool(task and not task.done()) or any(not t.done() for t in tuple(self.extra_tasks.get(run_id, ())))
+
     # ---------- 持久化 ----------
     def save(self) -> None:
         self.store.write("runs", self.runs)
@@ -354,7 +358,23 @@ class RunEngine:
             ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         pf_id = new_id("pf")
         stamp = now_ms()
+        pre = {
+            "preflightId": pf_id, "projectId": project_id, "mode": mode,
+            "episodeIds": selected_ids, "policy": policy,
+            "scopeKey": scope_key,
+            "generationRoutes": deep_copy(routes), "expectedRevision": body.get("expectedRevision"),
+            "projectRevisions": snap.get("revisions"),
+            "expectedVideos": expected_videos,
+            "estimated": {"textJobs": 5 * len(eps), "assetImages": total_assets,
+                          "videos": total_segs, "segments": total_segs,
+                          "costStatus": "unknown", "costHint": "外部线路费用以平台账单为准"},
+            "episodes": episodes, "capabilities": cap_checks, "startNotes": notes,
+            "limits": dict(DEFAULT_LIMITS), "createdAt": now_ms(),
+        }
         with LOCK:
+            # 预检期间项目可能已删除。挂载模式下由本地读口再次核对项目仍存在。
+            if self.read_project is not None:
+                self.read_project(project_id, self.account)
             # 选集 / 模式 / 策略一变，同项目此前的预检一律作废；提交只认最新确认范围。
             scope = self.scopes.setdefault(project_id, {"scopeRevision": 0, "episodeIds": [], "scopeKey": None})
             changed = scope.get("scopeKey") != scope_key
@@ -371,22 +391,9 @@ class RunEngine:
             scope.setdefault("episodeIds", selected_ids)
             scope.setdefault("scopeRevision", 1)
             scope["latestPreflightId"] = pf_id
-
-        pre = {
-            "preflightId": pf_id, "projectId": project_id, "mode": mode,
-            "episodeIds": selected_ids, "policy": policy,
-            "scopeKey": scope_key, "scopeRevision": int(scope["scopeRevision"]),
-            "generationRoutes": deep_copy(routes), "expectedRevision": body.get("expectedRevision"),
-            "projectRevisions": snap.get("revisions"),
-            "expectedVideos": expected_videos,
-            "estimated": {"textJobs": 5 * len(eps), "assetImages": total_assets,
-                          "videos": total_segs, "segments": total_segs,
-                          "costStatus": "unknown", "costHint": "外部线路费用以平台账单为准"},
-            "episodes": episodes, "capabilities": cap_checks, "startNotes": notes,
-            "limits": dict(DEFAULT_LIMITS), "createdAt": now_ms(),
-        }
-        self.preflights[pre["preflightId"]] = pre
-        self.save()
+            pre["scopeRevision"] = int(scope["scopeRevision"])
+            self.preflights[pf_id] = pre
+            self.save()
         return deep_copy(pre)
 
     # ---------- 建运行 ----------
@@ -406,12 +413,14 @@ class RunEngine:
             raise ApiError("SCOPE_REVISION_CONFLICT",
                            "确认范围版本已变化，请重新预检后再启动。", 409,
                            {"expected": body["expectedScopeRevision"], "latest": pre.get("scopeRevision")})
+        snap = await self.snapshot(project_id)
         with LOCK:
+            if self.preflights.get(pf_id) is not pre or pre.get("invalidatedAt"):
+                raise ApiError("PREFLIGHT_SUPERSEDED", "项目或预检范围已变化，请重新预检。", 409)
             active_id = self.active.get(project_id)
             if active_id and active_id in self.runs and self.runs[active_id]["status"] in ACTIVE:
                 raise ApiError("RUN_ALREADY_ACTIVE", "该项目已有运行中的全自动，两个入口查看的是同一次运行。", 409,
                                {"runId": active_id})
-            snap = await self.snapshot(project_id)
             if self.read_project is not None and snap.get("revisions") != pre.get("projectRevisions"):
                 raise ApiError("PREFLIGHT_SUPERSEDED", "项目或制作数据已变化，请重新预检。", 409)
             run_id = new_id("run")
@@ -544,12 +553,12 @@ class RunEngine:
     # ---------- 换线路 ----------
     def switch_routes(self, run_id: str, new_routes: Dict[str, Any]) -> Dict[str, Any]:
         """换线路只影响尚未提交的任务；已提交任务保留原线路与原回执。"""
-        run = self.runs.get(run_id)
-        if not run:
-            raise ApiError("RUN_NOT_FOUND", "运行不存在", 404)
-        if run.get("frozen"):
-            raise ApiError("RUN_FROZEN", "已结束的运行不能换线路", 409)
         with LOCK:
+            run = self.runs.get(run_id)
+            if not run:
+                raise ApiError("RUN_NOT_FOUND", "运行不存在", 404)
+            if run.get("frozen"):
+                raise ApiError("RUN_FROZEN", "已结束的运行不能换线路", 409)
             old = deep_copy(run["generationRoutes"])
             submitted = []
             for item in run["items"].values():
@@ -575,13 +584,13 @@ class RunEngine:
 
     # ---------- 控制 ----------
     def command(self, run_id: str, command: str, ids: Optional[List[str]] = None) -> Dict[str, Any]:
-        run = self.runs.get(run_id)
-        if not run:
-            raise ApiError("RUN_NOT_FOUND", "运行不存在", 404)
         valid = {"pause", "resume", "stop", "end", "continue", "confirm-limit", "retry-failed", "dismiss"}
-        if command not in valid:
-            raise ApiError("INVALID_PAYLOAD", f"未知命令 {command}")
         with LOCK:
+            run = self.runs.get(run_id)
+            if not run:
+                raise ApiError("RUN_NOT_FOUND", "运行不存在", 404)
+            if command not in valid:
+                raise ApiError("INVALID_PAYLOAD", f"未知命令 {command}")
             if command == "pause" and run["status"] == "running":
                 run["status"] = "pausing"
                 run["statusLabel"] = STATUS_LABELS["pausing"]

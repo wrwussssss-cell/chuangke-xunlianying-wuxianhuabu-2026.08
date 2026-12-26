@@ -172,6 +172,25 @@ class GenerationEngine:
         self.routes: Dict[str, Dict[str, Any]] = self.store.read("routes", {})
         self._mock_tasks: set = set()
         self._real_poll_tasks: Dict[str, asyncio.Task] = {}
+        self._requests: Dict[str, int] = {}
+
+    def job_in_flight(self, job_id: str) -> bool:
+        poll = self._real_poll_tasks.get(job_id)
+        return job_id in self._requests or bool(poll and not poll.done())
+
+    async def _track_request(self, job_id, operation, *args):
+        # 取回期间磁盘可能仍显示已失败或待取回。只标记在途请求，不持锁等待网络。
+        with LOCK:
+            if job_id not in self.jobs:
+                raise ApiError("JOB_NOT_FOUND", "任务不存在", 404)
+            self._requests[job_id] = self._requests.get(job_id, 0) + 1
+        try:
+            return await operation(job_id, *args)
+        finally:
+            with LOCK:
+                self._requests[job_id] -= 1
+                if not self._requests[job_id]:
+                    del self._requests[job_id]
 
     # ---------- 持久化 ----------
     def save_jobs(self) -> None:
@@ -486,6 +505,10 @@ class GenerationEngine:
 
     # ---------- 取回 / 核对 / 重试 ----------
     def recover(self, job_id: str, mode: str) -> Dict[str, Any]:
+        with LOCK:
+            return self._recover(job_id, mode)
+
+    def _recover(self, job_id: str, mode: str) -> Dict[str, Any]:
         if mode not in ("retrieve", "check", "retry"):
             raise ApiError("INVALID_PAYLOAD", "mode 只能是 retrieve / check / retry")
         with LOCK:
@@ -541,6 +564,9 @@ class GenerationEngine:
 
     # ---------- 真实线路提交（复用画布已有接口） ----------
     async def real_submit(self, job_id: str, force: bool = False) -> Dict[str, Any]:
+        return await self._track_request(job_id, self._real_submit, force)
+
+    async def _real_submit(self, job_id: str, force: bool) -> Dict[str, Any]:
         """真机模式：沿任务记录的线路提交并轮询；写回原回执。
         同一个任务只允许派发一次上游；重复请求命中原回执直接返回。
         显式 force=True 仅用于人工确认后的重新派发（例如上游明确失败）。"""
@@ -754,6 +780,9 @@ class GenerationEngine:
 
     # ---------- 按原回执取回真实状态 ----------
     async def real_recover(self, job_id: str, mode: str = "retrieve") -> Dict[str, Any]:
+        return await self._track_request(job_id, self._real_recover, mode)
+
+    async def _real_recover(self, job_id: str, mode: str) -> Dict[str, Any]:
         import httpx
         with LOCK:
             job = deep(self.jobs.get(job_id) or {})

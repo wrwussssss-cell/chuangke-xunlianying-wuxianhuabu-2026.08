@@ -133,7 +133,7 @@ def list_studio(request: Request):
             if not item.get("studioClientId"):
                 continue
             records.append({"id": item["studioClientId"], "rev": item.get("studioRevision", 0),
-                            "deleted": bool(item.get("deleted")),
+                            "deleted": bool(item.get("deleted")), "purged": bool(item.get("purged")),
                             "state": None if item.get("deleted") else item.get("studioState")})
     return projects.ok({"projects": records, "unreadable": unreadable})
 
@@ -161,7 +161,8 @@ def apply_studio_recovery(base, username):
 
 def studio_result(project):
     return projects.ok({"projectId": project["projectId"], "revision": project["productionRevision"],
-                        "studioRevision": project["studioRevision"], "stateStored": "studioState" in project})
+                        "studioRevision": project["studioRevision"], "stateStored": "studioState" in project,
+                        "supportsPurge": True})
 
 
 def save_studio(client_id, username, body):
@@ -238,28 +239,58 @@ def save_studio(client_id, username, body):
         return studio_result(project)
 
 
+def studio_was_deleted(client_id, username):
+    """Check late archive writes without acquiring a second lock."""
+    try:
+        project_id = "prj_" + UUID(str(client_id)).hex
+    except ValueError:
+        return False
+    try:
+        return bool(projects.load_project(projects.owner_dir(username), project_id).get("deleted"))
+    except projects.DramaError as exc:
+        if exc.status != 404:
+            raise
+        return False
+
+
 @router.delete("/studio-projects/{client_id}")
-def delete_studio(client_id: str, request: Request, expected: int | None = None):
+def delete_studio(client_id: str, request: Request, expected: int | None = None, purge: bool = False,
+                  evidence: dict | None = Body(default=None)):
     try:
         project_id = "prj_" + UUID(client_id).hex
     except ValueError:
         raise projects.DramaError(422, "INVALID_PRODUCTION", "剧本项目编号不正确。")
-    base = projects.owner_dir(account(request))
+    username = account(request)
+    base = projects.owner_dir(username)
     with projects.LOCK:
-        try:
-            project = projects.load_project(base, project_id)
-        except projects.DramaError as exc:
-            if exc.status != 404:
-                raise
-            return projects.ok({})
-        if project.get("studioClientId") != client_id:
+        project = projects.load_project(base, project_id)
+        if project.get("studioClientId") != client_id or project.get("projectId") != project_id:
             raise projects.DramaError(409, "PROJECT_NOT_AVAILABLE", "项目编号与工作台不匹配。")
-        if not project.get("deleted") and project.get("studioState") is not None and expected != project.get("studioRevision"):
+        if project.get("deleted") and project.get("purged"):
+            return projects.ok(project["cleanup"])
+        if not purge or project.get("deleted"):
+            raise projects.DramaError(409, "DELETE_CONFIRMATION", "请刷新画布后从项目库重新确认删除。")
+        state = project.get("studioState")
+        if (not state or state.get("id") != client_id or expected is None
+                or expected != project.get("studioRevision") or expected != state.get("rev")):
             raise projects.DramaError(409, "REVISION_CONFLICT", "项目在另一窗口更新过，请核对最新版本后再删除。")
-        project["deleted"] = True
-        project["updatedAt"] = projects.now_ms()
-        projects.save_project(base, project)
-    return projects.ok({})
+        cleanup = getattr(request.app.state, "drama_purge", None)
+        if not cleanup:
+            raise projects.DramaError(503, "PURGE_UNAVAILABLE", "请重启画布服务后再删除。")
+
+        def commit(result):
+            # Keep the revision fence for stale clients, never scripts, prompts or media snapshots.
+            tombstone = {k: project[k] for k in ("schemaVersion", "ownerKey", "projectId", "createdAt",
+                         "studioClientId", "studioRevision") if k in project}
+            tombstone.update(title="已删除项目", episodes=[], revision=project["revision"] + 1,
+                             deleted=True, purged=True, cleanup=dict(result), updatedAt=projects.now_ms())
+            projects.save_project(base, tombstone)
+
+        try:
+            with generation.project_task_cleanup(username, project_id) as tasks:
+                return projects.ok(cleanup(request, project, tasks, commit, (evidence or {}).get("workspace", [])))
+        except (OSError, ValueError) as exc:
+            raise projects.DramaError(503, "PURGE_FAILED", "清理失败，请检查文件占用、目录权限和存储状态后重试。") from exc
 
 
 def read_snapshot(project_id, username):

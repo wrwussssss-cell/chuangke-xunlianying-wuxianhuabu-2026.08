@@ -261,9 +261,13 @@ async function loadStudioLibrary(){
         const blocked = new Set();
         for(const entry of data.projects){
             if(entry.deleted){
+                if(entry.purged && (cachedProject(entry.id)?.rev || 0) <= entry.rev){
+                    forgetDeletedProject(entry.id);
+                }
                 deletedProjects.add(entry.id);
                 continue;
             }
+            if(deletedProjects.has(entry.id)) continue;
             if(!entry.state || productionSync.has(entry.id)) continue;
             const key = prefix+'project:'+entry.id;
             const local = cachedProject(entry.id), base = studioRevision(entry.id);
@@ -367,14 +371,36 @@ function projectCard(item){
     tile.append(card,remove);
     return tile;
 }
+function forgetDeletedProject(id){
+    deletedProjects.add(id);
+    projectSyncErrors.delete(id);
+    projectMemoryCache.delete(id);
+    memoryOnlyDrafts.delete(id);
+    archivedFolders.delete(id);
+    for(const key of ['project:', 'synced:', 'episode:']) localStorage.removeItem(prefix+key+id);
+    if(decode(prefix+'current',null) === id) localStorage.removeItem(prefix+'current');
+    for(const key of new Set([...Object.keys(localStorage),...characterArchives.keys()])){
+        if(!key.startsWith(prefix+'characterArchive:')) continue;
+        const payload = characterArchives.get(key)?.payload || decode(key,null);
+        if(payload?.project_id !== id) continue;
+        characterArchives.delete(key);
+        localStorage.removeItem(key);
+    }
+    libraryImages = null;
+}
 async function deleteProject(item){
     if(busy) return;
     if([...videoWorks.values()].some(work=>work.projectId === item.id)){
         set('homeStatus','这个项目还有视频任务，完成后可以删除。');
         return;
     }
+    if([...characterArchives.values()].some(entry=>entry.saving && entry.payload.project_id === item.id)){
+        set('homeStatus','该项目正在保存人物图，请在归档完成后删除。');
+        return;
+    }
+    let deleting = false;
     try {
-        const current = readProject(item.id);
+        const current = !deletedProjects.has(item.id) && cachedProject(item.id);
         if(!current){
             renderProjects();
             set('homeStatus','该项目已删除。');
@@ -382,33 +408,42 @@ async function deleteProject(item){
         }
         const date = current.updated ? new Date(current.updated).toLocaleString('zh-CN') : '';
         const detail = [current.episodes.length + ' 集',projectMeta(current),date && '更新于 ' + date].filter(Boolean).join(' · ');
-        const hasTask = current.episodes.some(episode => episode.segments.some(segment => segment.task));
-        const taskNote = hasTask ? '\n此项目还有生成任务记录，删除后将无法在项目内查看这些任务。' : '';
-        if(!confirm('删除「'+current.title+'」？\n'+detail+'\n\n项目原稿、分集、提示词和素材关联会从项目库移除，删除后无法恢复。'+taskNote)) return;
+        const versions = current.episodes.flatMap(ep=>ep.segments).reduce((n,s)=>n+(s.outputs?.length || 0),0);
+        if(!confirm('永久删除「'+current.title+'」？\n'+detail+' · '+versions+' 个视频版本\n\n'+
+            '先将可用图片存入素材库，再删除项目、全部提示词、生成记录及可确认归属的本地视频和交付文件。\n'+
+            '其他项目或画布共用的视频、独立视频归档和手动另存的文件将保留。删除后无法恢复。')) return;
         const latest = readProject(current.id);
         if(!latest || latest.rev !== current.rev){
             renderProjects();
             set('homeStatus','项目状态已变化，请核对后再删除。');
             return;
         }
-        await publishProduction(current);
-        await api('/api/drama/studio-projects/' + encodeURIComponent(current.id)+'?expected='+current.rev,{method:'DELETE'});
+        deleting = busy = true;
+        set('homeStatus','正在归档图片并清理「'+current.title+'」的视频和提示词…');
+        const saved = await publishProduction(current);
+        if(!saved?.supportsPurge) throw new Error('当前服务尚未加载新版删除功能。请重启画布服务并刷新页面。');
+        // Old workspace exports predate the project ID ledger. Only exact matches may be reclaimed.
+        const workspace = window.DramaEngine?.bible?.renderBibleWorkspaceFiles?.(current) || [];
+        const {data} = await api('/api/drama/studio-projects/' + encodeURIComponent(current.id)+'?purge=true&expected='+current.rev,
+            {...post({workspace}),method:'DELETE'});
+        if(!data?.purged) throw new Error('未收到完整的清理结果，请刷新项目库核对。');
         const afterDelete = readProject(current.id);
         if(afterDelete && afterDelete.rev !== current.rev){
-            message('服务器已删除该项目，浏览器另有更新的草稿，请先复制其中需要保留的内容。',true);
+            set('homeStatus','服务器已删除该项目，浏览器另有更新的草稿，请先复制其中需要保留的内容。');
             return;
         }
-        deletedProjects.add(current.id);
-        projectSyncErrors.delete(current.id);
-        projectMemoryCache.delete(current.id);
-        memoryOnlyDrafts.delete(current.id);
-        localStorage.removeItem(prefix + 'project:' + current.id);
-        localStorage.removeItem(prefix + 'synced:' + current.id);
-        localStorage.removeItem(prefix + 'episode:' + current.id);
-        if(decode(prefix+'current',null) === current.id) localStorage.removeItem(prefix+'current');
-        set('homeStatus','已删除项目「'+current.title+'」。');
+        forgetDeletedProject(current.id);
+        if(project?.id === current.id) project = create();
+        const report = ['已删除「'+current.title+'」及项目提示词','清理视频 '+data.deletedVideos+' 个',
+            '清理交付文件 '+data.deletedFiles+' 个','素材库新增 '+data.archivedImages+' 张，已有 '+data.keptImages+' 张'];
+        if(data.missingImages) report.push(data.missingImages+' 张图片源文件不可用');
+        if(data.keptVideos) report.push('保留共享或无法核实归属的视频 '+data.keptVideos+' 个');
+        if(data.keptFiles) report.push('部分交付文件已修改或归属不明，已保留');
+        if(data.pendingFiles) report.push('有 '+data.pendingFiles+' 个临时文件未能清除，请检查磁盘权限');
+        set('homeStatus',report.join(' · '));
         renderProjects();
     } catch(error){ set('homeStatus',error.message || '删除项目失败。'); }
+    finally { if(deleting) busy = false; }
 }
 function renderProjects(){
     const term = value('search').trim().toLowerCase();
@@ -8628,7 +8663,7 @@ function addPromptDelivery(body,episodes,picked,scope){
         range.disabled = true;
         try {
             set('segmentActionStatus','正在保存提示词…');
-            const result = await api('/api/drama/delivery/prompts',post({project_title:project.title || '未命名短剧',items}));
+            const result = await api('/api/drama/delivery/prompts',post({project_id:project.id,project_title:project.title || '未命名短剧',items}));
             renderLocalDeliveryResult(result);
         } finally { range.disabled = false; }
     });
@@ -9264,6 +9299,7 @@ function wire(){
     }
     window.addEventListener('storage',event=>{
         if(!event.key?.startsWith(prefix + 'project:')) return;
+        if(event.newValue === null) void refreshStudioLibrary();
         if(!$('projectHome').hidden) renderProjects();
         else if(project?.rev && event.key === prefix+'project:'+project.id && event.newValue === null) {
             message('此项目已在另一个页面删除。可复制尚未保存的内容，然后返回项目库。',true);

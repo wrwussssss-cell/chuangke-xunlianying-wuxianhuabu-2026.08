@@ -10,18 +10,185 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import re
+import stat
+from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
 
-from auto_core import ApiError, CANVAS_REQUEST, GenerationEngine, owner_key
-from auto_runs import RunEngine
+import auto_core
+from auto_core import ApiError, CANVAS_REQUEST, GenerationEngine, LOCK, owner_key
+from auto_runs import ACTIVE, RunEngine
 
 router = APIRouter(prefix="/api/drama", tags=["drama-auto-agent3"])
 # 同一账号必须共用同一组引擎实例：后台调度循环与 HTTP 命令若持有不同副本，
 # 命令写入会被循环的旧内存状态覆盖（暂停/停止失效）。
 _ENGINES: Dict[str, tuple] = {}
+
+
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate task fields")
+    return obj
+
+
+def _read_task_table(directory, name):
+    # 删除检查不能使用 Store.read 的空表回退，也不能触发其他账户的开机恢复。
+    path = directory / (name + ".json")
+    try:
+        for item in (directory, path):
+            info = item.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError("linked task store")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid task file")
+    except FileNotFoundError:
+        return {}, None
+    raw = path.read_bytes()
+    table = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+    if not isinstance(table, dict):
+        raise ValueError("invalid task table")
+    id_field = {"jobs": "jobId", "runs": "runId", "preflights": "preflightId"}.get(name)
+    for key, row in table.items():
+        if name in ("job_index", "b_aliases", "active_runs"):
+            if not isinstance(row, str) or not row:
+                raise ValueError("invalid task index")
+        elif not isinstance(row, dict):
+            raise ValueError("invalid task record")
+        elif id_field and (row.get(id_field) != key or row.get("ownerKey", directory.name) != directory.name
+                           or not isinstance(row.get("projectId"), str) or not row["projectId"]):
+            raise ValueError("ambiguous task owner")
+    return table, raw
+
+
+def _replace_task_file(path, data):
+    temp = NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp:
+            temp.write(data)
+        os.replace(temp.name, path)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
+
+
+class _ProjectTaskCleanup:
+    """按项目准备差异；未提交不写盘，其他账户仅提供共享媒体引用。"""
+
+    def __init__(self, owner, project_id):
+        self._pending, self._written = [], []
+        self._closed = False
+        root = auto_core.DATA_ROOT
+        directory = root / owner
+        gen, runs = _ENGINES.get(owner, (None, None))
+        self._engines = (gen, runs)
+        if gen and gen.store.dir != directory:
+            raise ValueError("task storage changed")
+
+        def select(name, engine, attr, matches):
+            table, raw = _read_task_table(directory, name)
+            live = getattr(engine, attr) if engine else table
+            if live != table:
+                raise ValueError("unsaved task changes")
+            removed = {k: row for k, row in table.items() if matches(k, row)}
+            if removed:
+                kept = {k: row for k, row in live.items() if k not in removed}
+                self._pending.append((directory / (name + ".json"), raw, engine, attr, live, kept))
+            return removed, [row for k, row in table.items() if k not in removed]
+
+        def belongs(key, row):
+            return row["projectId"] == project_id
+
+        jobs, self.other_jobs = select("jobs", gen, "jobs", belongs)
+        history, self.other_runs = select("runs", runs, "runs", belongs)
+        self.jobs, self.runs = list(jobs.values()), list(history.values())
+        if (any(j.get("status") in ("queued", "running") or j.get("dispatchState") == "dispatching"
+                or (gen and gen.job_in_flight(key)) for key, j in jobs.items())
+                or any(r.get("status") in ACTIVE or (runs and runs.run_in_flight(key)) for key, r in history.items())):
+            raise ApiError("PROJECT_BUSY", "本项目仍有任务在执行，请先停止全自动并等待当前任务结束，再删除项目。", 409)
+        if any(j.get("status") not in auto_core.STATUS_LABELS for j in self.jobs) or any(
+                r.get("status") not in ("done", "stopped", "paused") for r in self.runs):
+            raise ValueError("unrecognized task state")
+
+        select("job_index", gen, "index", lambda key, job_id: job_id in jobs)
+        select("b_aliases", None, None, lambda key, job_id: job_id in jobs)
+        select("preflights", runs, "preflights", belongs)
+        select("active_runs", runs, "active", lambda key, row: key == project_id)
+        select("scopes", runs, "scopes", lambda key, row: key == project_id)
+        select("routes", gen, "routes", lambda key, row: key == project_id)
+
+        for other in root.iterdir() if root.exists() else ():
+            if other.name != owner and re.fullmatch("[0-9a-f]{16}", other.name):
+                other_gen, other_runs = _ENGINES.get(other.name, (None, None))
+                for name, records, engine in (("jobs", self.other_jobs, other_gen), ("runs", self.other_runs, other_runs)):
+                    rows, _ = _read_task_table(other, name)
+                    if engine and getattr(engine, name) != rows:
+                        raise ValueError("unsaved shared references")
+                    records.extend(rows.values())
+
+    def commit(self):
+        if self._closed:
+            raise RuntimeError("task cleanup is closed")
+        # 先清索引，最后清归属记录，避免中断后找不到要清理的编号。
+        while self._pending:
+            change = self._pending[-1]
+            path, raw, engine, attr, previous, kept = change
+            try:
+                _replace_task_file(path, json.dumps(kept, ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8"))
+            except (OSError, ValueError) as exc:
+                self._closed = True
+                self._rollback()
+                raise ApiError("TASK_CLEANUP_FAILED", "清理生成任务失败，请检查存储后重试。", 503) from exc
+            self._written.append(self._pending.pop())
+            if engine:
+                setattr(engine, attr, kept)
+        return {"jobs": len(self.jobs), "runs": len(self.runs)}
+
+    def _rollback(self):
+        failed = False
+        while self._written:
+            path, raw, engine, attr, previous, kept = self._written.pop()
+            try:
+                _replace_task_file(path, raw)
+            except OSError:
+                failed = True
+            if engine:
+                setattr(engine, attr, previous)
+        if failed:
+            raise ApiError("TASK_CLEANUP_FAILED", "生成记录恢复不完整，请检查磁盘和文件权限。", 503)
+
+
+@contextmanager
+def project_task_cleanup(username, project_id):
+    """调用方先持项目锁。只在同步临界区调用 commit，退出前项目写入失败会恢复任务。"""
+    if not username or not isinstance(project_id, str) or not project_id:
+        raise ApiError("INVALID_PAYLOAD", "缺少账户或项目编号。")
+    with LOCK:
+        try:
+            tasks = _ProjectTaskCleanup(owner_key(username), project_id)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise ApiError("TASK_STORE_UNAVAILABLE", "无法安全核对生成记录，请检查任务数据后重试，项目已保留。", 503) from exc
+        try:
+            yield tasks
+        except BaseException:
+            tasks._rollback()
+            raise
+        else:
+            gen, runs = tasks._engines
+            if gen and tasks._written:
+                for row in tasks.jobs:
+                    gen._real_poll_tasks.pop(row["jobId"], None)
+                for row in tasks.runs:
+                    runs.tasks.pop(row["runId"], None)
+                    runs.extra_tasks.pop(row["runId"], None)
+        finally:
+            tasks._closed = True
 
 
 def ok(data: Any) -> Dict[str, Any]:
@@ -38,13 +205,14 @@ def engines(request: Request):
             raise ApiError("AUTH_REQUIRED", "请先登录画布。", 401)
         CANVAS_REQUEST.set((request.app, request.cookies.get(getattr(request.app.state, "canvas_auth_cookie", "infinite_canvas_auth"), "")))
     owner = owner_key(account)
-    if owner not in _ENGINES:
-        gen = GenerationEngine(owner)
-        runs = RunEngine(owner, gen, account=account, read_project=read_project)
-        gen.recover_on_boot()
-        runs.recover_on_boot()
-        _ENGINES[owner] = (gen, runs)
-    return _ENGINES[owner]
+    with LOCK:
+        if owner not in _ENGINES:
+            gen = GenerationEngine(owner)
+            runs = RunEngine(owner, gen, account=account, read_project=read_project)
+            gen.recover_on_boot()
+            runs.recover_on_boot()
+            _ENGINES[owner] = (gen, runs)
+        return _ENGINES[owner]
 
 
 def validate_project_task(request, payload, mock_status):
@@ -149,11 +317,12 @@ async def b_submit_job(request: Request, payload: Dict[str, Any] = Body(...)):
                            "clientJobId": payload.get("jobId"),
                            "inputSnapshot": payload.get("inputSnapshot")},
     }
-    validate_project_task(request, translated, payload.get("mockStatus"))
-    job, replay = gen.submit(translated, mock_status=payload.get("mockStatus"))
-    aliases = gen.store.read("b_aliases", {})
-    aliases[payload.get("jobId")] = job["jobId"]
-    gen.store.write("b_aliases", aliases)
+    with LOCK:
+        validate_project_task(request, translated, payload.get("mockStatus"))
+        job, replay = gen.submit(translated, mock_status=payload.get("mockStatus"))
+        aliases = gen.store.read("b_aliases", {})
+        aliases[payload.get("jobId")] = job["jobId"]
+        gen.store.write("b_aliases", aliases)
     if not replay and not payload.get("mockStatus") and not job.get("mock"):
         await gen.real_submit(job["jobId"])
         job = gen.get(job["jobId"])
@@ -193,7 +362,16 @@ def put_generation_routes(request: Request, payload: Dict[str, Any] = Body(...))
     routes = payload.get("routes") or {}
     if not project_id:
         raise ApiError("INVALID_PAYLOAD", "缺少 projectId")
-    return ok(gen.set_routes(project_id, routes))
+    with LOCK:
+        reader = getattr(request.app.state, "drama_read_project", None)
+        if reader is not None:
+            try:
+                reader(project_id, request.app.state.drama_account())
+            except ApiError as exc:
+                # 已有项目即使还没同步制作数据也可先选线路，但旧页面不能写回已删除项目。
+                if exc.code != "PRODUCTION_NOT_FOUND":
+                    raise
+        return ok(gen.set_routes(project_id, routes))
 
 
 @router.get("/capabilities")
@@ -213,8 +391,9 @@ def generation_preflight(request: Request, payload: Dict[str, Any] = Body(...)):
 async def create_generation_job(request: Request, payload: Dict[str, Any] = Body(...), mock: Optional[str] = None):
     gen, _ = engines(request)
     mock_status = payload.pop("mockStatus", None) or mock
-    validate_project_task(request, payload, mock_status)
-    job, replay = gen.submit(payload, mock_status=mock_status)
+    with LOCK:
+        validate_project_task(request, payload, mock_status)
+        job, replay = gen.submit(payload, mock_status=mock_status)
     if not replay and not mock_status and not job.get("mock"):
         if getattr(request.app.state, "drama_read_project", None) is not None:
             asyncio.create_task(dispatch_background(gen, job["jobId"]))

@@ -504,6 +504,7 @@ apply_storage_settings()
 QUEUE = []
 QUEUE_LOCK = Lock()
 HISTORY_LOCK = Lock()
+DRAMA_DELIVERY_LOCK = RLock()
 GLOBAL_CONFIG_LOCK = RLock()
 CONVERSATION_LOCK = Lock()
 CANVAS_LOCK = Lock()
@@ -9041,6 +9042,11 @@ def make_workflow_library_item_from_bytes(raw: bytes, filename: str, name: str =
     }
 
 def save_asset_library(lib):
+    with DRAMA_DELIVERY_LOCK:
+        _save_asset_library_locked(lib)
+
+
+def _save_asset_library_locked(lib):
     lib = normalize_asset_library(lib)
     sort_asset_library_items(lib)
     lib["updated_at"] = now_ms()
@@ -19379,6 +19385,286 @@ def drama_delivery_root() -> str:
     os.makedirs(root, exist_ok=True)
     return root
 
+_DRAMA_DELIVERY_TEXT = {".txt", ".md", ".json"}
+_DRAMA_PROMPT_DIRS = {"script": "剧本", "video": "视频提示词", "character": "图片提示词/人物图",
+                      "scene": "图片提示词/场景图", "prop": "图片提示词/物品图"}
+
+
+def _delivery_owner(client_id):
+    user = AUTH_USER_CONTEXT.get()
+    try:
+        return hashlib.sha256((user + "\0" + uuid.UUID(str(client_id)).hex).encode()).hexdigest() if user else ""
+    except ValueError:
+        return ""
+
+
+def _delivery_signature(entries):
+    data = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(_auth_secret().encode(), b"drama-delivery-v1\0" + data, hashlib.sha256).hexdigest()
+
+
+def _delivery_index(entries=None):
+    # A single private ledger makes the last writer explicit even across accounts.
+    path = Path(DATA_DIR) / "drama-delivery-index.json"
+    if path.is_symlink():
+        raise ValueError("交付索引路径不安全")
+    if entries is not None:
+        write_library_json(str(path), {"entries": entries, "mac": _delivery_signature(entries)})
+        return
+    if not path.exists():
+        return {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, dict) or not hmac.compare_digest(_delivery_signature(entries), str(doc.get("mac", ""))):
+        raise ValueError("交付索引校验失败")
+    return entries
+
+
+def _delivery_safe(root, path):
+    """Do not follow links, junctions or hard-linked files in a user-editable delivery tree."""
+    try:
+        parts = path.relative_to(root).parts
+        if root.is_symlink() or root.resolve() != root.parent.resolve() / root.name:
+            return False
+        current = root
+        for part in parts:
+            if part in ("", ".", "..") or ":" in part:
+                return False
+            current /= part
+            if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+                return False
+        return path.resolve() == root.resolve().joinpath(*parts) and (not path.is_file() or path.stat().st_nlink == 1)
+    except (ValueError, RuntimeError, OSError):
+        return False
+
+
+def _delivery_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _delivery_begin(payload, title):
+    ensure_drama_not_deleted(payload.project_id)
+    root = Path(drama_delivery_root())
+    owner = _delivery_owner(payload.project_id)
+    try:
+        entries = _delivery_index()
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=409, detail="交付索引无法核对，原文件已保留。") from exc
+    # A title can be duplicated, shortened, or changed after export. Never reuse
+    # another project's directory or claim a legacy folder solely by its name.
+    for name in (title, f"{title}_{owner[:12]}"):
+        folder = root / name
+        if not _delivery_safe(root, folder):
+            raise HTTPException(status_code=403, detail="交付目录包含链接，已停止写入。")
+        claims = {row["owner"] for rel, row in entries.items() if rel.partition("/")[0].casefold() == name.casefold()}
+        if claims and claims != {owner}:
+            continue
+        if owner and not claims and folder.exists() and any(folder.iterdir()):
+            continue
+        return root, folder, owner, entries
+    raise HTTPException(status_code=409, detail="同名交付目录已由其他项目使用，请更换项目名称。")
+
+
+def _delivery_record(context, paths):
+    root, _, owner, entries = context
+    if not owner:
+        return
+    for path in paths:
+        if not _delivery_safe(root, path) or not path.is_file():
+            raise HTTPException(status_code=409, detail="交付文件发生变化，无法登记。")
+        if path.suffix.lower() in VIDEO_LIBRARY_EXTENSIONS | _DRAMA_DELIVERY_TEXT:
+            entries[path.relative_to(root).as_posix()] = {"owner": owner, "hash": _delivery_hash(path)}
+    _delivery_index(entries)
+
+
+def _delivery_unchanged(context, path):
+    root, _, owner, entries = context
+    if not _delivery_safe(root, path) or not path.is_file():
+        return False
+    record = entries.get(path.relative_to(root).as_posix())
+    return (not owner and not record) or bool(record and record["owner"] == owner and record["hash"] == _delivery_hash(path))
+
+
+def forget_drama_delivery_files(paths):
+    """Called after successful removal, while the deletion transaction still holds the lock."""
+    with DRAMA_DELIVERY_LOCK:
+        root = Path(OUTPUT_DIR) / "短剧交付"
+        entries = _delivery_index()
+        count = len(entries)
+        for path in paths:
+            if path.is_relative_to(root) and not path.exists():
+                entries.pop(path.relative_to(root).as_posix(), None)
+        if len(entries) != count:
+            _delivery_index(entries)
+
+
+def _legacy_prompt_files(folder, title, state, safe_file):
+    """Match the package format AND exact saved text. Never trust paths read from a manifest."""
+    manifest = folder / "提取清单.md"
+    if not safe_file(manifest):
+        return set()
+    text = manifest.read_text(encoding="utf-8")
+    header = f"# {title} · 提取清单\n\n仅含已保存的提示词及对应剧本片段。\n\n"
+    if not text.startswith(header):
+        return set()
+    lines = text[len(header):].splitlines()
+    if not lines or len(lines) > 5000:
+        return set()
+    known = set()
+    for asset in state.get("assets") or []:
+        directory = _DRAMA_PROMPT_DIRS.get(asset.get("kind"))
+        if directory and directory.startswith("图片提示词/") and asset.get("prompt"):
+            known.add((directory, sanitize_delivery_part(asset.get("name"), "未命名", 64), asset["prompt"]))
+    for number, episode in enumerate(state.get("episodes") or [], 1):
+        title_part = re.sub(r"^第\s*[0-9一二三四五六七八九十百千万]+\s*集(?:\s*[·•：:\-—_]+\s*)?", "", (episode.get("title") or "").strip()).strip()
+        label = sanitize_delivery_part(f"第{number:02d}集" + ("_" + title_part if title_part else ""), "分集", 70)
+        scripts = []
+        for idx, seg in enumerate(episode.get("segments") or [], 1):
+            name = f"{label}_P{idx:02d}_{seg.get('title') or ''}"
+            if seg.get("prompt"):
+                known.add(("视频提示词", sanitize_delivery_part(name, "未命名", 64), seg["prompt"]))
+            if seg.get("source") and (seg.get("prompt") or seg.get("assets")):
+                scripts.append(name + "\n" + seg["source"])
+        if scripts:
+            known.add(("剧本", sanitize_delivery_part(label, "未命名", 64), "\n\n".join(scripts)))
+    matched = set()
+    for index, line in enumerate(lines, 1):
+        prefix, _, file = line.partition(f"/{index:03d}_")
+        directory = prefix[2:]
+        if not prefix.startswith("- ") or directory not in _DRAMA_PROMPT_DIRS.values() or not file.endswith(".txt"):
+            return set()
+        name = file[:-4]
+        if sanitize_delivery_part(name, "未命名", 64) != name:
+            return set()
+        path = folder / directory / f"{index:03d}_{file}"
+        if not safe_file(path) or (directory, name, path.read_text(encoding="utf-8")) not in known:
+            return set()
+        matched.add(path)
+    return matched | {manifest}
+
+
+def _legacy_drama_delivery(state, video_paths, entries, root):
+    """Only inspect known export layouts. Old projects had no account or project IDs on disk."""
+    matched, retained = set(), set()
+    fingerprints = {}
+    for video in video_paths:
+        if video.is_file() and not video.is_symlink() and video.suffix.lower() in VIDEO_LIBRARY_EXTENSIONS:
+            fingerprints.setdefault(video.stat().st_size, []).append(video)
+    hashes = {}
+    indexed = {name.casefold() for name in entries}
+
+    def available(path):
+        return path.relative_to(root).as_posix().casefold() not in indexed and _delivery_safe(root, path) and path.is_file()
+
+    def text_file(path):
+        return available(path) and path.stat().st_size <= 5 * 1024 * 1024
+
+    title = state.get("title")
+    for name in {sanitize_delivery_part(title, "未命名短剧", length) for length in (60, 80)}:
+        folder = root / name
+        if not _delivery_safe(root, folder) or not folder.is_dir():
+            continue
+        if state.get("_deliverySharedTitle") or any(
+            rel.partition("/")[0].casefold() == name.casefold() and row["owner"] != _delivery_owner(state["id"])
+            for rel, row in entries.items()
+        ):
+            retained.add(folder)
+            continue
+        for child in folder.iterdir():
+            if not _delivery_safe(root, child):
+                retained.add(child)
+                continue
+            if not child.is_dir():
+                if child.name in ("交付清单.txt", "交付清单.json") and available(child):
+                    retained.add(child)
+                continue
+            if child.name == "项目档案与提示词":
+                # Enumerate the actual directory. Expected text never supplies a path.
+                expected = state.get("_workspaceExpected") or {}
+                bible = state.get("bible") or {}
+                candidates = [p for p in child.iterdir() if p.suffix.lower() in {".md", ".json"}]
+                summaries = child / "提示词汇总"
+                if _delivery_safe(root, summaries) and summaries.is_dir():
+                    candidates.extend(summaries.glob("*.md"))
+                for path in candidates:
+                    if not available(path):
+                        continue
+                    retained.add(path)
+                    rel = path.relative_to(child).as_posix()
+                    if rel not in {"人物总表.md", "场景总表.md", "关键物品表.md", "bible.json"} and not re.fullmatch(
+                        r"提示词汇总/第\d+集_[^/]+_分段与视频提示词\.md", rel
+                    ):
+                        continue
+                    original = expected.get(rel)
+                    if rel == "bible.json" and not original and bible.get("updatedAt") and any(
+                        bible.get(k) for k in ("characters", "scenes", "props", "episodes")
+                    ):
+                        original = json.dumps(bible, ensure_ascii=False, indent=2)
+                    if isinstance(original, str) and original.strip() and text_file(path) and path.read_bytes() == original.encode("utf-8"):
+                        matched.add(path)
+            elif re.fullmatch(re.escape(name[:28]) + r"_提示词_\d{8}_\d{6}_[a-zA-Z0-9_]{6}", child.name):
+                manifest = child / "提取清单.md"
+                if available(manifest):
+                    retained.add(manifest)
+                    matched.update(_legacy_prompt_files(child, name, state, text_file))
+            elif re.fullmatch(r"第\d+集(?:_.*)?", child.name):
+                for path in child.iterdir():
+                    if not available(path):
+                        continue
+                    if path.name == "交付清单.txt":
+                        retained.add(path)
+                    if path.suffix.lower() not in VIDEO_LIBRARY_EXTENSIONS or not re.fullmatch(r"P\d+_.+_版本\d+(?:_已采用)?", path.stem):
+                        continue
+                    retained.add(path)
+                    size = path.stat().st_size
+                    if size and size in fingerprints:
+                        if size not in hashes:
+                            hashes[size] = {_delivery_hash(video) for video in fingerprints[size]}
+                        if _delivery_hash(path) in hashes[size]:
+                            matched.add(path)
+    return matched, retained - matched
+
+
+def plan_drama_delivery_cleanup(state, video_paths):
+    """Return verified individual files only. Callers keep DRAMA_DELIVERY_LOCK through commit."""
+    with DRAMA_DELIVERY_LOCK:
+        root = Path(OUTPUT_DIR).absolute() / "短剧交付"
+        owner = _delivery_owner(state.get("id"))
+        if not owner or not root.exists():
+            return set(), 0
+        try:
+            entries = _delivery_index()
+        except (ValueError, OSError, TypeError):
+            return set(), 1
+        remove, retained = set(), set()
+        for rel, record in entries.items():
+            if record["owner"] != owner:
+                continue
+            path = root / rel
+            try:
+                if not _delivery_safe(root, path):
+                    retained.add(path)
+                elif path.is_file():
+                    if path.suffix.lower() in VIDEO_LIBRARY_EXTENSIONS | _DRAMA_DELIVERY_TEXT and _delivery_hash(path) == record["hash"]:
+                        remove.add(path)
+                    else:
+                        retained.add(path)
+            except OSError:
+                retained.add(path)
+        try:
+            if state.get("title"):
+                old, skipped = _legacy_drama_delivery(state, video_paths, entries, root)
+                remove.update(old)
+                retained.update(skipped)
+        except (ValueError, TypeError, OSError, AttributeError):
+            retained.add(root)
+        return remove, len(retained)
+
+
 def drama_delivery_adopted_twin(filename: str) -> Optional[str]:
     stem, ext = os.path.splitext(filename)
     if stem.endswith("_已采用"):
@@ -19389,14 +19675,17 @@ def drama_delivery_adopted_twin(filename: str) -> Optional[str]:
     return None
 
 def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dict[str, Any]:
+    with DRAMA_DELIVERY_LOCK:
+        return _export_drama_delivery_locked(payload)
+
+
+def _export_drama_delivery_locked(payload):
     raw_items = payload.items or []
     if not 1 <= len(raw_items) <= 2000:
         raise HTTPException(status_code=400, detail="交付范围须包含 1 到 2000 个媒体文件")
-    root = drama_delivery_root()
     project_name = sanitize_delivery_part(payload.project_title or payload.project_id or "未命名短剧", "未命名短剧", max_len=80)
-    project_folder = os.path.abspath(os.path.join(root, project_name))
-    if os.path.commonpath([root, project_folder]) != root:
-        raise HTTPException(status_code=400, detail="交付项目目录不合法")
+    context = _delivery_begin(payload, project_name)
+    root, project_folder = map(str, context[:2])
 
     planned: List[Tuple[str, str, str, str, DramaDeliveryExportItem]] = []
     used_rel_paths = set()
@@ -19426,10 +19715,11 @@ def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dic
         used_rel_paths.add(rel_key.casefold())
         target_dir = os.path.abspath(os.path.join(project_folder, *sub_parts)) if sub_parts else project_folder
         target_path = os.path.abspath(os.path.join(target_dir, file_name))
-        if os.path.commonpath([project_folder, target_path]) != project_folder:
+        if os.path.commonpath([project_folder, target_path]) != project_folder or not _delivery_safe(context[0], Path(target_path)):
             raise HTTPException(status_code=400, detail=f"交付文件路径不合法：{rel_key}")
         planned.append((src, target_dir, target_path, rel_key, item))
 
+    tracked = []
     os.makedirs(project_folder, exist_ok=True)
     written_targets = {os.path.normcase(target_path) for _, _, target_path, _, _ in planned}
     written_files: List[str] = []
@@ -19440,12 +19730,15 @@ def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dic
         os.makedirs(target_dir, exist_ok=True)
         if os.path.normcase(os.path.abspath(src)) != os.path.normcase(target_path):
             shutil.copy2(src, target_path)
-        twin_name = drama_delivery_adopted_twin(os.path.basename(target_path))
+            if Path(src).suffix.lower() in VIDEO_LIBRARY_EXTENSIONS and Path(target_path).suffix.lower() in VIDEO_LIBRARY_EXTENSIONS:
+                tracked.append(Path(target_path))
+        twin_name = drama_delivery_adopted_twin(os.path.basename(target_path)) if Path(target_path).suffix.lower() in VIDEO_LIBRARY_EXTENSIONS else None
         if twin_name:
             twin_path = os.path.abspath(os.path.join(target_dir, twin_name))
-            if os.path.normcase(twin_path) not in written_targets and os.path.isfile(twin_path):
+            if os.path.normcase(twin_path) not in written_targets and _delivery_unchanged(context, Path(twin_path)):
                 try:
                     os.unlink(twin_path)
+                    context[3].pop(Path(twin_path).relative_to(context[0]).as_posix(), None)
                 except OSError:
                     pass
         written_files.append(rel_key)
@@ -19460,6 +19753,9 @@ def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dic
         open_folder = os.path.abspath(os.path.join(project_folder, *subfolders_ordered[0].split("/")))
 
     saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    for folder in {project_folder, open_folder}:
+        if not all(_delivery_safe(context[0], Path(folder) / name) for name in ("交付清单.json", "交付清单.txt")):
+            raise HTTPException(status_code=403, detail="交付清单路径不安全。")
     if payload.manifest is not None:
         manifest_obj = {
             **payload.manifest,
@@ -19472,6 +19768,7 @@ def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dic
         if len(manifest_bytes) <= 1024 * 1024:
             with open(os.path.join(project_folder, "交付清单.json"), "wb") as f:
                 f.write(manifest_bytes)
+            tracked.append(Path(project_folder) / "交付清单.json")
 
     summary_text = str(payload.summary_text or "").strip()
     if not summary_text:
@@ -19494,6 +19791,7 @@ def export_drama_delivery_local_sync(payload: DramaDeliveryExportRequest) -> Dic
     if open_folder != project_folder:
         with open(os.path.join(open_folder, "交付清单.txt"), "w", encoding="utf-8") as f:
             f.write(summary_text)
+    _delivery_record(context, tracked + [Path(folder) / "交付清单.txt" for folder in {project_folder, open_folder}])
 
     relative_folder = os.path.relpath(open_folder, RUNTIME_DIR).replace("\\", "/")
     relative_project_folder = os.path.relpath(project_folder, RUNTIME_DIR).replace("\\", "/")
@@ -19518,22 +19816,25 @@ class PromptDeliveryItem(BaseModel):
 
 class PromptDeliveryRequest(BaseModel):
     project_title: str
+    project_id: str = ""
     items: List[PromptDeliveryItem]
 
 
 @app.post("/api/drama/delivery/prompts")
 def export_drama_prompts(payload: PromptDeliveryRequest):
-    directories = {"script": "剧本", "video": "视频提示词", "character": "图片提示词/人物图",
-                   "scene": "图片提示词/场景图", "prop": "图片提示词/物品图"}
+    with DRAMA_DELIVERY_LOCK:
+        return _export_drama_prompts_locked(payload)
+
+
+def _export_drama_prompts_locked(payload):
+    directories = _DRAMA_PROMPT_DIRS
     items = [entry for entry in payload.items if entry.text.strip()]
     if not any(entry.kind != "script" for entry in items) or any(entry.kind not in directories for entry in items):
         raise HTTPException(status_code=400, detail="请选择已完成的图片或视频提示词。")
-    root = Path(drama_delivery_root()).resolve()
     title = sanitize_delivery_part(payload.project_title, "未命名短剧", 60)
-    project_dir = root / title
+    context = _delivery_begin(payload, title)
+    project_dir = context[1]
     project_dir.mkdir(exist_ok=True)
-    if project_dir.resolve().parent != root:
-        raise HTTPException(status_code=403, detail="项目目录超出交付范围。")
     stamp = time.strftime("%Y%m%d_%H%M%S")
     with tempfile.TemporaryDirectory(dir=project_dir) as staging:
         package = Path(staging) / "提示词"
@@ -19548,6 +19849,7 @@ def export_drama_prompts(payload: PromptDeliveryRequest):
         (package / "提取清单.md").write_text("\n".join(manifest) + "\n", encoding="utf-8")
         target = project_dir / f"{title[:28]}_提示词_{stamp}_{Path(staging).name[-6:]}"
         package.rename(target)
+        _delivery_record(context, [target / line[2:] for line in manifest[4:]] + [target / "提取清单.md"])
     return {"folder": str(target), "count": len(items) + 1}
 
 
@@ -19556,16 +19858,21 @@ async def export_drama_delivery_local(payload: DramaDeliveryExportRequest):
     return await asyncio.to_thread(export_drama_delivery_local_sync, payload)
 
 def sync_drama_workspace_bible_sync(payload: DramaWorkspaceSyncRequest) -> Dict[str, Any]:
+    with DRAMA_DELIVERY_LOCK:
+        return _sync_drama_workspace_locked(payload)
+
+
+def _sync_drama_workspace_locked(payload):
     raw_files = payload.files or []
     if not raw_files:
         return {"ok": True, "written": [], "count": 0}
     if len(raw_files) > 500:
         raise HTTPException(status_code=400, detail="项目档案文件数量超限")
-    root = os.path.realpath(drama_delivery_root())
     project_name = sanitize_delivery_part(payload.project_title or payload.project_id or "未命名短剧", "未命名短剧", max_len=80)
-    project_folder = os.path.abspath(os.path.join(root, project_name))
-    workspace_folder = os.path.realpath(os.path.join(project_folder, "项目档案与提示词"))
-    if os.path.commonpath([root, workspace_folder]) != root:
+    context = _delivery_begin(payload, project_name)
+    project_folder = str(context[1])
+    workspace_folder = os.path.join(project_folder, "项目档案与提示词")
+    if not _delivery_safe(context[0], Path(workspace_folder)):
         raise HTTPException(status_code=400, detail="项目作业区目录不合法")
     os.makedirs(workspace_folder, exist_ok=True)
 
@@ -19579,8 +19886,8 @@ def sync_drama_workspace_bible_sync(payload: DramaWorkspaceSyncRequest) -> Dict[
             continue
         if Path(parts[-1]).suffix.lower() not in {".md", ".json"}:
             continue
-        target_path = os.path.realpath(os.path.join(workspace_folder, *parts))
-        if os.path.commonpath([workspace_folder, target_path]) != workspace_folder:
+        target_path = os.path.join(workspace_folder, *parts)
+        if not _delivery_safe(context[0], Path(target_path)):
             continue
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
         content_bytes = str(item.content or "").encode("utf-8")
@@ -19594,6 +19901,23 @@ def sync_drama_workspace_bible_sync(payload: DramaWorkspaceSyncRequest) -> Dict[
             Path(temp.name).unlink(missing_ok=True)
         written.append("/".join(parts))
 
+    # Clean stale episode summary .md files under 提示词汇总/ so previous runs never mix into current project
+    summary_dir = os.path.join(workspace_folder, "提示词汇总")
+    if _delivery_safe(context[0], Path(summary_dir)) and os.path.isdir(summary_dir):
+        keep_summary = {
+            os.path.realpath(os.path.join(workspace_folder, *rel.split("/")))
+            for rel in written
+            if rel.startswith("提示词汇总/")
+        }
+        for old_md in Path(summary_dir).glob("*.md"):
+            try:
+                if os.path.realpath(str(old_md)) not in keep_summary and _delivery_unchanged(context, old_md):
+                    old_md.unlink(missing_ok=True)
+                    context[3].pop(old_md.relative_to(context[0]).as_posix(), None)
+            except OSError:
+                pass
+
+    _delivery_record(context, [Path(workspace_folder) / rel for rel in written])
     relative_folder = os.path.relpath(workspace_folder, RUNTIME_DIR).replace("\\", "/")
     return {
         "ok": True,
@@ -20180,9 +20504,224 @@ def drama_character_category(lib, project_id, title):
     return cat
 
 
+def ensure_drama_not_deleted(client_id):
+    from drama_integration import studio_was_deleted
+    if client_id and studio_was_deleted(client_id, AUTH_USER_CONTEXT.get()):
+        raise HTTPException(409, "项目已删除，已停止保存该项目的资料。")
+
+
+def _studio_video_path(url):
+    # Only generation receipts can nominate a file. Editor URLs alone are never authority.
+    if not isinstance(url, str) or not url.startswith(("/output/", "/assets/", "/api/storage-files/generated/")):
+        return None
+    clean = urllib.parse.unquote(url.split("?", 1)[0].split("#", 1)[0])
+    if any(p in {"", ".", ".."} or ":" in p or "\\" in p or "\0" in p for p in clean[1:].split("/")):
+        return None
+    if Path(clean).suffix.lower() not in VIDEO_LIBRARY_EXTENSIONS:
+        return None
+    path = output_file_from_url(url.split("#", 1)[0])
+    if not path:
+        return None
+    path = Path(path).absolute()
+    # A custom generated directory can be outside assets. Never treat the input or library tree as output.
+    if any(path.is_relative_to(Path(d).absolute()) for d in
+           (ASSET_LIBRARY_DIR, LOCAL_UPLOAD_DIR, OUTPUT_INPUT_DIR, DATA_DIR, Path(OUTPUT_DIR) / "短剧交付")):
+        return None
+    roots = [Path(OUTPUT_OUTPUT_DIR).absolute(), Path(ASSETS_DIR).absolute() / "output"]
+    if clean.startswith("/output/"):
+        roots.append(Path(OUTPUT_DIR).absolute())
+    if path.is_file() and any(_delivery_safe(root, path) for root in roots):
+        return path
+    return None
+
+
+def _history_output_urls(row):
+    if not isinstance(row, dict):
+        return set()
+    urls = set()
+    for key in ("images", "image_items", "videos", "outputs"):
+        media = row.get(key)
+        if not isinstance(media, list):
+            continue
+        for item in media:
+            url = item.get("url") if isinstance(item, dict) else item
+            if isinstance(url, str) and url:
+                urls.add(url.split("?", 1)[0])
+    return urls
+
+
+def _studio_cleanup_plan(project, tasks):
+    from drama_integration import projects
+    state = dict(project["studioState"])
+    project_dir = Path(projects.owner_dir(AUTH_USER_CONTEXT.get()))
+    target = project_dir / (project["projectId"] + ".json")
+    videos, generated = set(), set()
+    for job in tasks.jobs:
+        if job.get("mock") or job.get("status") != "succeeded" or job.get("projectId") != project["projectId"]:
+            continue
+        for media in job.get("resultMedia") or []:
+            url = media.get("url") if isinstance(media, dict) else None
+            if isinstance(url, str) and url.startswith(("/assets/output/", "/api/storage-files/generated/", "/output/")):
+                generated.add(url.split("?", 1)[0])
+            if job.get("purpose") == "video" and (path := _studio_video_path(url)):
+                videos.add(path)
+    # Earlier image routes wrote straight to Canvas history. Only an explicit generated
+    # version is eligible, never a library selection, a manual upload or a text reference.
+    for asset in state.get("assets", []):
+        for version in asset.get("versions", []):
+            url = version.get("url")
+            if version.get("sourceKind") != "generated" or not isinstance(url, str):
+                continue
+            url = url.split("?", 1)[0]
+            if (url.startswith(("/assets/output/", "/api/storage-files/generated/", "/output/"))
+                    and Path(url).suffix.lower() in STORAGE_IMAGE_EXTS):
+                generated.add(url)
+    unverified = {path for episode in state["episodes"] for segment in episode.get("segments", [])
+                  for output in segment.get("outputs", []) if (path := _studio_video_path(output.get("url")))} - videos
+
+    def titles(title):
+        return {sanitize_delivery_part(title, "未命名短剧", size).casefold() for size in (60, 80)}
+
+    shared, rewritten = set(), {}
+    filenames = {url: Path(urllib.parse.unquote(url)).name.casefold() for url in generated}
+    shared_title = False
+    own_titles = titles(state.get("title"))
+    # Match URL aliases, including percent-encoded filenames, in old and new reference schemas.
+    def protect(data):
+        if videos != shared or generated:
+            text = urllib.parse.unquote(json.dumps(data, ensure_ascii=False)).casefold()
+            shared.update(p for p in videos if p.name.casefold() in text)
+            generated.difference_update([url for url in generated if filenames[url] in text])
+
+    protect(tasks.other_jobs)
+    protect(tasks.other_runs)
+    for path in project_dir.parent.glob("*/prj_*.json"):
+        if path == target:
+            continue
+        try:
+            other = json.loads(path.read_text("utf-8"))
+            if not isinstance(other, dict):
+                raise ValueError("invalid project")
+        except (OSError, ValueError):
+            shared_title = True
+            shared.update(videos)
+            generated.clear()
+            continue
+        if other.get("purged"):
+            continue
+        if own_titles & titles(other.get("title")):
+            shared_title = True
+        protect(other)
+    for batch in project_dir.parent.glob("*/studio-recovery-*.json"):
+        if not _delivery_safe(project_dir.parent, batch):
+            raise ValueError("unsafe recovery file")
+        rows = projects_recovery_rows(batch)
+        kept = [row for row in rows if batch.parent != project_dir
+                or (row.get("project") or {}).get("id") != state["id"]]
+        if len(kept) != len(rows):
+            rewritten[batch] = kept
+        protect(kept)
+    if videos - shared or generated:
+        for path in Path(CANVAS_DIR).rglob("*.json"):
+            try:
+                protect(json.loads(path.read_text("utf-8-sig")))
+            except (OSError, ValueError):
+                shared.update(videos)
+                generated.clear()
+                break
+    history_file = Path(HISTORY_FILE)
+    if generated and history_file.is_file():
+        history = json.loads(history_file.read_text("utf-8-sig"))
+        if not isinstance(history, list) or history_file.is_symlink():
+            raise ValueError("invalid history")
+        keep = []
+        for row in history:
+            urls = _history_output_urls(row)
+            if not urls or not urls.issubset(generated):
+                keep.append(row)
+        for row in keep:
+            if videos == shared:
+                break
+            protect(row)
+        if len(keep) != len(history):
+            rewritten[history_file] = keep
+    state["_deliverySharedTitle"] = shared_title
+    return state, videos - shared, len(shared | unverified), rewritten
+
+
+def projects_recovery_rows(path):
+    rows = json.loads(path.read_text("utf-8"))
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("invalid project recovery data")
+    return rows
+
+
+def purge_drama_project(request, project, tasks, commit, workspace):
+    if request.headers.get("origin") or request.headers.get("referer"):
+        try:
+            ensure_same_origin_request(request)
+        except HTTPException as exc:
+            raise HTTPException(403, "请从当前画布的项目库确认删除。") from exc
+    # The project revision and task stores are locked by the caller. Keep completed exports
+    # stable while checking their fingerprints and prevent late writes until the tombstone exists.
+    with DRAMA_DELIVERY_LOCK, HISTORY_LOCK:
+        state, videos, protected, rewritten = _studio_cleanup_plan(project, tasks)
+        state["_workspaceExpected"] = {item["path"]: item["content"] for item in workspace
+                                        if isinstance(item, dict) and isinstance(item.get("path"), str)
+                                        and isinstance(item.get("content"), str)}
+        delivery, skipped = plan_drama_delivery_cleanup(state, videos)
+        result = dict(purged=True, deletedVideos=len(videos), keptVideos=protected,
+                      deletedFiles=len(delivery), keptFiles=skipped)
+        moved = {}
+        try:
+            # Only individual verified files are staged. A failed rename, archive or project
+            # write must leave all prior versions usable. No title-based directory removal.
+            for original in sorted(videos | delivery | set(rewritten)):
+                if original.is_symlink() or not original.is_file():
+                    raise OSError("cleanup target changed")
+                staged = original.with_name(".purge-" + uuid.uuid4().hex + ".tmp")
+                os.replace(original, staged)
+                moved[original] = staged
+                if original in rewritten:
+                    write_library_json(str(original), rewritten[original])
+
+            def finish(images):
+                result.update(images)
+                result.update(tasks.commit())
+                commit(result)
+
+            archive_deleted_drama_images(state, tasks.jobs, before_finish=finish)
+        except Exception:
+            restore_error = None
+            for original, staged in reversed(moved.items()):
+                try:
+                    os.replace(staged, original)
+                except OSError as exc:
+                    restore_error = exc
+            if restore_error:
+                raise HTTPException(503, "部分文件还原失败，请保留原目录中的 .purge 临时文件并检查磁盘。") from restore_error
+            raise
+        pending = 0
+        for staged in moved.values():
+            try:
+                staged.unlink()
+            except OSError:
+                pending += 1
+        if pending:
+            result["pendingFiles"] = pending
+        if delivery:
+            try:
+                forget_drama_delivery_files(delivery)
+            except (ValueError, OSError, TypeError):
+                result["keptFiles"] += 1
+        return result
+
+
 @app.post("/api/asset-library/drama-characters")
 async def archive_drama_character(payload: DramaCharacterArchiveRequest):
-    return store_drama_character(payload)
+    with DRAMA_DELIVERY_LOCK:
+        ensure_drama_not_deleted(payload.project_id)
+        return store_drama_character(payload)
 
 
 def store_drama_character(payload, *, historical=False):
@@ -20237,6 +20776,235 @@ def store_drama_character(payload, *, historical=False):
     return {"item_id": item["id"], "category": cat["name"], "created": True}
 
 
+def archive_deleted_drama_images(state, jobs=(), before_finish=None) -> dict:
+    """Archive images and run the caller's final project write in the same deletion transaction."""
+    import filecmp
+
+    def rows(value):
+        if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+            raise ValueError("Invalid archive records")
+        return value
+
+    def read_index():
+        try:
+            return Path(ASSET_LIBRARY_PATH).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    copies = set()
+    kept = set()
+    missing = 0
+    changed = False
+    backup = None
+    index = Path(ASSET_LIBRARY_PATH)
+    try:
+        project_id = state.get("id") if isinstance(state, dict) else None
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("Missing project id")
+        title = sanitize_asset_name(state.get("title"), "未命名项目")[:80]
+        sources = {}
+
+        def remember(url, name, role, asset_id, version_id, number):
+            if not url:
+                return
+            if not isinstance(url, str):
+                raise ValueError("Invalid image URL")
+            url = url.split("?", 1)[0].split("#", 1)[0]
+            if not url.startswith(("/assets/", "/output/", "/api/storage-files/")):
+                return
+            path = urllib.parse.unquote(url)
+            if "\\" in path or ".." in path.split("/") or Path(path).suffix.lower() not in STORAGE_IMAGE_EXTS:
+                return
+            if type(number) is not int or not 1 <= number <= 999999:
+                number = 1
+            sources.setdefault(url, (name, role, asset_id, version_id or url, number))
+
+        assets = rows(state.get("assets"))
+        for asset in assets:
+            for number, version in enumerate(rows(asset.get("versions", [])), 1):
+                remember(version.get("url"), asset.get("name"), asset.get("kind"),
+                         asset.get("id"), version.get("id"), number)
+        for episode in rows(state.get("episodes")):
+            for segment in rows(episode.get("segments", [])):
+                board = segment.get("storyboard")
+                remember(board.get("url") if isinstance(board, dict) else board,
+                         "分镜 · " + str(segment.get("title") or "段落"), "general",
+                         "storyboard:" + str(segment.get("id") or ""), None, 1)
+                # A removed or replaced asset can still occur in an older video snapshot.
+                groups = [segment.get("promptPictures"), segment.get("requestRefs"),
+                          (segment.get("requestSnapshot") or {}).get("references")]
+                for output in rows(segment.get("outputs", [])):
+                    groups.extend([output.get("refs"), (output.get("snapshot") or {}).get("references")])
+                for group in groups:
+                    for ref in rows(group if group is not None else []):
+                        remember(ref.get("url"), ref.get("name"), ref.get("role"),
+                                 ref.get("asset") or ref.get("mediaId"), ref.get("version") or ref.get("versionId"),
+                                 ref.get("versionNumber") or 1)
+        # The generation service may hold the only remaining link to an earlier result.
+        project_keys = {None, project_id, "prj_" + project_id.replace("-", "").lower()}
+        assets_by_id = {asset["id"]: asset for asset in assets if asset.get("id")}
+        for job in jobs:
+            purpose = job.get("purpose")
+            if (job.get("projectId") not in project_keys or job.get("status") != "succeeded"
+                    or purpose not in ("asset-image", "storyboard-image", "storyboard")):
+                continue
+            target = job.get("target") or {}
+            asset_id = target.get("targetId")
+            asset = assets_by_id.get(asset_id, {}) if purpose == "asset-image" else {}
+            label = asset.get("name") or target.get("label") or ("历史资产图" if purpose == "asset-image" else "分镜")
+            for number, media in enumerate(rows(job.get("resultMedia", [])), 1):
+                if not (media.get("mimeType") or "image/").startswith("image/"):
+                    continue
+                remember(media.get("url"), label, asset.get("kind"), asset_id,
+                         media.get("versionId"), media.get("version") or number)
+
+        # Do not normalize or rebuild unrelated user entries while editing a shared index.
+        original = read_index()
+        lib = json.loads(original) if original is not None else default_asset_library()
+        if "libraries" not in lib and rows(lib.get("categories")):
+            lib["libraries"] = [dict(default_asset_library()["libraries"][0], categories=lib["categories"])]
+        libraries = rows(lib.get("libraries"))
+        if not libraries:
+            raise ValueError("Missing libraries")
+        default = next((entry for entry in libraries if entry.get("id") == "default"), libraries[0])
+        active = next((entry for entry in libraries if entry.get("id") == lib.get("active_library_id")), default)
+        if "categories" in lib and lib["categories"] != active.get("categories"):
+            raise ValueError("Conflicting active library")
+        lib["categories"] = active["categories"]
+        folder = None
+        folder_names = set()
+        by_size = {}
+        archived = {}
+        root = Path(ASSET_LIBRARY_DIR).resolve()
+        for library in libraries:
+            for cat in rows(library.get("categories")):
+                folder_names.add(cat.get("name"))
+                if cat.get("type") == "image" and cat.get("drama_project_id") == project_id:
+                    folder = cat
+                for item in rows(cat.get("items")):
+                    record = item.get("drama_archive") or {}
+                    owned = record.get("project_id") == project_id
+                    if owned:
+                        for metadata in (record, item.get("drama_meta") or {}):
+                            if "prompt" in metadata:
+                                del metadata["prompt"]
+                                changed = True
+                    if item.get("kind", "image") != "image":
+                        continue
+                    path = output_file_from_url(item.get("url"))
+                    if not path or not Path(path).is_file():
+                        continue
+                    path = Path(path).resolve()
+                    if not path.is_relative_to(root):
+                        continue
+                    by_size.setdefault(path.stat().st_size, []).append(path)
+                    if owned:
+                        kept.add(path)
+                        if record.get("version_id"):
+                            archived[record.get("asset_id"), record["version_id"]] = path
+
+        allowed = [Path(base).resolve() for base in
+                   (ASSETS_DIR, OUTPUT_DIR, OUTPUT_OUTPUT_DIR, OUTPUT_INPUT_DIR, LOCAL_UPLOAD_DIR)]
+        for url, (name, role, asset_id, version_id, number) in sources.items():
+            src = output_file_from_url(url)
+            if not src:
+                if (asset_id, version_id) not in archived:
+                    missing += 1
+                continue
+            src = Path(src).resolve(strict=True)
+            if src.suffix.lower() not in STORAGE_IMAGE_EXTS or not any(src.is_relative_to(base) for base in allowed):
+                raise ValueError("Invalid image path")
+            duplicate = next((path for path in by_size.get(src.stat().st_size, [])
+                              if path == src or filecmp.cmp(src, path, shallow=False)), None)
+            if duplicate:
+                if duplicate not in copies:
+                    kept.add(duplicate)
+                continue
+            with Image.open(src) as image:
+                image.verify()
+            if folder is None or folder.get("name") == "短剧人物 · " + str(folder.get("drama_title") or "")[:80]:
+                base = label = "短剧归档 · " + title
+                suffix = 1
+                while label in folder_names:
+                    suffix += 1
+                    label = f"{base}（{suffix}）"
+                if folder is not None:
+                    folder["name"] = label
+            if folder is None:
+                folder = {"id": "cat_" + uuid.uuid4().hex[:12], "type": "image", "name": label,
+                          "drama_project_id": project_id, "drama_title": title, "items": [],
+                          "dir": unique_asset_category_dir(default, label[:52])}
+                default["categories"].append(folder)
+            directory = (root / folder["dir"]).resolve()
+            if directory.parent != root:
+                raise ValueError("Invalid library folder")
+            directory.mkdir(exist_ok=True, parents=True)
+            label = sanitize_asset_name(name, "参考图")[:60] + f" · V{number}"
+            target = directory / ("lib_" + uuid.uuid4().hex[:12] + "_" + label + src.suffix.lower())
+            with src.open("rb") as source, target.open("xb") as output:
+                copies.add(target)
+                shutil.copyfileobj(source, output)
+            if target.stat().st_size != src.stat().st_size:
+                raise OSError("Incomplete image copy")
+            by_size.setdefault(target.stat().st_size, []).append(target)
+            folder["items"].append({
+                "id": "asset_" + uuid.uuid4().hex[:12], "name": label, "kind": "image", "created_at": now_ms(),
+                "url": "/assets/library/" + urllib.parse.quote(target.relative_to(root).as_posix()),
+                "asset_role": role if role in ASSET_ROLE_VALUES else "general",
+                "drama_meta": {"source_project": title},
+                "drama_archive": {"project_id": project_id, "asset_id": asset_id, "historical": True,
+                                  "version_id": version_id, "version": number},
+            })
+        if copies or changed:
+            # Reserve the exact previous index before a potentially disk-filling final write.
+            if before_finish is not None and original is not None:
+                with tempfile.NamedTemporaryFile(dir=index.parent, delete=False) as saved:
+                    backup = Path(saved.name)
+                    saved.write(original)
+            if read_index() != original:
+                raise HTTPException(status_code=409, detail="素材库刚刚发生变化，项目已保留，请重新删除。")
+            lib["updated_at"] = now_ms()
+            write_library_json(ASSET_LIBRARY_PATH, lib)
+    except Exception as exc:
+        if backup is not None:
+            backup.unlink(missing_ok=True)
+        for path in copies:
+            path.unlink(missing_ok=True)
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=503, detail="图片归档失败，项目已保留。请检查素材库、原图和磁盘空间。") from exc
+
+    result = {"archivedImages": len(copies), "missingImages": missing, "keptImages": len(kept)}
+    if before_finish is not None:
+        # The caller holds the project and delivery locks. A failed commit must restore
+        # the previous prompt metadata as well as remove the new image copies.
+        published = read_index() if copies or changed else None
+        try:
+            before_finish(result)
+        except Exception:
+            if copies or changed:
+                if read_index() != published:
+                    raise HTTPException(status_code=409, detail="素材库在删除期间被修改，已保留项目和图片，请刷新后检查。")
+                if backup is None:
+                    index.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, index)
+                for path in copies:
+                    path.unlink(missing_ok=True)
+            raise
+    if (copies or changed) and GLOBAL_LOOP and GLOBAL_LOOP.is_running():
+        try:
+            GLOBAL_LOOP.call_soon_threadsafe(lambda: asyncio.create_task(manager.broadcast_asset_library_updated(lib["updated_at"])))
+        except RuntimeError:
+            pass  # A closing event loop cannot undo a successful project commit.
+    if backup is not None:
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError:
+            print("素材库已更新，旧索引临时文件待清理。")
+    return result
+
+
 def historical_character_requests(state):
     episodes = {}
     for index, episode in enumerate(state.get("episodes") or [], 1):
@@ -20277,7 +21045,9 @@ async def sync_drama_characters(request: Request):
             continue
         for payload in historical_character_requests(state):
             try:
-                saved = store_drama_character(payload, historical=True)
+                with DRAMA_DELIVERY_LOCK:
+                    ensure_drama_not_deleted(payload.project_id)
+                    saved = store_drama_character(payload, historical=True)
             except (OSError, HTTPException) as exc:
                 if isinstance(exc, HTTPException) and exc.status_code >= 500:
                     raise
@@ -23064,6 +23834,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 install_release_runtime()
 from drama_integration import mount as mount_drama
+app.state.drama_purge = purge_drama_project
 mount_drama(app, AUTH_USER_CONTEXT, lambda provider_id: bool(
     training_camp_t8_key() if provider_id == TRAINING_CAMP_PROVIDER_ID else provider_env_key_value(provider_id)
 ))
