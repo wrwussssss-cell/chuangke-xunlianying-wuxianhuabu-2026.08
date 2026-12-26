@@ -35,10 +35,25 @@
         EA_MALE: 'Makeup: polished and complete K-idol grooming, noticeably more makeup presence than minimal grooming but NOT heavy influencer or theatrical makeup. Precisely groomed brows, visible soft lash-line definition and a clean tinted lip finish; intensity follows the selected facial contrast.',
     };
 
-    const GPT3D_ZH_PREFIX = '16:9 横版高精度 3D CG 漫剧角色设定图，半写实动漫造型，纯白背景。';
-    const GPT3D_ZH_SUFFIX = '画面左侧 2/3 水平并排正面全身、严格 90 度侧面全身与完整背面全身三个等高视图，右侧 1/3 为超大正面胸像近景，四处视图为同一角色且服装配饰完全一致，双手自然垂放空手无持物，柔和均匀棚拍布光，3D 次世代动漫渲染，细腻皮肤与布料物理材质，全局光照，画面纯净无标题、边框、水印或文字。';
-    const GPT3D_NONHUMAN_PREFIX = '16:9 横版高精度 3D CG 漫剧非人角色设定图，纯白背景，无人类身体或人脸。';
-    const GPT3D_NONHUMAN_SUFFIX = '呈现主体正面、侧面与关键细节多角度完整结构，柔和均匀棚拍布光，3D 次世代渲染，物理材质与清晰轮廓，画面纯净无标题、边框、水印或文字。';
+    const TOPFACE_TEXT = {
+        header: "Character design sheet, premium 3D animated feature film character render, stylized semi-realistic 3D CG, NOT live-action photography, NOT 2D illustration.",
+        lead: "An original fictional romantic lead with breathtaking, almost unreal facial beauty: the exquisitely designed appearance of a manga or manhwa protagonist brought to life as a premium 3D animated film character with finely rendered skin, eyes and hair. High-end cinematic glamour, not everyday casting or a catalogue photograph.",
+        sculpt: "Highly sculpted three-dimensional bone structure, exquisitely balanced facial proportions, refined elegant facial contours — idol-grade visual impact. Mesmerizing, precisely defined eyes; an exquisitely finished nose and mouth; a striking, harmonious nose-lip-chin profile. Youthful idol energy, fresh-faced yet distinctly adult. The chosen facial shapes remain beautifully resolved in front, three-quarter and profile views.",
+        eyeStart: "The irises are ",
+        eyeEnd: "; they have sparkling star-point catchlights and an almost glass-like dreamy clarity.",
+        outfit: "The complete selected outfit and its wearing state are identical in all four views. Keep every selected garment layer, fastening, accessory and footwear consistent. Only the viewing angle changes. Naturally occluded parts remain worn; no layer is removed, added or restyled for a side or back view.",
+        material: "Costume materials retain their chosen function, silhouette and weight. Structured surfaces contrast with soft drape; fabric texture and restrained metal luster stay secondary to the face. Ornament remains at the selected focal area.",
+        skin: "Skin: bright, radiant and even-toned. Heavy beauty retouching pushed toward idol-grade CG polish: deep skin smoothing with a glamour airbrushed finish — skin surface elevated well beyond photographic realism toward a luminous, flawless beauty-render quality, yet retaining a whisper of fine skin texture so the face reads as alive rather than plastic. Soft glowing facial planes, pearlescent luminosity, delicate lip texture; no waxy smoothing or oily highlight pooling.",
+        defaultSkin: "Luminously cool white complexion.",
+        optics: "Dreamy glamour optics pushed significantly further than photorealistic rendering: pronounced cinematic soft focus across all portrait panels — strong lens diffusion and generous soft halation creating an unmistakable dreamy glow, optical glamour softness that preserves sharp eye and facial detail at the core while wrapping the entire image in a luminous, pearlescent bloom. Broad, soft luminous roll-off across cheekbones and forehead. Eyes, nose and lips remain crystalline and precise inside the enveloping softness. An ethereal, idol-fantasy soft-light atmosphere throughout — clearly elevated above photography into a beautiful dream-image register.",
+        lighting: "Pure-white background and panel gutters, lit separately from the person. Soft diffused frontal key light with sculpted gentle side shadow; restrained fill preserves the brow-eye depth, nose contour and jaw line. Ethereal cool-neutral palette, low saturation, low-to-mid overall contrast with clear local facial contrast; the overall mood feels luminous and dream-like rather than sharp and documentary. Subtle floor-contact shadows; no scenery.",
+        layout: "One landscape 16:9 character sheet, exactly four views, pure-white background and narrow white gutters. The left section occupies approximately 40 percent of the canvas and contains one large strictly front-facing close-up showing the entire hairstyle, head, neck and a little shoulder. The right section occupies approximately 60 percent and contains three equal-width full-height columns arranged horizontally: full-body front, full-body 90-degree side facing image-left, and full-body back. All three full-body figures have the same scale and aligned feet. Show the complete head, hair and footwear with clear margin. Preserve visible white space above the highest hair strand, including the close-up. The same adult identity, face, hair, physique, complete outfit and baseline expression in all four views. No stacked rows, extra close-ups, three-quarter portraits, additional views, labels or text.",
+        exclude: "No 2D illustration, no plastic toy-like render, doll eyes, enlarged irises, filler-like lips, needle chin, coarse facial mass, raw pore emphasis or blur-erased features. No generic passerby features, identity drift, malformed anatomy, cropped hair or feet, extra panels, text, watermark or UI. No default office-catalogue presentation. No live-action photograph, no ordinary headshot quality. No harsh studio strobe, no documentary sharpness, no flat even lighting that kills the dreamy atmosphere. No opaque haze or clipped white skin.",
+        noBacklight: "No strong backlight, no glowing white backdrop, no bright rim halo around hair or shoulders, and no backlight spill. The retained pearlescent softness comes from lens rendering and polished skin, not from a luminous silhouette or background glow.",
+    };
+    const GPT3D_ZH_PREFIX = "16:9 横版高精度 3D CG 漫剧角色设定图，半写实动漫造型，纯白背景。";
+    const GPT3D_ZH_SUFFIX = "左侧 2/3 从左到右依次是同一角色的正面、严格 90 度侧面、完整背面三个全身视图，等高等比例，底部对齐，完整呈现整个外形（人物从头顶到鞋底）；右侧 1/3 是同一角色的正面近景：人物为头肩，非人角色为最有辨识度的部位，人物要清楚看见五官和发际线。四个视区共用同一造型（同一张脸、发型、服装和配饰，非人角色为同一套结构），不对称的设计随视角真实转动；人物双手空着，手臂自然垂放；非人角色只画正文写到的结构，不添加正文没写的人形身体、衣袍、四肢或基座；画面只保留造型，视区之间留白分隔，不出现文字、标签、logo 和水印。柔和主光从前上方打亮面部与衣褶，补光保留侧背轮廓，细窄的边缘光把头发和衣服从背景分开，浅接触阴影落在底部。high-precision 3D CG, semi-realistic anime style, character turnaround sheet, front side back full body views, front close-up, pure white background, soft cinematic lighting.";
+    const GPT3D_NONHUMAN_SUFFIX = "左侧 2/3 从左到右依次是同一实体的正面、严格 90 度侧面、完整背面三个视图，等高等比例，中心对齐，完整呈现正文写到的整体结构；右侧 1/3 是同一实体最有辨识度部位的正面近景。四个视区共用同一套结构，不对称的设计随视角真实转动；只画正文写到的结构，不出现人形身体、头颈、衣袍、斗篷、四肢、手、基座或支架；画面只保留造型，视区之间留白分隔，不出现文字、标签、logo 和水印。冷白主光从前上方打亮主体，补光保留侧背的层次，细窄的边缘光把轮廓从背景分开，浅接触阴影落在底部。high-precision 3D CG, semi-realistic anime style, non-human entity turnaround sheet, front side back views, signature detail close-up, no humanoid body, no robe, pure white background, soft cinematic lighting.";
 
     function cleanText(value, limit = 6000) {
         return String(value ?? '').replace(/\r\n?/gu, '\n').trim().slice(0, limit);
@@ -52,7 +67,7 @@
 
     function stripCharacterNegativeBlock(prompt) {
         return String(prompt || '')
-            .replace(/\r?\n\s*负面提示词[：:][\s\S]*$/u, '')
+            .replace(/(?:\r?\n|[，,。.;；\s]+)\s*负面提示词[：:][\s\S]*$/u, '')
             .trim();
     }
 
@@ -72,40 +87,90 @@
             .trim();
     }
 
+    function checkTopModelFace(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { problems: ['没有写 topFace 对象'] };
+        const problems = [];
+        const count = s => (s.match(/\S+/gu) || []).length;
+        const sentence = s => !s || /[.!?]$/u.test(s) ? s : s + '.';
+        const pick = (key, choices) => {
+            const value = typeof raw[key] === 'string' ? raw[key].trim().toUpperCase() : '';
+            if (!Object.hasOwn(choices, value)) problems.push(key + ' 只能是 ' + Object.keys(choices).join('、') + ' 之一');
+            return value;
+        };
+        const english = (key, optional = false) => {
+            const text = typeof raw[key] === 'string' ? raw[key].replace(/\s+/gu,' ').trim() : '';
+            if (!text && !optional) problems.push('没有写 ' + key);
+            if (/\p{Script=Han}/u.test(text)) problems.push(key + ' 要用英文写，不能有汉字');
+            if (/\b(?:or|either)\b|[/／]/iu.test(text)) problems.push(key + ' 里有 or、either 或斜杠这类没定下来的写法，要写成确定的一种');
+            return text;
+        };
+        const gender = pick('gender', TOPFACE_GENDER);
+        const faceShape = pick('faceShape', TOPFACE_SHAPE);
+        const contrast = pick('contrast', TOPFACE_CONTRAST);
+        const profile = pick('profile', TOPFACE_PROFILE);
+        const makeup = pick('makeup', TOPFACE_MAKEUP);
+        if (makeup === 'EA_MALE' && gender === 'FEMALE') problems.push('makeup 的 EA_MALE 只给男性，女性用 GENERAL');
+        const irises = english('irises').replace(/[\s.;,，。；]+$/u,'');
+        if (count(irises) > 8) problems.push('irises 只写瞳色，最多 8 个词');
+        const casting = sentence(english('casting'));
+        if (casting) {
+            const age = /\b(\d{1,3})(?:-year-old|\s+years?\s+old)\b|\baged\s+(\d{1,3})\b/iu.exec(casting);
+            if (!age) problems.push('casting 要写数字年龄');
+            else if (Number(age[1] ?? age[2]) < 18) problems.push('未成年人物不用顶级建模脸，named 写 false');
+            if (Object.hasOwn(TOPFACE_GENDER,gender) && !(gender.startsWith('MALE') ? /\b(?:man|male)\b/iu : /\b(?:woman|female)\b/iu).test(casting)) {
+                problems.push('casting 要写明性别，与 gender 一致');
+            }
+            if (!/\bdrama\b/iu.test(casting)) problems.push('casting 要写这部剧的题材（drama）');
+            if (count(casting) > 50) problems.push('casting 只写一句，最多 50 个词');
+        }
+        let styling = english('styling');
+        if (styling) {
+            styling = 'Styling: ' + styling.replace(/^styling\s*:\s*/iu,'');
+            if (count(styling) < 60 || count(styling) > 120) problems.push('styling 要 60–90 个英文词，最多 120 个');
+            if (!/\b(?:hair|bald|shaved)\b/iu.test(styling)) problems.push('styling 要写发型');
+            if (!/\b(?:shoes?|sneakers?|trainers?|boots?|heels?|sandals?|loafers?|slippers?|flats|pumps?|mules?|clogs?|oxfords?|brogues?|derbies|slip-ons?|footwear|barefoot)\b/iu.test(styling)) problems.push('styling 要写鞋');
+            if ((styling.match(/accessory focus/giu) || []).length > 1) problems.push('styling 至多一处饰品焦点');
+        }
+        const complexion = sentence(english('complexion', true));
+        if (count(complexion) > 20) problems.push('complexion 只写一句肤色，最多 20 个词');
+        return { fields: { gender, faceShape, irises, contrast, profile, makeup, casting, styling, complexion }, problems };
+    }
+
     function assembleTopFaceEnglishPrompt(topFace) {
-        if (!topFace || typeof topFace !== 'object') return '';
-        const gender = TOPFACE_GENDER[topFace.gender];
-        const shape = TOPFACE_SHAPE[topFace.faceShape];
-        const contrast = TOPFACE_CONTRAST[topFace.contrast];
-        const profile = TOPFACE_PROFILE[topFace.profile];
-        const makeup = TOPFACE_MAKEUP[topFace.makeup];
-        const casting = cleanText(topFace.casting, 400);
-        const styling = cleanText(topFace.styling, 1000);
-        if (!gender || !shape || !contrast || !profile || !makeup || !casting || !styling) return '';
-        const irises = cleanText(topFace.irises, 80) || 'deep dark brown';
-        const complexion = cleanText(topFace.complexion, 200) || 'Luminously cool white complexion.';
+        const { fields, problems } = checkTopModelFace(topFace);
+        if (problems.length) return '';
+        const text = TOPFACE_TEXT;
         return [
-            'One landscape 16:9 character sheet, exactly four views, pure-white background and narrow white gutters. The left section occupies approximately 40 percent of the canvas and contains one large strictly front-facing close-up showing the entire hairstyle, head, neck and a little shoulder. The right section occupies approximately 60 percent and contains three equal-width full-height columns arranged horizontally: full-body front, full-body 90-degree side facing image-left, and full-body back. All three full-body figures have the same scale and aligned feet. Show the complete head, hair and footwear with clear margin.',
-            casting,
-            gender,
-            shape,
-            `The irises are ${irises}; they have sparkling star-point catchlights and an almost glass-like dreamy clarity.`,
-            contrast,
-            profile,
-            `Skin: bright, radiant and even-toned. ${complexion}`,
-            makeup,
-            styling,
-            'The complete selected outfit and its wearing state are identical in all four views. Pure-white background and panel gutters, soft diffused frontal key light, subtle floor-contact shadows, no scenery, no text, no watermark or UI.',
+            text.header, text.lead + ' ' + fields.casting, text.sculpt,
+            TOPFACE_GENDER[fields.gender], TOPFACE_SHAPE[fields.faceShape],
+            text.eyeStart + fields.irises + text.eyeEnd,
+            TOPFACE_CONTRAST[fields.contrast], TOPFACE_PROFILE[fields.profile],
+            fields.styling, text.outfit, text.material,
+            text.skin + ' ' + (fields.complexion || text.defaultSkin),
+            TOPFACE_MAKEUP[fields.makeup], text.optics, text.lighting, text.layout, text.exclude, text.noBacklight,
         ].join('\n\n');
     }
 
+    function gpt3dCharacterLook(bodyText) {
+        let text = String(bodyText || '').trim();
+        if (text.startsWith(GPT3D_ZH_PREFIX)) text = text.slice(GPT3D_ZH_PREFIX.length);
+        for (const suffix of [GPT3D_ZH_SUFFIX, GPT3D_NONHUMAN_SUFFIX,
+            GPT3D_ZH_SUFFIX.replace('非人角色只画正文写到的结构，不添加正文没写的人形身体、衣袍、四肢或基座；','')]) {
+            if (text.endsWith(suffix)) text = text.slice(0,-suffix.length);
+        }
+        const layout = /设定图|纯白背景|左侧\s*2\s*\/\s*3|右侧\s*1\s*\/\s*3|三视图|全身视图|视区|turnaround|主光|补光|边缘光|布光/iu;
+        return text.split(/\r?\n[^\S\r\n]*\r?\n/u).map(para => (para.match(/[^。！？!?]+[。！？!?]*/gu) || [])
+            .filter(line => /\p{Script=Han}/u.test(line) && !layout.test(line)).join('').trim()).filter(Boolean).join('\n\n');
+    }
+
+    function isNonHumanLook(body) {
+        return /非人角色|非人存在|没有人类(?:形态|躯体|身体)|没有人形|无人形|不是人类/u.test(body.split(/[。！？!?\n]/u)[0]);
+    }
+
     function wrapGpt3dCharacterSheet(bodyText, nonHuman = false) {
-        const clean = stripCharacterNegativeBlock(cleanText(bodyText, 5000));
-        if (!clean) return '';
-        const hasSheet = /16:9|四视图|三视图|三个全身视图|正面全身/u.test(clean);
-        if (hasSheet) return clean;
-        if (nonHuman) return GPT3D_NONHUMAN_PREFIX + '\n\n' + clean + '\n\n' + GPT3D_NONHUMAN_SUFFIX;
-        return GPT3D_ZH_PREFIX + '\n\n' + clean + '\n\n' + GPT3D_ZH_SUFFIX;
+        const look = gpt3dCharacterLook(bodyText);
+        if (!look) return '';
+        return [GPT3D_ZH_PREFIX, look, nonHuman || isNonHumanLook(look) ? GPT3D_NONHUMAN_SUFFIX : GPT3D_ZH_SUFFIX].join('\n\n');
     }
 
     function gatherEpisodeSourceForAsset(asset, episode) {
@@ -140,7 +205,6 @@
             baseName: peer.name,
             gender: peer.gender || '',
             description: cleanText(peer.description, 400),
-            promptAnchor: cleanText(peer.prompt, 400),
         };
     }
 
@@ -193,153 +257,128 @@
         return map[rule] || 'shared-assets/SKILL.md';
     }
 
+    function formatAssetPromptResult(raw, asset, promptRule, options = {}) {
+        let prompt = stripMechanicalPrefix(typeof raw?.prompt === 'string' ? raw.prompt : '');
+        if (!prompt) throw new Error('没有写 prompt 正文。');
+        const result = { promptRule, topFace: null, imagePrompt: '' };
+        if (asset.kind === 'character') {
+            const nonHuman = isNonHumanIcon(asset);
+            const appearance = cleanText(raw.appearance, 420);
+            if (appearance) result.appearance = appearance;
+            const gender = asset.gender || options.gender;
+            const head = prompt.slice(0, 180);
+            if (!nonHuman && gender === '女' && /(?:中年男性|年轻男性|青年男性|成年男性|中国男性|男性角色|一位男性)/u.test(head) && !/女性|女孩|少女|女士|少妇|老妇|妇人/u.test(head)) {
+                throw new Error('主角性别设定为女性，首段写成了男性，请修正。');
+            }
+            if (!nonHuman && gender === '男' && /(?:中年女性|年轻女性|青年女性|成年女性|中国女性|女性角色|一位女性)/u.test(head) && !/男性|男孩|少年|男士|老汉/u.test(head)) {
+                throw new Error('主角性别设定为男性，首段写成了女性，请修正。');
+            }
+            if (promptRule === 'gpt-3d') {
+                const look = gpt3dCharacterLook(stripCharacterLoraTail(prompt));
+                if (!look) throw new Error('没有中文人物长相正文。');
+                if (!nonHuman && !isNonHumanLook(look)) {
+                    if ((look.match(/\p{Script=Han}/gu) || []).length < 150) throw new Error('人物长相至少需要 150 个汉字，约 400–700 字为宜，不算版式、画幅和渲染。');
+                    if (typeof raw.named !== 'boolean') throw new Error('named 只能写 true 或 false。未成年、没有姓名或非人角色写 false。');
+                    if (raw.named) {
+                        const { fields, problems } = checkTopModelFace(raw.topFace);
+                        if (problems.length) throw new Error('topFace：' + problems.join('；'));
+                        if ((gender === '女' && fields.gender !== 'FEMALE') || (gender === '男' && fields.gender === 'FEMALE')) {
+                            throw new Error('topFace.gender 和 casting 必须与人物设定的性别一致。');
+                        }
+                        result.topFace = fields;
+                        result.imagePrompt = assembleTopFaceEnglishPrompt(fields);
+                    }
+                }
+                prompt = wrapGpt3dCharacterSheet(look, nonHuman);
+            } else if (promptRule === 'manju-3d') {
+                prompt = nonHuman ? wrapGpt3dCharacterSheet(prompt, true) : formatManjuCharacterPrompt(prompt);
+            } else if (!nonHuman && ['realistic-single','gpt-realistic'].includes(promptRule) && options.imageRoute === 'comfyui') {
+                prompt = ensureCharacterLoraTail(prompt);
+            } else {
+                prompt = stripCharacterLoraTail(prompt);
+            }
+        } else {
+            prompt = stripCharacterLoraTail(prompt);
+            // Preserve authored English quality terms and the complete negative block.
+            const negativeAt = prompt.search(/(?:^|\n)\s*(?:负面提示词|negative prompt)[：:]/iu);
+            const body = negativeAt < 0 ? prompt : prompt.slice(0, negativeAt).trimEnd();
+            const negative = negativeAt < 0 ? '' : prompt.slice(negativeAt).trim();
+            const suffix = promptRule === 'gpt-3d-scene'
+                ? 'anime-style 3D CG environment, stylized semi-realistic environment, cinematic establishing shot, coherent spatial layout, readable foreground midground background, physically based materials, global illumination, ambient occlusion, cinematic lighting, subtle volumetric atmosphere, detailed environmental storytelling, polished 3D animated series background'
+                : promptRule === 'shared-3d-prop'
+                    ? 'high-precision 3D CG, physically based materials, cinematic studio lighting, clean plain background, no character'
+                    : '';
+            if (suffix && !/(?:[a-z-]+\s+){3}[a-z-]+/iu.test(body)) {
+                prompt = [body, suffix, negative].filter(Boolean).join('\n\n');
+            }
+        }
+        if (!prompt) throw new Error('没有可用的提示词正文。');
+        return { ...result, prompt };
+    }
+
     async function buildAssetImagePrompt(ctx) {
         const { asset, episode, project, llm, message, comfySingleStage = false, imageRoute = '', useXianGong3dScene = false } = ctx;
         const style = project?.style || '真人写实';
         const is3d = /3D\s*漫剧|漫剧\s*3D/iu.test(style);
-        const nonHuman = isNonHumanIcon(asset);
-        const routeOpts = { comfySingleStage, imageRoute, useXianGong3dScene };
-        const promptRule = engine.skills?.resolveAssetPromptRule
-            ? engine.skills.resolveAssetPromptRule(asset.kind, style, routeOpts)
-            : (is3d ? (asset.kind === 'character' ? (imageRoute === 'gpt-image' ? 'gpt-3d' : 'manju-3d') : 'gpt-3d-scene') : 'gpt-realistic');
-
-        const skillDoc = engine.skills?.getAssetPromptInstructions
-            ? await engine.skills.getAssetPromptInstructions(asset.kind, style, routeOpts)
-            : await engine.loadPrompt(asset.kind === 'character' ? '04A-人物资产图.md' : asset.kind === 'scene' ? '04B-场景资产图.md' : '04C-物品资产图.md');
-
-        const kindMap = { character: '人物', scene: '场景', prop: '物品' };
-        const source = gatherEpisodeSourceForAsset(asset, episode);
-        const bibleEntry = engine.bible?.findBibleEntry ? engine.bible.findBibleEntry(project, asset) : null;
-        const baseProfile = findBaseCharacterProfile(asset, project?.assets || [], bibleEntry);
-
+        const routeOpts = { comfySingleStage, imageRoute, useXianGong3dScene, genreMode: project?.genreMode || 'drama', singleImageFlow: Boolean(ctx.singleImageFlow) };
+        const promptRule = engine.skills.resolveAssetPromptRule(asset.kind, style, routeOpts);
+        const skillDoc = await engine.skills.getAssetPromptInstructions(asset.kind, style, routeOpts);
+        const entry = engine.bible?.findBibleEntry(project, asset);
+        const base = findBaseCharacterProfile(asset, project?.assets || [], entry);
+        const gender = asset.gender || entry?.gender || base?.gender;
+        const characterNotes = asset.kind === 'character'
+            ? engine.script?.collectCharacterNotes?.(project, episode, [asset.name, ...(asset.aliases || [])]) || []
+            : [];
+        const description = [...new Set([asset.description || entry?.description,
+            entry?.spatialAnchors, entry?.lighting, ...(entry?.inventory || []), ...(entry?.visibleText || []),
+            asset.kind === 'character' && gender ? '性别：' + gender : '',
+            asset.kind === 'character' && (asset.appearance || entry?.appearance),
+            base?.description && '同一人物 ' + base.baseName + '：' + base.description].filter(Boolean))].join('\n');
+        const episodes = (project?.episodes || []).map(ep => ({ title: ep.title || '', script: ep.adaptedScript || ep.script || ep.originalSource || '' }));
+        if (!episodes.length && episode) episodes.push({ title: episode.title || '', script: episode.adaptedScript || episode.originalSource || gatherEpisodeSourceForAsset(asset,episode) });
         const payload = {
-            style,
-            promptRule,
-            visualTone: project?.visualTone || '通透明亮',
-            kind: kindMap[asset.kind] || asset.kind,
-            visualType: asset.kind === 'character' ? (nonHuman ? 'non_human_icon' : 'human') : undefined,
-            name: asset.name,
-            characterName: asset.characterName || undefined,
-            englishName: asset.englishName || undefined,
-            gender: asset.gender || bibleEntry?.gender || baseProfile?.gender || undefined,
-            description: cleanText(asset.description || bibleEntry?.description, 2000),
-            appearance: cleanText(asset.appearance, 600) || undefined,
-            bibleEntry: bibleEntry || undefined,
-            baseProfile: baseProfile || undefined,
-            episodeTitle: episode?.title || '',
-            episodeContext: source,
+            title: project?.title || '',
+            ratio: asset.kind === 'prop' ? undefined : '16:9',
+            target: { name: asset.name, description },
+            others: (project?.assets || []).filter(a => a.kind === asset.kind && a.id !== asset.id && !a.archived)
+                .map(a => ({ name: a.name, description: a.description || '' })),
+            episodes,
+            ...(characterNotes.length ? { characterNotes } : {}),
         };
-
-        let taskGuide = '';
-        if (asset.kind === 'character') {
-            if (nonHuman) {
-                taskGuide = '本次为【非人角色】撰写设定图提示词，严格呈现其非人形态与材质结构，严禁出现人类身体或人脸。只输出合法 JSON：`{"prompt":"完整中文提示词","named":false}`。';
-            } else if (promptRule === 'gpt-3d') {
-                taskGuide = '本次为【GPT 生图 · 3D 漫剧人物】按随附 `gpt-3d-drama-assets` 规则输出：仅在 `prompt` 中写 400–700 汉字的纯中文长相正文（不写画幅、四视图版式、布光与英文关键词，供下游视频提示词读外观）；有具体姓名的成年人物必须另附 `"named":true` 与完整 `topFace`（由程序拼装英文顶级建模脸四视图 `imagePrompt` 提交给 GPT 生图）。只输出合法 JSON：`{"prompt":"纯中文长相正文","named":false,"topFace":null}`。';
-            } else if (promptRule === 'manju-3d') {
-                taskGuide = '本次为【3D 漫剧人物四视图卡】严格按随附 `manju-character-design`（出稿规范 + 设计法则 + 提示词模板）撰写单人四视图人物卡（约 650–850 字，严格分 4 个自然段用 \\n\\n 分隔）：\n' +
-                    '第1段固定版式头：`画面左侧是超大人物脸部胸像正面特写正视镜头，画面右侧水平并排3张全身立绘，依次为正面全身、45°侧面全身，背面全身。纯白色背景，3D次世代动漫渲染，漫剧厚涂质感，精细材质渲染，国漫电影级光影，精致细腻的动漫骨相，非对称剪影设计。`\n' +
-                    '第2段核心人物描写：姓名、年龄区间、体型体态、脸型五官、发型发饰、上身服装（明确 3 个身份记忆锚点 + 左右非对称剪影设计）、下身鞋袜，最后写明唯一高饱和点缀色只出现于何处（严禁写“美丽/帅气”空词堆砌，忠实原稿胎记/伤疤/补丁/衣装与身份）。\n' +
-                    '第3段固定构图收尾：`16:9 横版，四视图同脸、同发型、同衣装鞋饰，左右均以人物自身为准。正面交代三个身份锚点，侧面突出非对称轮廓，背面交代服饰结构；三张全身等高，头顶鞋底完整、双手自然垂落。85mm 人像镜头感，柔和主光、侧逆轮廓光、发丝光；纯白底仅留极轻接触阴影。`\n' +
-                    '第4段独立负面词：`负面提示词：写实照片、油光满面、塑料皮肤、蜡像脸、过度磨皮、浓妆艳抹、成块卡片发、四视图不一致、左右对称失去标志物、驼背弯腰、跪地、动态摆拍、手指错误、手持道具武器、新增伤痕血迹、渐变或场景背景、文字水印Logo、多余人物。`\n' +
-                    '不要在 `prompt` 里加 Markdown 标题、代号说明或代码块，只放这 4 段可直接生图的完整提示词。只输出合法 JSON：`{"prompt":"完整4段提示词"}`。';
-            } else {
-                taskGuide = '本次为【真人写实人物】按随附 `gpt-live-action-character-sheet` 规则输出 800–1100 字完整中文定妆图提示词（段落间用 \\n\\n 换行，严格忠实原稿性别、年龄、发型与穿搭，不另设负面提示词块）。只输出合法 JSON：`{"prompt":"完整可生图提示词"}`。';
-            }
-        } else if (asset.kind === 'scene') {
-            taskGuide = is3d
-                ? '本次为【3D 漫剧场景空镜】严格按随附 `gpt-3d-drama-assets` 场景规则撰写 800–1200 字完整单幅 16:9 3D CG 环境提示词：先写 5 段自然中文（开篇交代场景名+时点+单幅横版3D CG漫剧环境空镜+建立镜头；主体建筑结构与细节；前景/中景/远景空间与地面状态；光影天气与纵深；动漫风格3D CG材质渲染与画面纯净无人物文字），最后另起一段附加按场景定制的英文 3D CG 渲染关键词（以 `anime-style 3D CG environment, stylized semi-realistic environment, ...` 开头）。严禁出现任何人物、人影、动物或手持物。只输出合法 JSON：`{"prompt":"完整可生图提示词"}`。'
-                : '本次为【真人写实场景空镜】按随附 `studio-scene-assets` 规则撰写 1200–2200 字完整长版中文摄影空镜提示词（自然段落用 \\n\\n 分隔，严禁出现人物、人影、独立负面词块或梦幻尾句）。只输出合法 JSON：`{"prompt":"完整可生图提示词"}`。';
-        } else {
-            taskGuide = is3d
-                ? '本次为【3D 漫剧关键剧情物品】按随附物品展示图规则撰写 400–600 字单件物品静物图提示词：第1段用中文写清物品名、「单件物品静物图，高精度 3D CG 渲染，干净浅灰纯色背景，无人物、无场景陈设」、造型尺度、材质磨损、若含纸面/契约文字则用中文引号逐字写出、以及电影级棚拍光与接触阴影；第2段另起一段附加英文 3D CG 物品渲染关键词（以 `high-detail 3D CG prop render, ...` 开头，以 `clean plain background, no character, no text` 或有字时保留文字说明结尾）。只输出合法 JSON：`{"prompt":"完整可生图提示词"}`。'
-                : '本次为【关键剧情物品】按随附物品产品展示图规则撰写清晰干净的单件物品提示词（浅灰底、含原稿逐字文字、无人物手部）。只输出合法 JSON：`{"prompt":"完整可生图提示词"}`。';
+        const gpt = promptRule === 'gpt-3d' || promptRule === 'gpt-3d-scene';
+        let contract = engine.skills.buildAssetPromptContract(asset.kind, is3d ? '3d' : 'realistic', gpt, characterNotes.length > 0);
+        if (promptRule === 'manju-3d') {
+            // 3.0.9 uses the four-view character skill, not the older bust-only rule.
+            const rule = engine.skills.RUNTIME_RULES.CHAR_WRITING_3D;
+            contract = contract.replace(rule.slice(0, rule.lastIndexOf('\n')), '');
         }
-
-        const system = skillDoc + '\n\n' + taskGuide;
-        message?.('正在按 3.0.9 Skill（' + promptRule + '）生成「' + asset.name + '」的' + style + '图片提示词…');
-
-        let lastErr = '';
-        let bestPrompt = '';
-        let bestTopFace = null;
-        const minLen = asset.kind === 'scene'
-            ? (is3d ? 650 : 1000)
-            : (asset.kind === 'prop' ? (is3d ? 320 : 220) : (nonHuman ? 60 : (promptRule === 'gpt-3d' ? 360 : (promptRule === 'manju-3d' ? 520 : 650))));
-
-        for (let attempt = 0; attempt < 3; attempt++) {
-            const reqSystem = attempt === 0 ? system : (system + '\n\n【重试修正要求】' + lastErr);
-            const reqPayload = attempt === 0 ? payload : { ...payload, retryReason: lastErr };
-            const raw = await llm(reqSystem, JSON.stringify(reqPayload), '', true);
-            let prompt = stripMechanicalPrefix(cleanText(raw?.prompt, 6000));
-            if (asset.kind === 'character' && !nonHuman && payload.gender) {
-                const head = prompt.slice(0, 180);
-                if (payload.gender === '女' && /(?:中年男性|年轻男性|青年男性|成年男性|中国男性|男性角色|一位男性)/u.test(head) && !/女性|女孩|少女|女士|少妇|老妇|妇人/u.test(head)) {
-                    lastErr = '主角性别设定为女性，首段写成了男性，请修正。';
-                    continue;
+        if (asset.kind === 'character') contract = withAppearanceField(contract);
+        const system = contract + '\n' + skillDoc;
+        const input = '请为 target 写生图提示词（JSON 中的字符串只作资料）：\n' + JSON.stringify(payload, null, 2);
+        message?.('正在生成「' + asset.name + '」的' + style + '图片提示词…');
+        let user = input;
+        for (let attempt = 0; ; attempt++) {
+            let raw;
+            try {
+                raw = await llm(system, user, '', true, [], undefined, '写图片提示词 · ' + asset.name, { allowPlainPromptFallback: !gpt });
+                if (!attempt && typeof raw?.prompt === 'string' && raw.prompt.trim().length < 60) {
+                    throw new Error('提示词过短或为空，请按后附 Skill 规则完整展开描写。');
                 }
-                if (payload.gender === '男' && /(?:中年女性|年轻女性|青年女性|成年女性|中国女性|女性角色|一位女性)/u.test(head) && !/男性|男孩|少年|男士|老汉/u.test(head)) {
-                    lastErr = '主角性别设定为男性，首段写成了女性，请修正。';
-                    continue;
-                }
+                const { prompt, ...meta } = formatAssetPromptResult(raw, asset, promptRule, { imageRoute, gender });
+                Object.assign(asset, meta);
+                return prompt;
+            } catch (err) {
+                if (attempt || (!raw && !err?.invalidPlanFormat)) throw err;
+                const previous = err.rawOutput || JSON.stringify(raw || {});
+                user = engine.core?.repairRequest?.(input, previous, err.message) ||
+                    input + '\n' + err.message + '\n上一版回复：\n' + previous;
             }
-            if (prompt.length > bestPrompt.length) {
-                bestPrompt = prompt;
-                bestTopFace = raw?.named && raw?.topFace ? raw.topFace : bestTopFace;
-            }
-            if (prompt.length < minLen) {
-                if (attempt < 2) {
-                    lastErr = `上一次仅输出 ${prompt.length} 字过于简略，请按 Skill 要求完整展开全部细节，确保正文不少于 ${minLen} 字。`;
-                    continue;
-                }
-                if (bestPrompt.length < 60) {
-                    lastErr = '提示词过短或为空，请按规则完整展开描写。';
-                    continue;
-                }
-            }
-            let finalPrompt = bestPrompt.length > prompt.length ? bestPrompt : prompt;
-            if (asset.kind === 'character') {
-                if (nonHuman) {
-                    finalPrompt = is3d ? wrapGpt3dCharacterSheet(finalPrompt, true) : stripCharacterNegativeBlock(finalPrompt);
-                } else if (promptRule === 'manju-3d') {
-                    finalPrompt = formatManjuCharacterPrompt(finalPrompt);
-                } else if (promptRule === 'gpt-3d') {
-                    finalPrompt = wrapGpt3dCharacterSheet(finalPrompt, false);
-                } else {
-                    finalPrompt = ensureCharacterLoraTail(finalPrompt);
-                }
-            } else {
-                finalPrompt = stripCharacterLoraTail(finalPrompt);
-            }
-            if (asset && typeof asset === 'object') {
-                asset.promptRule = promptRule;
-                if (promptRule === 'gpt-3d' && bestTopFace) {
-                    asset.topFace = bestTopFace;
-                    asset.imagePrompt = assembleTopFaceEnglishPrompt(bestTopFace) || '';
-                } else {
-                    asset.topFace = null;
-                    asset.imagePrompt = '';
-                }
-            }
-            return finalPrompt;
         }
-        if (bestPrompt.length >= 60) {
-            let finalPrompt = bestPrompt;
-            if (asset.kind === 'character') {
-                if (nonHuman) finalPrompt = is3d ? wrapGpt3dCharacterSheet(finalPrompt, true) : stripCharacterNegativeBlock(finalPrompt);
-                else if (promptRule === 'manju-3d') finalPrompt = formatManjuCharacterPrompt(finalPrompt);
-                else if (promptRule === 'gpt-3d') finalPrompt = wrapGpt3dCharacterSheet(finalPrompt, false);
-                else finalPrompt = ensureCharacterLoraTail(finalPrompt);
-            } else {
-                finalPrompt = stripCharacterLoraTail(finalPrompt);
-            }
-            if (asset && typeof asset === 'object') {
-                asset.promptRule = promptRule;
-                asset.topFace = (promptRule === 'gpt-3d' && bestTopFace) ? bestTopFace : null;
-                asset.imagePrompt = (promptRule === 'gpt-3d' && bestTopFace) ? (assembleTopFaceEnglishPrompt(bestTopFace) || '') : '';
-            }
-            return finalPrompt;
-        }
-        throw new Error(lastErr || '未能生成有效的图片提示词。');
+    }
+
+    // Keep the compact permanent look separate from turnaround layout and rendering text.
+    function withAppearanceField(contract) {
+        return contract.replace('"questions":[', '"appearance":"仅人物填写，100–160 字纯静态外貌、常服、鞋履与关键标记，不写临时动作、手持道具、情绪、场景或画幅","questions":[');
     }
 
     engine.assetPrompt = {
@@ -353,6 +392,9 @@
         ensureCharacterLoraTail,
         stripCharacterLoraTail,
         formatManjuCharacterPrompt,
+        checkTopModelFace,
+        gpt3dCharacterLook,
+        formatAssetPromptResult,
         assembleTopFaceEnglishPrompt,
         wrapGpt3dCharacterSheet,
         gatherEpisodeSourceForAsset,

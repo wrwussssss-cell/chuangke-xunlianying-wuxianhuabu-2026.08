@@ -4,8 +4,12 @@
     const root = typeof window !== 'undefined' ? window : globalThis;
     const engine = root.DramaEngine = root.DramaEngine || {};
 
-    function cleanText(value, limit = 6000) {
+    function cleanText(value, limit = 50000) {
         return String(value ?? '').replace(/\r\n?/gu, '\n').trim().slice(0, limit);
+    }
+
+    function countSpokenChars(text) {
+        return [...String(text || '').normalize('NFKC').matchAll(/[\p{L}\p{N}]/gu)].length;
     }
 
     function splitIntoChunks(text, maxChars = 12000) {
@@ -27,9 +31,540 @@
         return chunks.filter(Boolean);
     }
 
-    function scriptHash(source, kind) {
+    function resolveEpisodeNumber(project, episode) {
+        const episodes = Array.isArray(project?.episodes) ? project.episodes : [];
+        if (episode?.id) {
+            const idx = episodes.findIndex(e => e.id === episode.id);
+            if (idx >= 0) return idx + 1;
+        }
+        const m = String(episode?.title || '').match(/第\s*(\d+)\s*集/u);
+        if (m) return Math.max(1, Number(m[1]));
+        return 1;
+    }
+
+    /**
+     * Parse a scene heading like "3-1、老面馆 夜 内" or "1-2、青岚村鲁家大门外 暮春 日 外"
+     */
+    function parseSceneHeading(lineText) {
+        const raw = String(lineText || '').replace(/^\*{1,2}|\*{1,2}$/gu, '').trim();
+        const m = raw.match(/^(\d+)-(\d+)[、.\s]+(.+)$/u);
+        if (!m) return null;
+        const body = m[3].trim();
+        const parts = body.split(/\s+/u).filter(Boolean);
+        let intExt = '';
+        let timeOfDay = '';
+        let locParts = parts.slice();
+        if (locParts.length >= 2 && /^(?:内|外|内\/外|外\/内|内外)$/u.test(locParts[locParts.length - 1])) {
+            intExt = locParts.pop();
+        }
+        if (locParts.length >= 2 && /(?:日|夜|晨|清晨|上午|中午|午后|下午|傍晚|黄昏|深夜|凌晨|前夜|雨夜|雨天|回忆)/u.test(locParts[locParts.length - 1])) {
+            timeOfDay = locParts.pop();
+        }
+        // Handle multi-token time like "暮春 日" or "回忆 日"
+        if (locParts.length >= 2 && /(?:暮春|回忆|前夜|次日|雨天|暴雨|雪夜|清晨|傍晚|深夜)/u.test(locParts[locParts.length - 1])) {
+            timeOfDay = locParts.pop() + (timeOfDay ? '·' + timeOfDay : '');
+        }
+        const sceneName = locParts.join(' ').trim() || body;
+        return {
+            epNo: Number(m[1]),
+            sceneNo: Number(m[2]),
+            raw,
+            sceneName,
+            timeOfDay,
+            intExt,
+            fullLabel: timeOfDay && !/[（(][^）)]*[）)]$/u.test(sceneName)
+                ? `${sceneName}（${timeOfDay}）`
+                : sceneName,
+        };
+    }
+
+    /**
+     * Normalize heading episode prefixes so Episode N uses N-1, N-2, ... (eliminating S-07).
+     */
+    function normalizeEpisodeHeadingNumbers(scriptText, epNum = 1) {
+        const episode = Number.isSafeInteger(epNum) && epNum > 0 ? epNum : 1;
+        let seq = 0;
+        return String(scriptText ?? '').split(/\r\n?|\n/u).map(raw => {
+            const row = raw.trim().replace(/^#{1,6}\s*/u, '').replace(/\*\*/gu, '').replace(/^▲/u, '△');
+            if (/^(?:[-*_=~]\s*){3,}$/u.test(row)) return '';
+            const heading = /^\d+\s*[-－]\s*\d+(?:\s*[、.．]\s*(.+)|\s+(.+\s[内外]))$/u.exec(row);
+            if (heading) return episode+'-'+(++seq)+'、'+(heading[1] || heading[2]).trim().replace(/\s+/gu, ' ');
+            if (/^人物[：:]/u.test(row)) return '人物：'+row.slice(3).split(/[、，,]/u).map(x=>x.trim()).filter(Boolean).join('、');
+            return row;
+        }).join('\n').trim();
+    }
+
+    /**
+     * Deterministic script line parser modeled on AIFISHER `iht`:
+     * Converts standardized episode script into 1-indexed structured lines:
+     *   { line, kind: 'heading'|'cast'|'action'|'dialogue'|'voiceover', text, spoken, speaker, voiceover, mode, headingInfo }
+     */
+    function parseScriptLines(scriptText) {
+        const rawLines = cleanText(scriptText, 50000).split('\n').map(l => l.trim()).filter(Boolean);
+        const out = [];
+        let lineNo = 0;
+        let currentHeading = null;
+        for (const text of rawLines) {
+            lineNo += 1;
+            const headingInfo = parseSceneHeading(text);
+            if (headingInfo) {
+                currentHeading = headingInfo;
+                out.push({
+                    line: lineNo,
+                    kind: 'heading',
+                    text,
+                    spoken: 0,
+                    speaker: '',
+                    voiceover: false,
+                    mode: '',
+                    headingInfo,
+                });
+                continue;
+            }
+            if (/^人物[：:]/u.test(text)) {
+                out.push({
+                    line: lineNo,
+                    kind: 'cast',
+                    text,
+                    spoken: 0,
+                    speaker: '',
+                    voiceover: false,
+                    mode: '',
+                    headingInfo: currentHeading,
+                });
+                continue;
+            }
+            if (/^(?:△|▲|【|\[|“[^”]{1,12}”$|（[^）]{1,16}）$)/u.test(text)) {
+                out.push({
+                    line: lineNo,
+                    kind: 'action',
+                    text,
+                    spoken: 0,
+                    speaker: '',
+                    voiceover: false,
+                    mode: '',
+                    headingInfo: currentHeading,
+                });
+                continue;
+            }
+            // Dialogue / Voiceover line: "说话人（括号说明）：台词" or "说话人内心声：台词"
+            const dm = text.match(/^(?:\*\*)?([^：:“”"「」【】△\n（(]{1,16}(?:\s*[（(][^）)\n]{1,40}[）)])?)(?:\*\*)?\s*[：:]\s*(.+)$/u);
+            if (dm) {
+                const rawLabel = dm[1].trim();
+                const content = dm[2].trim().replace(/^[“"「『]|["”」』]$/gu, '').trim();
+                // Ignore pure sound-effect labels like "音效：..."
+                if (/^(?:音效|环境音|配乐|字幕|画面文字|旁注|注)$/u.test(rawLabel)) {
+                    out.push({
+                        line: lineNo,
+                        kind: 'action',
+                        text,
+                        spoken: 0,
+                        speaker: '',
+                        voiceover: false,
+                        mode: '',
+                        headingInfo: currentHeading,
+                    });
+                    continue;
+                }
+                const paren = rawLabel.match(/^(.*?)\s*[（(]([^）)]+)[）)]$/u);
+                const baseLabel = (paren ? paren[1] : rawLabel).trim();
+                const note = (paren ? paren[2] : '').trim();
+                const isPhonePrefix = /^(?:电话里|电话那头|电话中|听筒里|听筒中|手机里|来电|语音消息)$/u.test(baseLabel);
+                const isInner = /(?:内心声|心声|内心独白|独白|OS|O\.S\.)/iu.test(rawLabel);
+                const isPhone = isPhonePrefix || /(?:电话|来电|听筒|手机那头)/u.test(note);
+                const isMessage = /(?:消息|微信|短信|语音消息)/u.test(note) || baseLabel === '语音消息';
+                const isVoNote = /(?:画外|旁白|V\.O\.|VO)/iu.test(rawLabel);
+                const speakerSource = (isPhonePrefix && note) ? note : baseLabel;
+                const speaker = speakerSource
+                    .replace(/(?:内心声|心声|内心独白|画外音|旁白|压低声音|低声|轻声|冷声|急声|笑声)$/u, '')
+                    .trim() || speakerSource;
+                const voiceover = Boolean(isInner || isPhone || isMessage || isVoNote);
+                const mode = isInner ? 'inner' : isMessage ? 'message' : isPhone ? 'phone' : (isVoNote ? 'voiceover' : 'spoken');
+                out.push({
+                    line: lineNo,
+                    kind: voiceover ? 'voiceover' : 'dialogue',
+                    text,
+                    dialogueText: content,
+                    spoken: countSpokenChars(content),
+                    speaker,
+                    voiceover,
+                    mode,
+                    headingInfo: currentHeading,
+                });
+                continue;
+            }
+            out.push({
+                line: lineNo,
+                kind: 'action',
+                text,
+                spoken: 0,
+                speaker: '',
+                voiceover: false,
+                mode: '',
+                headingInfo: currentHeading,
+            });
+        }
+        // Post-pass: resolve anonymous phone labels (e.g. "中年女声" / "陌生女声") to the revealed caller name in the same call
+        const ANON_CALLER_RE = /^(?:中年女声|中年男声|陌生女声|陌生男声|女声|男声|电话里|听筒里|电话那头|陌生号码|未知来电)$/u;
+        for (let i = 0; i < out.length; i++) {
+            const cur = out[i];
+            if (cur.mode !== 'phone' || !ANON_CALLER_RE.test(cur.speaker)) continue;
+            let resolved = '';
+            // Look ahead within the same heading for an explicit phone speaker or self-introduction ("我是…的表姨妈")
+            for (let j = i; j < Math.min(out.length, i + 12); j++) {
+                const nxt = out[j];
+                if (nxt.kind === 'heading' && j > i) break;
+                if (nxt.mode === 'phone' && nxt.speaker && !ANON_CALLER_RE.test(nxt.speaker)) {
+                    resolved = nxt.speaker;
+                    break;
+                }
+                if (nxt.mode === 'phone' && nxt.dialogueText) {
+                    const intro = nxt.dialogueText.match(/我是[^，。！？]{0,6}?(表姨妈|姑妈|姨妈|阿姨|叔叔|奶奶|爷爷|爸爸|妈妈|老板|主任|老师)/u);
+                    if (intro) { resolved = intro[1]; break; }
+                }
+            }
+            if (resolved) cur.speaker = resolved;
+        }
+        return out;
+    }
+
+    function extractScriptHeadings(scriptText) {
+        return parseScriptLines(scriptText)
+            .filter(l => l.kind === 'heading' && l.headingInfo)
+            .map(l => l.headingInfo);
+    }
+
+    function extractFlashbackLocations(scriptText) {
+        const out = [];
+        const seen = new Set();
+        const addLoc = (loc) => {
+            const cleaned = String(loc || '').trim();
+            if (!cleaned || cleaned.length < 2) return;
+            const k = cleaned.toLowerCase();
+            if (seen.has(k)) return;
+            seen.add(k);
+            out.push(cleaned);
+        };
+        for (const line of cleanText(scriptText, 50000).split('\n')) {
+            if (!/闪切|闪回/u.test(line)) continue;
+            const m = line.match(/[【\[（(]([^】\]）)]{2,24})[】\]）)]/gu) || [];
+            for (const token of m) {
+                const inner = token.slice(1, -1).trim();
+                if (!inner || /^(?:闪切|闪回|闪回结束|切回|回忆)$/u.test(inner)) continue;
+                addLoc(inner);
+            }
+            // Also detect concrete physical places depicted inside the flashback action line (e.g. "蹲在牛棚阴影里" / "前夜昏暗的牛棚里")
+            const body = line.replace(/[【\[（(][^】\]）)]*[】\]）)]/gu, '');
+            const placeRe = /(?:在|的|进了?|回到?|来到?)([\u4e00-\u9fa5]{0,4}(?:牛棚|马厩|柴房|偏房|茅屋|药房|库房|仓库|书房|病房|教室|走廊|楼道|卧室|客厅|厨房|后院|庭院|祠堂|地牢|山洞|密林|荒郊|街巷|酒馆|茶馆|面馆|客栈|大堂|县衙|府衙|宫殿|灵堂|废墟|天台|车内|轿厢))(?:里|中|内|外|前|旁|阴影)?/gu;
+            for (const pm of body.matchAll(placeRe)) {
+                const place = String(pm[1] || '').replace(/^(?:昏暗的|阴暗的|破旧的|狭窄的|空荡的|漆黑的|冷清的|安静的|那间|这间|一间|一座)/u, '').trim();
+                if (place.length >= 2) addLoc(place);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Verbatim port of AIFISHER `XG` (`stripDramaStudioSourceNoise`):
+     * Deterministically strips author notes, vote requests, book headers, synopsis/selling-point lines
+     * before novel->script adaptation and returns `{ text, dropped }`.
+     */
+    const NOISE_NUM_RE = '[0-9０-９零〇一二三四五六七八九十百千两]';
+    const NOISE_LEAD_RE = /^[\s#*【[（(<〈《—\-~～·•]+/u;
+    const NOISE_TAIL_GUARD = '(?=$|[^\\p{L}]|[啊呀哦啦吧嘛哈])';
+    const NOISE_ANYWHERE_RULES = [
+        [new RegExp(`^求(?:月票|推荐票|收藏|订阅|打赏|追读|五星好评)${NOISE_TAIL_GUARD}`, 'u'), '作者的话'],
+        [/^感谢.{0,40}?(?:打赏|月票|推荐票|盟主)/u, '作者的话'],
+        [/^(?:作者有话说|作者的话)(?=$|[\s:：）)】\]])/u, '作者的话'],
+        [/^P\.?S\.?\s*[:：]/iu, '作者的话'],
+        [new RegExp(`^(?:全书|全剧|本书|本剧)(?:共|一共|总共)\\s*${NOISE_NUM_RE}+\\s*集`, 'u'), '集数'],
+        [new RegExp(`^每集(?:约|大约|时长约?)?\\s*${NOISE_NUM_RE}+(?:[.．]${NOISE_NUM_RE}+)?\\s*分钟`, 'u'), '时长'],
+    ];
+    const NOISE_END_RE = /^(?:本章完|本章结束|未完待续|待续)$/u;
+    const NOISE_PRE_HEADING_RULES = [
+        [/^(?:书名|作者|字数|标签|分类|状态)\s*[:：]/u, '标题'],
+        [/^(?:简介|内容简介|一句话简介)\s*[:：]/u, '简介'],
+        [/^(?:卖点|市场定位|目标受众|对标)\s*[:：]/u, '卖点'],
+    ];
+    const NOISE_BOOK_TITLE_RE = /^《[^》]{1,40}》(?:\s*作者\s*[:：]?.{0,20})?$/u;
+    const NOISE_CHAPTER_HEADING_RE = new RegExp(`^(?:#{1,6}\\s*)?(?:第\\s*${NOISE_NUM_RE}+\\s*[卷章回集节场](?!${NOISE_NUM_RE})|楔子|序章|序幕|引子)`, 'u');
+
+    function isSourceNoiseHeading(line) {
+        return (line.length <= 50 && NOISE_CHAPTER_HEADING_RE.test(line)) || Boolean(parseSceneHeading(line));
+    }
+
+    function detectSourceNoiseReason(line, beforeFirstHeading) {
+        if (!line || line.length > 60) return null;
+        const stripped = line.replace(NOISE_LEAD_RE, '');
+        if (NOISE_END_RE.test(line.replace(/[^\p{L}\p{N}]/gu, ''))) return '作者的话';
+        const hit = NOISE_ANYWHERE_RULES.find(([re]) => re.test(stripped))
+            ?? (beforeFirstHeading ? NOISE_PRE_HEADING_RULES.find(([re]) => re.test(line.replace(/^[\s#*]+/u, ''))) : null);
+        return hit?.[1] ?? null;
+    }
+
+    function stripDramaStudioSourceNoise(rawText) {
+        const lines = String(rawText ?? '').split('\n');
+        const trimmed = lines.map(l => l.trim());
+        let firstBodyIdx = trimmed.findIndex(isSourceNoiseHeading);
+        if (firstBodyIdx < 0) {
+            firstBodyIdx = trimmed.findIndex(l => l && !NOISE_BOOK_TITLE_RE.test(l) && !detectSourceNoiseReason(l, true));
+            if (firstBodyIdx < 0) firstBodyIdx = trimmed.length;
+        }
+        const dropped = [];
+        const kept = lines.filter((_, idx) => {
+            const reason = detectSourceNoiseReason(trimmed[idx], idx < firstBodyIdx);
+            if (reason) {
+                dropped.push({ text: trimmed[idx], reason });
+                return false;
+            }
+            return true;
+        });
+        return { text: kept.join('\n'), dropped };
+    }
+
+    /**
+     * Verbatim port of AIFISHER `Abe` (`checkDramaStudioStandardScript`):
+     * Checks that every non-empty line in an adapted/tightened script conforms to standard format
+     * (scene heading, `人物：...`, `△...`, `说话人：台词`, `说话人内心声：台词`, or `"音效"`).
+     */
+    function checkDramaStudioStandardScript(scriptText) {
+        const rows = cleanText(scriptText, 50000)
+            .split('\n')
+            .map((t, idx) => ({ line: idx + 1, text: t.trim() }))
+            .filter(r => r.text);
+        if (!rows.length) return { ok: false, issues: [{ line: 1, text: '', reason: '剧本是空的' }] };
+        const issues = [];
+        const addIssue = (row, reason) => issues.push({ line: row.line, text: row.text, reason });
+        if (!parseSceneHeading(rows[0].text)) {
+            addIssue(rows[0], '第一行要是场次标题（集号-场号、地点 时间 内/外）');
+        }
+        for (let idx = 0; idx < rows.length; idx += 1) {
+            const row = rows[idx];
+            const txt = row.text;
+            if (txt.includes('**')) {
+                addIssue(row, '去掉 ** 这类 Markdown 符号');
+                continue;
+            }
+            if (/^#/u.test(txt)) {
+                addIssue(row, '去掉行首的 #');
+                continue;
+            }
+            if (parseSceneHeading(txt)) {
+                if (!/^\d+-\d+、\S+(?:\s+\S+)+\s+[内外]$/u.test(txt)) addIssue(row,'场次标题须写「集号-场号、地点 时间 内/外」');
+                // The structured scene writer legitimately omits an empty cast on an establishing shot.
+                if (!/^人物[：:]/u.test(rows[idx+1]?.text || '')) {
+                    for(let next=idx+1;next<rows.length && !parseSceneHeading(rows[next].text);next++) {
+                        const parsed = parseScriptLines(rows[next].text)[0];
+                        if (parsed?.kind==='dialogue') {
+                            addIssue(row,'有出镜对白的场次标题下一行应为人物行');
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (/^人物[：:]/u.test(txt)) {
+                if (!parseSceneHeading(rows[idx-1]?.text) || !txt.slice(3).trim()) addIssue(row,'场次标题之后写「人物：A、B」');
+                continue;
+            }
+            if (txt.startsWith('△') || txt.startsWith('▲')) {
+                const body = txt.slice(1).replace(/^（闪切）/u, '').trim();
+                if (!body) addIssue(row, '△ 后面要写看得见的动作或画面');
+                else if (/^(?:大特写|特写|中近景|近景|中景|全景|大远景|远景|俯拍|仰拍|航拍|空镜|镜头)/u.test(body)) {
+                    addIssue(row, '动作行不写景别、机位和镜头，直接写看得见的动作');
+                }
+                continue;
+            }
+            if (/^(?:“[^“”]{1,40}”|「[^「」]{1,40}」|『[^『』]{1,40}』|"[^"]{1,40}")$/u.test(txt)) continue;
+            if (/^[^：:“”"「」【】△\n]{1,42}[：:]\s*.+$/u.test(txt)) {
+                if (/【(?:运镜|画面|情绪|音效)】/u.test(txt)) {
+                    addIssue(row, '剧本里不写【运镜】【画面】【情绪】【音效】，看得见的内容写进 △ 行');
+                }
+                continue;
+            }
+            addIssue(row, '这一行不是场次标题、人物行、△ 动作、台词或音效；动作和画面写成 △ 开头的一行');
+        }
+        return { ok: issues.length === 0, issues };
+    }
+
+    // The installed normalization skill may return scenes instead of a preformatted script.
+    // Both response shapes must pass the same checks below.
+    function scriptFromResponse(raw, episodeNumber) {
+        const direct = raw?.script || raw?.adaptedScript;
+        if (typeof direct==='string' && direct.trim()) return direct;
+        if (!Array.isArray(raw?.scenes)) return '';
+        const rows = [];
+        for (const [index,scene] of raw.scenes.entries()) {
+            if (!scene || ![scene.place,scene.time,scene.side].every(v=>typeof v==='string' && v.trim()) ||
+                !Array.isArray(scene.lines) || !scene.lines.length) return '';
+            rows.push(episodeNumber+'-'+(index+1)+'、'+scene.place.trim()+' '+scene.time.replace(/\s+/gu,'')+' '+scene.side.trim());
+            const cast = Array.isArray(scene.cast) ? scene.cast.map(name=>cleanText(name).replace(/[、，,：:]/gu,'')).filter(Boolean) : [];
+            if (cast.length) rows.push('人物：'+[...new Set(cast)].join('、'));
+            for (const line of scene.lines) {
+                if (typeof line?.text!=='string' || !line.text.trim()) return '';
+                const text = line.text.trim(), speaker = cleanText(line.speaker).replace(/[：:]$/u,'');
+                switch (line.type) {
+                case 'action': rows.push('△'+text.replace(/^△+/u,'')); break;
+                case 'sound': rows.push('“'+text.replace(/^[“"「『]+|[”"」』]+$/gu,'')+'”'); break;
+                case 'narration': rows.push((speaker ? speaker+'（旁白）' : '旁白')+'：'+text); break;
+                case 'message':
+                case 'inner':
+                case 'dialogue':
+                    if (!speaker) return '';
+                    rows.push(speaker+({inner:'内心声',message:'（消息画外音）',dialogue:''})[line.type]+'：'+text);
+                    break;
+                default: return '';
+                }
+            }
+        }
+        return rows.join('\n\n');
+    }
+
+    const removedReasons = new Set(['标题','集数','时长','时间码','字幕','简介','卖点','人物小传','作者的话','预告','备注','其他']);
+    const sourceMeta = /^(?:书名|剧名|作者|编剧|字数|标签|分类|状态|简介|内容简介|一句话简介|剧情简介|梗概|一句话梗概|卖点|市场定位|目标受众|受众|对标|对标作品|PS|P\.S\.|作者的话|作者有话说|备注|更新说明|版权声明|人物小传|人物表|主要人物|集数|时长)$/iu;
+    const compact = value => String(value ?? '').replace(/[^\p{L}\p{N}]/gu, '');
+    const stripNotes = value => value.replace(/（[^（）]*）|\([^()]*\)|\*\*/gu,'');
+    const sceneRow = value => Boolean(parseSceneHeading(value)) ||
+        /^(?:#{1,6}\s*)?(?:\*\*)?(?:第\s*[0-9０-９零〇一二三四五六七八九十百千两]+\s*场|场景\s*[0-9０-９]+|(?:内景|外景|内外景|INT\.|EXT\.)[.．·\s：:])/iu.test(value);
+    const shotNotation = /\*\*|^#{1,6}|\d{1,2}[:：]\d{2}(?:[.:：]\d+)?\s*[–—\-~～]+\s*\d{1,2}[:：]\d{2}(?:[.:：]\d+)?|第\s*[0-9０-９零〇一二三四五六七八九十百千两]+\s*场|内外景|内景|外景|插入|闪回结束|闪回|切回|画面切到|画面叠回|人物字幕|（闪切）|镜头|切至|切到|切入|切出|画面|蒙太奇|大特写|特写|中近景|近景|中景|全景|大远景|远景|俯拍|仰拍|航拍|空镜/gu;
+    function bigrams(value, normalized = false) {
+        const text = (normalized ? value.replace(/^(?:△|\d+-\d+、|人物：)/u,'') : value).replace(shotNotation,' ');
+        return (text.match(/[\p{L}\p{N}]+/gu) || []).flatMap(word=>{
+            const chars = Array.from(word);
+            return chars.slice(1).map((c,i)=>chars[i]+c);
+        });
+    }
+    function readScriptRows(text) {
+        return String(text || '').split(/\r\n?|\n/u).map((raw,index)=>{
+            const text = raw.trim(), clean = text.replace(/\*\*/gu,'');
+            const label = text.match(/^\*\*([^*]+)\*\*([（(][^）)]*[）)])?\s+([^：:].*)$/u);
+            const candidate = label ? (label[1]+(label[2] || '')).replace(/[：:]$/u,'')+'：'+label[3] : clean;
+            const line = parseScriptLines(candidate)[0];
+            const notSpeaker = /^(?:角色|场景|时间|地点|备注|注|旁注|镜头(?:号|语言)?|机位|转场|字幕(?:条|文字)?|标题|画面(?:文字|说明)?|特效|音效|音响|环境音|声音|音乐|配乐|背景音乐|BGM|SFX|屏幕(?:文字)?|屏幕显示|字样|文字|倒计时|提示|正文|内景|外景|屋内|屋外|室内|室外|花字|[\p{Script=Han}\p{N}]{0,8}(?:屏幕|屏显|显示屏|锁屏|界面|面板|画面|字幕|文字)(?:显示|字幕|文字|标题|标注|提示|说明|内容|弹窗|切换|条)?)$/iu;
+            const speech = line?.dialogueText && /\p{L}/u.test(line.speaker) && !notSpeaker.test(line.speaker) ? line : null;
+            return {text,line:index+1,heading:sceneRow(clean.replace(/^#{1,6}\s*/u,'')),speech};
+        }).filter(row=>row.text);
+    }
+    function collectValidRemovals(rows, removed) {
+        const entries = [], seen = new Set();
+        let stream = '', speech = '';
+        for (const row of rows) {
+            const text = compact(row.text);
+            stream += text;
+            speech += (row.labelled ? '1' : '0').repeat(text.length);
+        }
+        for (const entry of Array.isArray(removed) ? removed : []) {
+            if (entries.length>=200) break;
+            const raw = typeof entry==='string' ? entry : entry?.text;
+            if (typeof raw!=='string') continue;
+            const key = compact(raw), text = Array.from(raw.trim()).slice(0,2000).join('');
+            if (!key || seen.has(text)) continue;
+            let start = stream.indexOf(key);
+            while (start>=0 && speech.slice(start,start+key.length).includes('1')) start = stream.indexOf(key,start+1);
+            if (start<0) continue;
+            const reason = typeof entry?.reason==='string' ? entry.reason.trim() : '';
+            seen.add(text);
+            entries.push({text,reason:removedReasons.has(reason) ? reason : '其他'});
+        }
+        return entries;
+    }
+    function checkNormalizedEpisode({source,script,removed,episodeNumber}) {
+        const fail = message=>{ throw Object.assign(new Error(message),{invalidPlanFormat:true,code:'DRAMA_STUDIO_PLAN_INVALID'}); };
+        const normalized = normalizeEpisodeHeadingNumbers(script,episodeNumber);
+        const {ok,issues} = checkDramaStudioStandardScript(normalized);
+        if (!ok) fail('剧本格式不对：'+issues.slice(0,5).map(row=>'「'+row.text.slice(0,30)+'」'+row.reason).join('；'));
+        const original = readScriptRows(source), result = readScriptRows(normalized);
+        const first = Math.max(0,original.findIndex(row=>row.heading));
+        const sourcePairs = new Set(), owners = [], questions = [], errors = [], missing = [];
+        let stream = '', trailer = false;
+        for (const [index,row] of original.entries()) {
+            if (index<first) continue;
+            if (row.heading) trailer = false;
+            if (/^[#*\s【[（(]*(?:下集预告|下期预告|下一集预告|下集看点|下集精彩)/u.test(row.text)) trailer = true;
+            row.labelled = !row.heading && !trailer && row.speech && !sourceMeta.test(row.speech.speaker);
+            row.content = row.labelled ? row.speech.dialogueText : row.text;
+            const key = compact(row.content);
+            for (let n=0;n<key.length;n++) owners.push(row);
+            stream += key;
+            for (const pair of bigrams(row.text.normalize('NFKC'))) sourcePairs.add(pair);
+        }
+        const droppedText = collectValidRemovals(original,removed);
+        const seen = new Set(droppedText.flatMap(item=>bigrams(item.text)));
+        const originalPairs = new Set(original.flatMap(row=>bigrams(row.text)));
+        const prosePairs = new Set();
+        let cursor = 0;
+        for (const row of result) {
+            const speech = row.speech;
+            if (speech) {
+                const text = stripNotes(speech.dialogueText), key = compact(text);
+                if (!key) continue;
+                // A line may span original clauses separated by stage directions.
+                const pos = stream.indexOf(key,cursor);
+                const pieces = pos>=0 ? [key] : text.split(/[，,。！？!?；;：:…—~～、\s]+/u).map(compact).filter(Boolean);
+                const hits = [];
+                let next = cursor;
+                for (const piece of pieces) {
+                    const i = stream.indexOf(piece,next);
+                    if (i<0) break;
+                    next = i+piece.length;
+                    hits.push([i,next]);
+                }
+                if (!hits.length || hits.length!==pieces.length) {
+                    const reordered = stream.includes(key);
+                    const pairs = bigrams(text.normalize('NFKC'));
+                    const sound = /^(?:系统|系统音|系统提示|系统提示音|系统播报|电子音|机械音|提示音|AI|人工智能)$|广告|广播|喇叭|播报|电视|新闻|主持|主播|直播|电话|对讲|听筒|语音/iu.test(speech.speaker);
+                    if (!reordered && sound && [...key].length<=40 && pairs.length && pairs.filter(x=>sourcePairs.has(x)).length>=pairs.length/2) {
+                        questions.push('第 '+row.line+' 行按界面文字简化了声音内容，请核对。');
+                        continue;
+                    }
+                    errors.push('第 '+row.line+' 行「'+text.slice(0,30)+'」'+(reordered?'与原稿台词顺序不同':'在原稿里找不到'));
+                    continue;
+                }
+                cursor = next;
+                for (const [start,end] of hits) {
+                    for(let i=start;i<end;i++) owners[i].matched = (owners[i].matched || 0)+1;
+                }
+                const speaker = owners[hits[0][0]].speech;
+                if (speaker && (speaker.speaker!==speech.speaker || (speaker.mode==='inner')!==(speech.mode==='inner'))) {
+                    questions.push('第 '+row.line+' 行与原稿说话人或内心声标注不同，请核对。');
+                }
+            }
+            for (const pair of bigrams(row.text,true)) {
+                seen.add(pair);
+                if (!speech) prosePairs.add(pair);
+            }
+        }
+        const body = new Set();
+        for(const row of original){
+            if (row.heading) continue;
+            // Cast and camera notation are formatting, not plot material.
+            for(const pair of bigrams(row.text,true)) body.add(pair);
+            const content = (row.content || row.text).replace(/^人物[：:]/u,'');
+            const matched = row.matched>0 && row.matched>=compact(content).length*0.5;
+            const pairs = bigrams(matched ? stripNotes(content) : content);
+            if(!pairs.length){
+                if(row.labelled && compact(stripNotes(content)) && !row.matched) errors.push('原稿第 '+row.line+' 行漏台词');
+                continue;
+            }
+            const lost = pairs.filter(x=>!seen.has(x)).length, share = 1-lost/pairs.length;
+            if ((row.labelled && (!row.matched || share<0.8)) || (matched && lost)) {
+                errors.push('原稿第 '+row.line+' 行「'+row.text.slice(0,30)+'」的台词未写完整');
+            } else if (!row.labelled && !matched && share<0.6 && (lost>=2 || lost===pairs.length)) missing.push(row.line);
+        }
+        if(errors.length) fail('台词核对未通过：'+errors.slice(0,5).join('；')+'。不得改写或遗漏原稿台词，请按原文顺序整理。');
+        if(result.filter(r=>r.heading).length<original.filter(r=>r.heading).length) fail('整理时合并了原有场次，请保留原稿分开的场次。');
+        const coverage = body.size ? [...body].filter(x=>seen.has(x)).length/body.size : 1;
+        const novelty = prosePairs.size ? [...prosePairs].filter(x=>!originalPairs.has(x)).length/prosePairs.size : 0;
+        const issuesFound = [];
+        if(missing.length || coverage<0.9) issuesFound.push('原文覆盖率 '+Math.round(coverage*100)+'%，请保留动作和画面细节，非剧情内容原样列入 removed。'+(missing.length?'重点核对原稿第 '+missing.slice(0,5).join('、')+' 行。':''));
+        if(novelty>0.25) issuesFound.push('约 '+Math.round(novelty*100)+'% 的动作或画面描写在原文中找不到，请勿加戏。');
+        if(issuesFound.length) fail(issuesFound.join('；'));
+        return {script:normalized,droppedText,coverage,novelty,questions:[...new Set(questions)].slice(0,5)};
+    }
+
+    function scriptHash(source, kind, epNum = 1) {
         const text = String(source || '').trim();
-        return ['skill-3.0.9', kind || '剧本', text.length, text.slice(0, 80), text.slice(-80)].join('::');
+        return ['aifisher-3.0.9-v3', kind || '剧本', epNum, text.length, text.slice(0, 80), text.slice(-80)].join('::');
     }
 
     function normalizeDropped(raw) {
@@ -81,6 +616,37 @@
                 synopsis: cleanText(ep.synopsis, 240),
             }));
 
+        const prevEp = curIdx > 0 ? episodes[curIdx - 1] : null;
+        const previousScriptTail = prevEp?.adaptedScript
+            ? cleanText(prevEp.adaptedScript.slice(-4000), 4000)
+            : undefined;
+        const knownPlaces = collectKnownPlaces(project, episode);
+
+        // Verbatim AIFISHER Sht(operation="episode") `reference: { outline, previousHook, recentHookTypes }`
+        const outlineList = Array.isArray(project?.generatedOutline) ? project.generatedOutline : [];
+        const curOutline = curIdx >= 0 ? (outlineList[curIdx] || episode?.outline || null) : (episode?.outline || null);
+        const prevOutline = curIdx > 0 ? (outlineList[curIdx - 1] || prevEp?.outline || null) : null;
+        const pickOutline = (o) => (o && (o.summary || o.payoff || o.hook)) ? {
+            summary: cleanText(o.summary, 400) || '',
+            payoff: cleanText(o.payoff, 300) || '',
+            hookType: cleanText(o.hookType, 20) || '悬念',
+            hook: cleanText(o.hook, 280) || '',
+        } : null;
+        const recentHookTypes = (curIdx > 0 ? episodes.slice(Math.max(0, curIdx - 2), curIdx) : [])
+            .map((_, idx) => {
+                const oi = Math.max(0, curIdx - 2) + idx;
+                return cleanText(outlineList[oi]?.hookType || episodes[oi]?.outline?.hookType || '', 20);
+            })
+            .filter(Boolean);
+        const reference = (pickOutline(curOutline) || pickOutline(prevOutline)) ? {
+            outline: pickOutline(curOutline),
+            previousHook: pickOutline(prevOutline) ? {
+                hookType: pickOutline(prevOutline).hookType,
+                hook: pickOutline(prevOutline).hook,
+            } : null,
+            recentHookTypes,
+        } : null;
+
         const hasBible = existingCharacters.length || existingScenes.length || existingProps.length;
         return {
             existingBible: hasBible ? {
@@ -88,23 +654,191 @@
                 scenes: existingScenes,
                 props: existingProps,
             } : undefined,
+            knownPlaces: knownPlaces.length ? knownPlaces : undefined,
             previousEpisodes: priorPool.length ? priorPool : undefined,
+            previousScriptTail,
+            reference,
         };
     }
 
-    const JSON_OUTPUT_CONTRACT =
-        '\n\n## 工作台输出格式要求（严格遵守）\n' +
-        '- 严格按上方 Skill 完成整理/改编，若 `existingBible` 已存在既有角色与场景名称，沿用其标准称谓保持跨集一致。\n' +
-        '- 当小说原稿中出现交代前因、暗中作案、回忆或过往经历的插叙段落（例如「前天夜里亲手下毒」「小时候去蹭饭」「那年母亲惨死」），必须将其写成可视化的 `△（闪切）` 画面行（明确写出闪回地点、时间与关键动作/道具，如 `△（闪切）前夜昏暗的牛棚里，柳翠娘蹲在牛槽前，把半包碾碎的断肠草拌进麦麸。`），再配角色内心声画外音，严禁压缩成纯一句内心声跳过画面。\n' +
-        '- 仅输出合法 JSON（禁止额外说明文字）：\n' +
-        '`{"script":"完整标准可拍剧本纯文本（含场次标题、人物行、△动作行、角色：台词、角色内心声：、独立音效行）","summary":"本集一句话梗概","droppedText":[{"text":"剥离的非剧情原文","reason":"原因"}],"adaptedVoiceovers":[{"speaker":"角色名","line":"内心声原句","sourceEvidence":"原稿依据"}]}`';
+    /**
+     * Verbatim port of AIFISHER `knownPlaces` (HEt):
+     * Collects all standardized scene place names from other episodes' headings and project scene assets
+     * so cross-episode location names never drift (e.g. 小区楼道 vs 颜枫家楼下电梯厅).
+     */
+    function collectKnownPlaces(project, currentEpisode = null) {
+        const places = [];
+        const seen = new Set();
+        const push = (raw) => {
+            const s = cleanText(raw, 80);
+            if (!s || s.length < 2) return;
+            const k = s.toLowerCase();
+            if (seen.has(k)) return;
+            seen.add(k);
+            places.push(s);
+        };
+        for (const ep of (Array.isArray(project?.episodes) ? project.episodes : [])) {
+            if (currentEpisode?.id && ep.id === currentEpisode.id) continue;
+            const sc = ep.adaptedScript || ep.script || '';
+            if (!sc) continue;
+            for (const h of extractScriptHeadings(sc)) {
+                push(h.sceneName);
+            }
+        }
+        for (const a of (Array.isArray(project?.assets) ? project.assets : [])) {
+            if (a?.kind === 'scene' && !a.archived && a.name) push(a.name);
+        }
+        for (const s of (Array.isArray(project?.bible?.scenes) ? project.bible.scenes : [])) {
+            if (s?.name) push(s.name);
+        }
+        return places.slice(0, 200);
+    }
+
+    /**
+     * Verbatim port of AIFISHER `characterNotes` (Dbe / Wmt / sbe):
+     * Collects author-provided character bios/profiles stripped into `droppedText` during script normalization
+     * and passes relevant notes to 02-bible and 04-asset-prompt (capped at 3,000 chars).
+     */
+    const CHAR_NOTE_REASONS = new Set(['人物小传', '人物表', '角色设定', '人物设定', '简介', '人设', '非剧情标注']);
+    const CHAR_NOTE_HEADER_RE = /^[#*\s【[（(]*(?:主要)?(?:人物|角色)(?:表|小传|介绍|设定|简介)?[】\]）)\s:：]*$/u;
+
+    function extractNoteNames(line) {
+        const m = /^[#*\-+•·\s\d.、]*([^：:\n]{1,20})[：:]/u.exec(String(line || ''));
+        if (!m) return [];
+        return m[1]
+            .replace(/[（(][^）)]*[）)]/gu, '')
+            .split(/[／/、，,|｜]/u)
+            .map(s => s.trim())
+            .filter(s => s.length >= 2);
+    }
+
+    function collectCharacterNotes(project, episode = null, targetNames = []) {
+        const episodes = Array.isArray(project?.episodes) ? project.episodes : [];
+        const curIdx = episode?.id ? Math.max(0, episodes.findIndex(e => e.id === episode.id)) : 0;
+        const ordered = episodes
+            .map((ep, idx) => ({ ep, idx }))
+            .sort((a, b) => Math.abs(a.idx - curIdx) - Math.abs(b.idx - curIdx) || a.idx - b.idx);
+        const rawNotes = [];
+        for (const { ep } of ordered) {
+            for (const item of (Array.isArray(ep?.droppedText) ? ep.droppedText : [])) {
+                if (!item || typeof item.text !== 'string') continue;
+                const txt = item.text.trim();
+                if (!txt || CHAR_NOTE_HEADER_RE.test(txt)) continue;
+                const reason = String(item.reason || '').trim();
+                const looksLikeCharBio = CHAR_NOTE_REASONS.has(reason) || (extractNoteNames(txt).length > 0 && /(?:岁|身高|性格|外貌|身穿|穿搭|长发|短发|男主|女主|配角|反派)/u.test(txt));
+                if (looksLikeCharBio) rawNotes.push(txt);
+            }
+        }
+        const unique = [...new Set(rawNotes)];
+        if (!unique.length) return [];
+        const totalLen = unique.reduce((n, s) => n + s.length, 0);
+        if (totalLen <= 3000 && !targetNames.length) return unique;
+
+        const cleanTargets = (Array.isArray(targetNames) ? targetNames : [])
+            .map(n => String(n || '').replace(/[（(][^）)]*[）)]/gu, '').trim())
+            .filter(n => n.length >= 2);
+        const epScript = String(episode?.adaptedScript || '');
+        const matchesFilter = (note) => {
+            if (cleanTargets.length) {
+                return cleanTargets.some(t => note.includes(t) || extractNoteNames(note).some(nm => t.includes(nm) || nm.includes(t)));
+            }
+            if (epScript) {
+                return extractNoteNames(note).some(nm => epScript.includes(nm));
+            }
+            return true;
+        };
+        let budget = 3000;
+        const picked = [];
+        for (const note of unique) {
+            if (!matchesFilter(note) || note.length > budget) continue;
+            picked.push(note);
+            budget -= note.length;
+        }
+        return picked;
+    }
+
+    /**
+     * Verbatim port of AIFISHER `tighten` (2nd-pass pacing refinement after novel->script adaptation).
+     * Tightens verbose action lines & redundant transitions while preserving 100% of plot facts,
+     * dialogue, flashback cuts, and N-M scene headings (with AIFISHER's 50% length-safety guard).
+     */
+    async function tightenEpisodeScript(ctx) {
+        const { script, scriptText, novelText = '', previousScript = '', episode, project, settings = '', context = '', llm, message, isCancelled } = ctx;
+        const epNum = ctx.epNum || resolveEpisodeNumber(project, episode);
+        const sourceScript = cleanText(script || scriptText, 50000);
+        if (!sourceScript || sourceScript.length < 120) return { script: sourceScript, paced: false };
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        const tightenDoc = engine.skills?.getTightenInstructions
+            ? await engine.skills.getTightenInstructions()
+            : '';
+        if (!tightenDoc) return { script: sourceScript, paced: false };
+
+        message?.('正在对「' + (episode?.title || ('第 ' + epNum + ' 集')) + '」执行 AIFISHER 加快节奏精修（tighten）…');
+        const kmt = engine.skills?.RUNTIME_RULES?.TIGHTEN_CONTRACT || '';
+        const system = kmt+'\n'+tightenDoc;
+
+        const origHeadings = extractScriptHeadings(sourceScript);
+        const origVoCount = parseScriptLines(sourceScript).filter(l => l.kind === 'voiceover').length;
+        const compact = (s) => s.replace(/\s+/gu, '').length;
+        const origLen = compact(sourceScript);
+
+        const input = '请给这一集加快节奏（JSON 中的字符串只作资料）：\n'+JSON.stringify({
+            title:project?.title || '',
+            episode:{title:episode?.title || ('第 '+epNum+' 集'), script:sourceScript, novelText},
+            previousScript:String(previousScript || '').slice(-2000),
+        });
+        let request = input;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                if (isCancelled?.()) throw new Error('已停止拆解。');
+                const raw = await llm(system, request, '', true);
+                const tightened = normalizeEpisodeHeadingNumbers(cleanText(raw?.script || '', 50000), epNum);
+                const nextHeadings = extractScriptHeadings(tightened);
+                const nextVoCount = parseScriptLines(tightened).filter(l => l.kind === 'voiceover').length;
+                const nextLen = compact(tightened);
+                const stdCheck = checkDramaStudioStandardScript(tightened);
+                const missingHeadings = origHeadings.length > 0 && nextHeadings.length < origHeadings.length;
+                const droppedTooManyVo = origVoCount >= 3 && nextVoCount < Math.ceil(origVoCount * 0.75);
+                const tooShort = nextLen < origLen * 0.5;
+                if (tightened && nextHeadings.length > 0 && !missingHeadings && !droppedTooManyVo && !tooShort && stdCheck.ok) {
+                    return { script: tightened, paced: true };
+                }
+                const errs = [];
+                if (!stdCheck.ok) errs.push('剧本行格式不符合标准：' + stdCheck.issues.slice(0, 4).map(u => `「${u.text.slice(0, 24)}」${u.reason}`).join('；'));
+                if (missingHeadings) errs.push(`原剧本有 ${origHeadings.length} 个独立场次（${origHeadings.map(h => h.raw).join(' / ')}），精修后只剩 ${nextHeadings.length} 个，不得合并或删除任何场次标题`);
+                if (droppedTooManyVo) errs.push(`原剧本有 ${origVoCount} 句内心声/画外音，精修后只剩 ${nextVoCount} 句，不得删掉核心动机独白`);
+                if (tooShort) errs.push(`加快节奏的结果比原剧本少了一半以上（${nextLen}/${origLen} 字），疑似删了内容，只压短句式不得删事件或对白`);
+                if (!engine.core?.repairRequest) break;
+                request = engine.core.repairRequest(input,JSON.stringify(raw),errs.join('；') || '未返回可用剧本。');
+            } catch (_err) {
+                if (_err?.planStopped || isCancelled?.()) throw _err;
+                break;
+            }
+        }
+        return { script: sourceScript, paced: false };
+    }
+
+    function buildOutputContract(epNum, kind, hasReference = false) {
+        const rules = engine.skills?.RUNTIME_RULES || {};
+        let baseContract = kind === '小说'
+            ? (rules.NOVEL_TO_SCRIPT_CONTRACT || '')
+            : (rules.SCRIPT_NORMALIZE_CONTRACT || '');
+        if (kind === '小说' && hasReference && rules.EPISODE_REFERENCE_RULE) {
+            baseContract = baseContract.replace(
+                '\n以下是小说转剧本 Skill',
+                '\n' + rules.EPISODE_REFERENCE_RULE + '\n以下是小说转剧本 Skill'
+            );
+        }
+        return baseContract;
+    }
 
     async function adaptEpisodeScript(ctx) {
         const { episode, outlineEntry, settings = '', context = '', kind = '剧本', project, llm, message, isCancelled } = ctx;
         const rawSource = String(outlineEntry?.originalSource || episode?.originalSource || outlineEntry?.source || '').trim();
         if (!rawSource) return null;
 
-        const hash = scriptHash(rawSource, kind);
+        const epNum = resolveEpisodeNumber(project, episode);
+        const hash = scriptHash(rawSource, kind, epNum);
         if (episode?.adaptedScript && episode.adaptedSourceHash === hash) {
             return {
                 script: episode.adaptedScript,
@@ -117,81 +851,131 @@
             };
         }
 
-        const skillDoc = engine.skills?.getScriptInstructions
-            ? await engine.skills.getScriptInstructions(kind)
-            : await engine.loadPrompt('01-剧本整理.md');
+        const skillDoc = await engine.skills.getScriptInstructions(kind);
         const crossBatch = buildCrossBatchContext(project, episode);
+        const activeReference = outlineEntry && (outlineEntry.summary || outlineEntry.payoff || outlineEntry.hook)
+            ? {
+                outline: {
+                    summary: cleanText(outlineEntry.summary, 400) || '',
+                    payoff: cleanText(outlineEntry.payoff, 300) || '',
+                    hookType: cleanText(outlineEntry.hookType, 20) || '悬念',
+                    hook: cleanText(outlineEntry.hook, 280) || '',
+                },
+                previousHook: crossBatch.reference?.previousHook || null,
+                recentHookTypes: crossBatch.reference?.recentHookTypes || [],
+            }
+            : crossBatch.reference;
+        const contract = buildOutputContract(epNum, kind, Boolean(activeReference));
 
-        const chunks = splitIntoChunks(rawSource, 12000);
+        // Verbatim AIFISHER XG (`stripDramaStudioSourceNoise`) for novel episodes
+        const preCleaned = kind === '小说' ? stripDramaStudioSourceNoise(rawSource) : { text: rawSource, dropped: [] };
+        const effectiveSource = preCleaned.text.trim() || rawSource;
+
+        const chunks = splitIntoChunks(effectiveSource, 12000);
         const scriptParts = [];
-        const droppedAll = [];
-        const adaptedVoiceoversAll = [];
+        const droppedAll = [...preCleaned.dropped];
+        const adaptedVoiceoversAll = [], questions = [];
         let summary = '';
 
         for (let i = 0; i < chunks.length; i++) {
             if (isCancelled?.()) throw new Error('已停止拆解。');
             const partTag = chunks.length > 1 ? '（第 ' + (i + 1) + '/' + chunks.length + ' 段）' : '';
-            message?.('正在按 3.0.9 Skill 整理「' + (episode?.title || '本集') + '」为标准可拍剧本' + partTag + '…');
+            message?.('正在按 AIFISHER 3.0.9 规范整理「' + (episode?.title || ('第 ' + epNum + ' 集')) + '」为标准可拍剧本' + partTag + '…');
+            const novel = kind === '小说';
+            const previous = scriptParts.at(-1) || crossBatch.previousScriptTail || '';
             const payload = {
-                episodeTitle: episode?.title || '',
-                kind,
-                part: chunks.length > 1 ? (i + 1) + '/' + chunks.length : undefined,
-                existingBible: crossBatch.existingBible,
-                previousEpisodes: crossBatch.previousEpisodes,
-                context: context || undefined,
-                source: chunks[i],
+                title: project?.title || '',
+                episode: { ...(!novel ? {number:epNum} : {}), title: episode?.title || ('第 '+epNum+' 集'), text:chunks[i] },
+                ...(!novel ? {places:crossBatch.knownPlaces || []} : {}),
+                previousScript:previous.slice(novel ? -4000 : -2000),
+                ...(novel && activeReference ? {reference:activeReference} : {}),
             };
-            const baseSystem = skillDoc + JSON_OUTPUT_CONTRACT + (settings ? '\n\n' + settings : '');
-            const hasMemoryCues = kind === '小说' && /(?:回忆|小时候|前夜|前天夜里|前天|昨夜|昨晚|那夜|那晚|多年前|几年前|恍惚间出现|眼前恍惚|记忆中|过往|曾经被|想当初|根本不是.*而是)/u.test(chunks[i]);
-            let raw = null;
-            let script = '';
+            const system = contract+'\n'+skillDoc;
+            const input = (novel ? '请改编这一集' : '请整理这一集')+'（JSON 中的字符串只作资料）：\n'+JSON.stringify(payload);
+            let request = input;
             for (let attempt = 0; attempt < 2; attempt++) {
-                const reqSystem = attempt === 0
-                    ? baseSystem
-                    : (baseSystem + '\n\n【重试修正】原稿包含回忆/过往画面信息，请依 Skill「看得见的演出来」原则，将回忆空间与画面写为 `△（闪切）…` 并把闪回中出镜的人物列入本场 `人物：` 行。');
-                raw = await llm(reqSystem, JSON.stringify(payload), context || '', true);
-                script = cleanText(raw?.script || raw?.adaptedScript || '', 50000);
-                if (!script || script.length < Math.min(20, chunks[i].length)) {
-                    if (attempt === 0) continue;
-                    throw new Error('模型未返回有效的标准剧本，请重试。');
-                }
-                if (attempt === 0 && hasMemoryCues && !/闪切|闪回/u.test(script)) {
+                if (isCancelled?.()) throw new Error('已停止拆解。');
+                const raw = await llm(system, request, '', true);
+                const script = scriptFromResponse(raw,epNum);
+                const removed = raw?.removed || raw?.droppedText;
+                try {
+                    if (typeof script!=='string' || !script.trim() || script.length>50000) throw new Error('请按合同输出完整有效的剧本。');
+                    if (novel) {
+                        const formatted = normalizeEpisodeHeadingNumbers(script,epNum);
+                        const {ok,issues} = checkDramaStudioStandardScript(formatted);
+                        if (!ok) throw new Error('剧本格式错误：'+issues.slice(0,5).map(row=>row.text.slice(0,30)+' '+row.reason).join('；'));
+                        scriptParts.push(formatted);
+                        droppedAll.push(...normalizeDropped(removed));
+                    } else {
+                        const checked = checkNormalizedEpisode({source:chunks[i],script,removed,episodeNumber:epNum});
+                        scriptParts.push(checked.script);
+                        droppedAll.push(...checked.droppedText);
+                        questions.push(...checked.questions);
+                    }
+                } catch (error) {
+                    if (attempt || !engine.core?.repairRequest) throw error;
+                    request = engine.core.repairRequest(input,JSON.stringify(raw),error.message);
                     continue;
                 }
+                if (!summary && raw?.summary) summary = cleanText(raw.summary,240);
+                if (Array.isArray(raw?.questions)) questions.push(...raw.questions.filter(q=>typeof q==='string'));
+                adaptedVoiceoversAll.push(...normalizeAdaptedVoiceovers(raw?.adaptedVoiceovers));
                 break;
             }
-            scriptParts.push(script);
-            if (!summary && raw?.summary) summary = cleanText(raw.summary, 240);
-            droppedAll.push(...normalizeDropped(raw?.droppedText || raw?.removed));
-            adaptedVoiceoversAll.push(...normalizeAdaptedVoiceovers(raw?.adaptedVoiceovers));
         }
 
+        let finalScript = normalizeEpisodeHeadingNumbers(scriptParts.join('\n\n').trim(), epNum);
+        let paced = false;
+        // AIFISHER 2-pass novel adaptation: automatically run `tighten` when enabled for novel episodes
+        if (kind === '小说' && ctx.enableTighten === true && !isCancelled?.()) {
+            const tightened = await tightenEpisodeScript({
+                script: finalScript,
+                novelText: rawSource,
+                previousScript: crossBatch.previousScriptTail || '',
+                episode,
+                project,
+                epNum,
+                settings,
+                context,
+                llm,
+                message,
+                isCancelled,
+            });
+            if (tightened?.paced && tightened.script) {
+                finalScript = tightened.script;
+                paced = true;
+            }
+        }
         return {
-            script: scriptParts.join('\n\n').trim(),
+            script: finalScript,
+            paced,
             summary,
             droppedText: droppedAll,
             adaptedVoiceovers: adaptedVoiceoversAll,
+            questions:[...new Set(questions)],
             originalSource: rawSource,
             hash,
             reused: false,
         };
     }
 
-    if (typeof engine.loadPrompt !== 'function') {
-        engine.loadPrompt = async function loadPrompt(fileName) {
-            if (typeof engine.promptLoader === 'function') {
-                return String(await engine.promptLoader(fileName) || '').trim();
-            }
-            const resp = await fetch('/static/drama-prompts/' + encodeURIComponent(fileName) + '?t=' + Date.now(), { cache: 'no-store' });
-            if (!resp.ok) throw new Error('无法读取外置提示词文件：' + fileName + '（HTTP ' + resp.status + '）');
-            return String(await resp.text() || '').trim();
-        };
-    }
     engine.cleanText = cleanText;
     engine.script = {
         scriptHash,
         splitIntoChunks,
+        resolveEpisodeNumber,
+        parseSceneHeading,
+        normalizeEpisodeHeadingNumbers,
+        parseScriptLines,
+        extractScriptHeadings,
+        extractFlashbackLocations,
+        stripDramaStudioSourceNoise,
+        checkDramaStudioStandardScript,
+        checkNormalizedEpisode,
+        collectKnownPlaces,
+        collectCharacterNotes,
         buildCrossBatchContext,
+        tightenEpisodeScript,
         adaptEpisodeScript,
     };
 })();

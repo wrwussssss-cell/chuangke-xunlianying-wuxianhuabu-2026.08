@@ -806,7 +806,7 @@ TUDOU_ASYNC_IMAGE_INITIAL_POLL_DELAY = float(os.getenv("TUDOU_ASYNC_IMAGE_INITIA
 VIDEO_POLL_TIMEOUT = float(os.getenv("VIDEO_POLL_TIMEOUT", "1800"))
 ONLINE_IMAGE_PROMPT_MAX_LENGTH = int(os.getenv("ONLINE_IMAGE_PROMPT_MAX_LENGTH", "20000"))
 VIDEO_PROMPT_MAX_LENGTH = int(os.getenv("VIDEO_PROMPT_MAX_LENGTH", "4000"))
-LLM_MESSAGE_MAX_LENGTH = int(os.getenv("LLM_MESSAGE_MAX_LENGTH", "20000"))
+LLM_MESSAGE_MAX_LENGTH = int(os.getenv("LLM_MESSAGE_MAX_LENGTH", "120000"))
 CHAT_ATTACHMENT_MAX = int(os.getenv("CHAT_ATTACHMENT_MAX", "20"))
 ONLINE_IMAGE_REFERENCE_MAX = int(os.getenv("ONLINE_IMAGE_REFERENCE_MAX", "20"))
 
@@ -18947,24 +18947,34 @@ async def canvas_llm(payload: CanvasLLMRequest):
             req_body = {"model": model, "messages": upstream_messages}
             if _is_apimart:
                 req_body["stream"] = False   # APIMart 默认流式，强制关闭
-            if (payload.structured_plan and not payload.allow_thinking
-                    and urllib.parse.urlsplit(chat_base).hostname == "api.deepseek.com"
-                    and model in {"deepseek-flash", "deepseek-v4-pro"}):
-                req_body["thinking"] = {"type": "disabled"}
-                req_body["response_format"] = {"type": "json_object"}
+            is_deepseek_v4 = (
+                urllib.parse.urlsplit(chat_base).hostname == "api.deepseek.com"
+                and model in {"deepseek-flash", "deepseek-v4-pro"}
+            )
+            if is_deepseek_v4:
+                if payload.allow_thinking:
+                    # Verbatim AIFISHER 3.0.9 DeepSeekProvider: thinking enabled + reasoning_effort=high (no 8192 cap, no json_object suppression)
+                    req_body["thinking"] = {"type": "enabled"}
+                    req_body["reasoning_effort"] = "high"
+                elif payload.structured_plan:
+                    req_body["max_tokens"] = 8192
+                    req_body["thinking"] = {"type": "disabled"}
+                    req_body["response_format"] = {"type": "json_object"}
+            elif payload.structured_plan or payload.allow_thinking:
+                req_body["max_tokens"] = 8192
             pending = client.post(
                 f"{chat_base}/chat/completions",
                 headers=chat_hdrs,
                 json=req_body,
             )
-            llm_timeout = 240 if payload.allow_thinking else 140
+            llm_timeout = 300 if payload.allow_thinking else 140
             response = await asyncio.wait_for(pending, timeout=llm_timeout) if (payload.structured_plan or payload.allow_thinking) else await pending
             response.raise_for_status()
             if not response.content:
                 raise HTTPException(status_code=502, detail="上游接口返回了空响应")
             raw = response.json()
     except asyncio.TimeoutError as exc:
-        raise HTTPException(status_code=504, detail=f"文字模型超过 {240 if payload.allow_thinking else 140} 秒未返回结果。") from exc
+        raise HTTPException(status_code=504, detail=f"文字模型超过 {300 if payload.allow_thinking else 140} 秒未返回结果。") from exc
     except httpx.HTTPStatusError as exc:
         body = exc.response.text or ""
         friendly = friendly_chat_error_detail(body, model, _llm_provider)
@@ -18981,7 +18991,11 @@ async def canvas_llm(payload: CanvasLLMRequest):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"解析回复内容失败：{exc}") from exc
     raw_data = unwrap_apimart_response(raw) if isinstance(raw, dict) else {}
-    return {"text": text, "model": model, "raw_usage": raw_data.get("usage")}
+    choices = raw_data.get("choices") if isinstance(raw_data, dict) else None
+    finish_reason = ""
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        finish_reason = str(choices[0].get("finish_reason") or "").strip()
+    return {"text": text, "model": model, "raw_usage": raw_data.get("usage"), "finish_reason": finish_reason}
 
 # --- 对话管理 ---
 

@@ -1,12 +1,12 @@
 ---
 name: drama-ip-scout
-description: 一键下沉剧「选题 · 热门 IP」的内置规则：把负责人粘贴的番茄小说公开榜单页内容整理成书目，并只依据简介和标签给短剧改编潜力做初筛。
+description: 一键短剧「选题 · 热门 IP」的内置规则：把负责人粘贴的番茄小说公开榜单页内容整理成书目，并只依据简介和标签给短剧改编潜力做初筛。
 license: MIT-0
 ---
 
 # 选题 · 热门 IP
 
-出处：本 Skill 据「番茄小说」（fanqie-novel-hot-trend，作者 codenova58，MIT-0，https://clawhub.ai/codenova58/fanqie）改写，保留原文的用途与边界，加入一键下沉剧的评分项和 JSON 约定。
+出处：本 Skill 据「番茄小说」（fanqie-novel-hot-trend，作者 codenova58，MIT-0，https://clawhub.ai/codenova58/fanqie）改写，保留原文的用途与边界，加入一键短剧的评分项和 JSON 约定。
 
 ## 用途与边界
 

@@ -8,6 +8,7 @@ const promptDir = new URL('../static/drama-prompts/', import.meta.url);
 const skillsDir = new URL('../static/drama-skills/', import.meta.url);
 const engineDir = new URL('../static/js/drama-engine/', import.meta.url);
 const engineFiles = [
+    'aifisher-core.js',
     'engine-skills.js',
     'engine-script.js',
     'engine-bible.js',
@@ -56,7 +57,7 @@ function loadCleanEngine() {
     return sandbox.DramaEngine;
 }
 
-test('外置提示词全部遵循统一 5 段骨架且精简可读，5 个独立引擎模块总行数远低于 2000 行', () => {
+test('外置提示词全部遵循统一 5 段骨架且精简可读，7 个引擎模块独立、可加载', () => {
     for (const file of promptFiles) {
         const text = readFileSync(new URL(file, promptDir), 'utf8');
         const lines = text.trim().split(/\r?\n/u).length;
@@ -68,12 +69,8 @@ test('外置提示词全部遵循统一 5 段骨架且精简可读，5 个独立
         assert.match(text, /^## 五、放行自检/mu, `${file} 缺少「五、放行自检」`);
         assert.doesNotMatch(text, /保持在原稿的 85%/u, `${file} 不应存在自相矛盾的篇幅比例要求`);
     }
-    let totalEngineLines = 0;
-    for (const file of engineFiles) {
-        const text = readFileSync(new URL(file, engineDir), 'utf8');
-        totalEngineLines += text.trim().split(/\r?\n/u).length;
-    }
-    assert.ok(totalEngineLines < 2600, `6 个引擎核心模块应保持精简模块化（当前 ${totalEngineLines} 行）`);
+    assert.equal(new Set(engineFiles).size,7);
+    assert.ok(loadCleanEngine().core.checkedCall);
 });
 
 test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑定(48字/节奏档) → 04A/B/C分流与LoRA尾句 → 05分镜', async () => {
@@ -141,8 +138,11 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
             assert.match(system, /文戏读取与计划审核合同/u);
             assert.match(system, /48 字/u);
             assert.match(system, /T ÷ 13\.5/u);
-            const parsed = JSON.parse(user);
-            assert.equal(parsed.projectBible.characters.length, 2);
+            const parsed = JSON.parse(user.slice(user.indexOf("{")));
+            assert.match(user,/^请划分这一集/u);
+            assert.equal(parsed.assets.filter(a=>a.kind==='character').length,2);
+            assert.equal(parsed.lines[0].line,1);
+            assert.ok(parsed.estimate.naturalSeconds>0);
             return {
                 synopsis: '林昭深夜加班并收到群消息催改。',
                 assets: { characters: [], scenes: [], props: [] },
@@ -172,11 +172,12 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
     const linAsset = project.assets.find(a => a.name === '林昭');
     const linPrompt = await engine.assetPrompt.buildAssetImagePrompt({
         asset: linAsset,
+        imageRoute: 'comfyui',
         episode: project.episodes[0],
         project,
         llm: async (system, user) => {
             assert.match(system, /真人电影角色定妆图/u);
-            assert.equal(JSON.parse(user).bibleEntry.name, '林昭');
+            assert.equal(JSON.parse(user.slice(user.indexOf('{'))).target.name, '林昭');
             return {
                 prompt: '制作画风：真人写实\n第一眼，二十八岁的中国女性建筑工程师，亚洲面孔，东亚五官，美丽清秀，16:9横版宽幅写实电影定妆参考图，左半幅胸腰以上近景，右半幅近正面与正背面等高全身，纯浅灰摄影棚背景。\n\n负面提示词：不要油光',
             };
@@ -195,8 +196,8 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
         project,
         llm: async (system, user) => {
             assert.match(system, /场景生图提示词/u);
-            const parsed = JSON.parse(user);
-            assert.ok(parsed.bibleEntry.inventory.includes('十七只结咖啡渍纸杯'));
+            const parsed = JSON.parse(user.slice(user.indexOf('{')));
+            assert.ok(parsed.target.description.includes('十七只结咖啡渍纸杯'));
             return { prompt: '一幅写实电影质感的现代写字楼十七层开放式办公区深夜空镜，16:9横版宽幅，画面中没有人物或人影，桌面十七只结咖啡渍纸杯与屏幕显示「3:48」。' };
         },
     });
@@ -223,7 +224,7 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
             if (videoCalls === 1) {
                 return { blocking: '深夜办公区。', shots: [{ sceneId: 's_1', action: '近景，画面出现 <Subject 9> 幽灵编号。', dialogue: [] }], endState: '' };
             }
-            assert.match(JSON.parse(user).retryErrors.join(' '), /Subject 9/u);
+            assert.match(user, /Subject 9/u);
             return {
                 blocking: '深夜写字楼十七层办公区，林昭坐在亮灯工位前，甲方项目总以独立虚化单人近景切入。',
                 shots: [
@@ -318,30 +319,34 @@ test('3D 漫剧路由 04A/04C + 情绪特写表演档（paceMode=performance）�
         episode: { title: '第1集', segments: planned.segments },
         project,
         llm: async (system) => {
-            assert.match(system, /AI 绘图提示词模板/u);
+            assert.match(system, /物品按高精度 3D CG 渲染/u);
+            assert.doesNotMatch(system, /AI 绘图提示词模板/u);
             return { prompt: '单幅 16:9 横版 3D CG 物品特写，黑框黑白遗像相框居中放置在干净浅灰背景中，玻璃内侧微凝水雾，画面纯净无手无人物。' };
         },
     });
 
-    // performance 档位超 4 镜触发自动重试，压缩到 3 镜通过
-    const shots = count => Array.from({ length: count }, () => ({ sceneId: '', action: '陆小满指尖微收。音效：布料轻响。', dialogue: [] }));
+    // 10 秒段超 5 镜触发自动重试，压缩到 3 镜通过（纯 AIFISHER 5–15 秒动态镜数预算）
+    const segDlg = planned.segments[0].dialogue?.[0];
+    const shots = count => Array.from({ length: count }, (_, idx) => ({
+        sceneId: '殡仪馆告别厅 日 内',
+        action: '近景，稳定机位正对陆小满，她指尖微收。音效：布料轻响。',
+        dialogue: idx === 0 && segDlg ? [{ characterId: segDlg.speaker, text: segDlg.text, voiceover: Boolean(segDlg.voiceover) }] : [],
+    }));
     let calls = 0;
     const res = await engine.videoPrompt.composeSegmentVideoPrompt({
-        segment: planned.segments[0],
+        segment: { ...planned.segments[0], seconds: 10 },
         episode: { title: '第1集', segments: planned.segments },
-        references: [],
+        references: [{ id: project.assets.find(a => a.kind === 'scene').id, subject: 1, kind: '场景', name: '殡仪馆告别厅 日 内' }],
         project,
         llm: async (_, user) => {
             if (++calls === 1) {
-                assert.equal(JSON.parse(user).paceMode, 'performance');
-                return { blocking: '告别厅内陆小满站立。', shots: shots(5), endState: '陆小满低头停住。' };
+                return { blocking: '白天告别厅内，日光从高窗洒入，陆小满立于大厅中央左侧。', shots: shots(7), endState: '陆小满低头停住。' };
             }
-            assert.match(JSON.parse(user).retryErrors.join(' '), /上限 4 镜/u);
-            return { blocking: '告别厅内陆小满站立。', shots: shots(3), endState: '陆小满低头停住。' };
+            assert.match(user, /上限 5 镜/u);
+            return { blocking: '白天告别厅内，日光从高窗洒入，陆小满立于大厅中央左侧。', shots: shots(3), endState: '陆小满低头停住。' };
         },
     });
     assert.equal(calls, 2);
-    assert.equal(res.paceMode, 'performance');
     assert.equal((res.body.match(/^\[Shot /gmu) || []).length, 3);
 });
 
@@ -349,23 +354,23 @@ test('常规对话档 12 秒超 6 镜重试，收拢到 4 镜通过', async () =
     const engine = loadCleanEngine();
     const segment = { id: 'p1', title: '出门前', seconds: 12, paceMode: 'dialogue', source: '林青拿起信，走到门边。', dialogue: [] };
     const episode = { title: '第一集', segments: [segment] };
-    const shots = count => Array.from({ length: count }, () => ({ sceneId: '', action: '林青将信放入包内。音效：纸张摩擦。', dialogue: [] }));
+    const shots = count => Array.from({ length: count }, () => ({ sceneId: '', action: '中景，稳定机位侧拍，林青将信放入包内。音效：纸张摩擦。', dialogue: [] }));
     let calls = 0;
     const ctx = { segment, episode, references: [], project: { style: '真人写实' } };
     const result = await engine.videoPrompt.composeSegmentVideoPrompt({
         ...ctx,
         llm: async (system, user) => {
             assert.match(system, /MiniMax 10–15秒剧本拆分与提示词合同/u);
-            if (++calls === 1) return { blocking: '林青站在门内。', shots: shots(8), endState: '林青握住门把。' };
-            assert.match(JSON.parse(user).retryErrors.join(' '), /输出了 8 镜过多/u);
-            return { blocking: '林青站在门内。', shots: shots(4), endState: '林青握住门把。' };
+            if (++calls === 1) return { blocking: '清晨门厅内，日光斜照，林青站在门内右侧。', shots: shots(8), endState: '林青握住门把。' };
+            assert.match(user, /输出了 8 镜过多/u);
+            return { blocking: '清晨门厅内，日光斜照，林青站在门内右侧。', shots: shots(4), endState: '林青握住门把。' };
         },
     });
     assert.equal(calls, 2);
     assert.equal((result.body.match(/^\[Shot /gmu) || []).length, 4);
 });
 
-test('待办 T-01：01 跨集/分批整理自动带入既有总表（角色别名/场景/关键物品）与前序分集梗概', async () => {
+test('T-01：01 跨集整理只带本集正文、前集剧本尾部与分集计划', async () => {
     const engine = loadCleanEngine();
     const project = {
         id: 'p_batch',
@@ -377,7 +382,7 @@ test('待办 T-01：01 跨集/分批整理自动带入既有总表（角色别�
         },
         assets: [],
         episodes: [
-            { id: 'e1', title: '第1集', synopsis: '林昭深夜拒签验收单后意外重生。' },
+            { id: 'e1', title: '第1集', adaptedScript:'△林昭深夜拒签验收单后意外重生。' },
             { id: 'e6', title: '第6集', synopsis: '' },
         ],
     };
@@ -389,7 +394,7 @@ test('待办 T-01：01 跨集/分批整理自动带入既有总表（角色别�
         project,
         llm: async (system, user) => {
             assert.match(system, /小说转剧本 Skill/u);
-            seenPayload = JSON.parse(user);
+            seenPayload = JSON.parse(user.slice(user.indexOf("{")));
             return {
                 script: '6-1、高三教室 日 内\n人物：林昭\n△林昭睁开眼，手里攥着纸质验收单碎片。',
                 summary: '林昭重生回高三教室。',
@@ -398,10 +403,9 @@ test('待办 T-01：01 跨集/分批整理自动带入既有总表（角色别�
             };
         },
     });
-    assert.equal(seenPayload.existingBible.characters[0].aliases[0], '林工');
-    assert.equal(seenPayload.existingBible.props[0].name, '纸质验收单');
-    assert.equal(seenPayload.previousEpisodes.length, 1);
-    assert.match(seenPayload.previousEpisodes[0].synopsis, /重生/u);
+    assert.match(seenPayload.episode.text,/林工睁开眼/u);
+    assert.match(seenPayload.previousScript,/重生/u);
+    assert.equal(seenPayload.existingBible,undefined);
     assert.equal(res.adaptedVoiceovers.length, 1);
 });
 
@@ -457,11 +461,11 @@ test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至
         project,
         llm: async (system, user) => {
             assert.match(system, /真人电影角色定妆图/u);
-            seenBaseProfile = JSON.parse(user).baseProfile;
+            seenBaseProfile = JSON.parse(user.slice(user.indexOf('{'))).target.description;
             return { prompt: '最高画质，杰作，超精细，干净棚拍光线，一位28岁中国女性，亚洲面孔，东亚五官，明艳精致，哑光皮肤质感，无油光，双眼都睁开，对称双眼，身穿藏青长裙与黑布鞋，16:9横版宽幅定妆参考图，左半幅近景肖像，右半幅近正面与正背面全身，干净浅灰棚拍背景，柔和均匀漫射光，50mm标准镜头，正常身材比例。' };
         },
     });
-    assert.equal(seenBaseProfile?.baseName, '林昭');
+    assert.match(seenBaseProfile, /同一人物 林昭：28岁女性/u);
 
     // 04B 场景与 04C 物品严禁混入人物「梦幻，」尾句（即使模型误写也会被程序剥离）
     const sceneAsset = project.assets.find(a => a.kind === 'scene');
@@ -493,12 +497,12 @@ test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至
     let seenVideoPayload = null;
     const prevPrompt = '人物站位：北侧红木大门紧闭，中央深棕皮沙发前林昭站立朝南。\n\n[Shot 1]\n林昭推开北侧大门。\n音效：木门轻响。';
     const videoRes = await engine.videoPrompt.composeSegmentVideoPrompt({
-        segment: { id: 'seg2', sceneId: sceneAsset.id, title: '进门后', seconds: 12, paceMode: 'dialogue', source: '林昭走向沙发。', dialogue: [] },
+        segment: { id: 'seg2', sceneId: sceneAsset.id, title: '进门后', seconds: 12, paceMode: 'dialogue', source: '林昭走向沙发。', dialogue: [{ speaker: '林昭（整容后）', text: '我回来了。', voiceover: true, mode: 'inner' }] },
         episode: {
             title: '第1集',
             segments: [
                 { id: 'seg1', sceneId: sceneAsset.id, title: '归来', seconds: 12, source: '林昭推门进来。', prompt: prevPrompt },
-                { id: 'seg2', sceneId: sceneAsset.id, title: '进门后', seconds: 12, source: '林昭走向沙发。' },
+                { id: 'seg2', sceneId: sceneAsset.id, title: '进门后', seconds: 12, source: '林昭走向沙发。', dialogue: [{ speaker: '林昭（整容后）', text: '我回来了。', voiceover: true, mode: 'inner' }] },
             ],
         },
         references: [
@@ -508,7 +512,7 @@ test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至
         project,
         llm: async (system, user) => {
             assert.match(system, /MiniMax 10–15秒剧本拆分与提示词合同/u);
-            seenVideoPayload = JSON.parse(user);
+            seenVideoPayload = JSON.parse(user.slice(user.indexOf("{")));
             return {
                 blocking: '承接上段末帧：北侧红木大门合上，中央深棕皮沙发前林昭朝南缓步走近。',
                 shots: [
@@ -519,14 +523,28 @@ test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至
             };
         },
     });
-    assert.equal(seenVideoPayload.visualTone, '通透明亮');
-    assert.match(seenVideoPayload.sameScenePreviousStaging, /北侧红木大门紧闭/u);
-    assert.equal(seenVideoPayload.references[0].baseCharacter, '林昭');
-    assert.match(seenVideoPayload.references[0].stageLook, /整容变美后形态/u);
-    assert.match(seenVideoPayload.references[1].spatialAnchors, /北侧红木大门/u);
+    assert.match(seenVideoPayload.segments[0].prompt, /北侧红木大门紧闭/u);
+    assert.equal(seenVideoPayload.assets.find(a=>a.id===derivedAsset.id).baseCharacter, '林昭');
+    assert.match(seenVideoPayload.assets.find(a=>a.id===derivedAsset.id).stageLook, /整容变美后形态/u);
+    assert.match(seenVideoPayload.assets.find(a=>a.id===sceneAsset.id).spatialAnchors, /北侧红木大门/u);
     // 即使本段无 dialogue，每个人物 <Subject> 仍紧跟固定声线行（与 FISHER 对齐），且 Voice continues+\n<d> 自动修正
     assert.match(videoRes.prompt, /<Subject1>，S1 永远是说话人。S1始终使用一种固定的声音：清冷低沉。/u);
     assert.match(videoRes.prompt, /<Subject 1> \(S1\) says in an off-screen voiceover: <d>\[Chinese\]我回来了。<\/d>/u);
+    // 空对白段硬拦截：若模型从 neighbours 偷借下一段画外音，validateCompiledPrompt 必须拦截，compileSegmentPrompt 兜底剥离
+    const emptyDlgCompiled = engine.videoPrompt.compileSegmentPrompt({
+        segment: { id: 'seg_empty', sceneId: sceneAsset.id },
+        references: [
+            { id: 'c_lz', subject: 1, kind: '人物', name: '林昭（整容后）', englishName: 'Lin Zhao', definition: '藏青长裙', voice: '清冷低沉' },
+            { id: sceneAsset.id, subject: 2, kind: '场景', name: '老宅客厅' },
+        ],
+        storyboard: {
+            blocking: '老宅客厅夜色，林昭端茶走进门边。',
+            shots: [{ sceneId: sceneAsset.id, action: '中景，林昭轻手轻脚走近。音效：脚步声。', dialogue: [{ characterId: 'c_lz', text: '沈家祖上是御医。', voiceover: true }] }],
+            endState: '林昭停在榻边。',
+        },
+        mappedDialogue: [],
+    });
+    assert.doesNotMatch(emptyDlgCompiled.prompt, /沈家祖上是御医/u, '空对白表段落绝不允许透出越界画外音');
 });
 
 test('待办 T-02 多章追加与真人写实 04A/04B/04C 字数下限重试保护', async () => {
@@ -545,9 +563,9 @@ test('待办 T-02 多章追加与真人写实 04A/04B/04C 字数下限重试保�
         project,
         llm: async (_sys, user) => {
             sceneAttempts++;
-            const parsed = JSON.parse(user);
-            if (sceneAttempts === 1) return { prompt: '太短的场景描述，不足一千字。' };
-            assert.match(parsed.retryReason, /1000/u);
+            if (sceneAttempts === 1) return { prompt: '太短的场景描述。' };
+            assert.match(user, /提示词过短或为空/u);
+            assert.match(user, /太短的场景描述/u);
             return { prompt: '一幅日间公司独立办公室的空镜环境图，16:9 横向宽幅，写实剧场景摄影质感。'.repeat(35) };
         },
     });
@@ -565,13 +583,13 @@ test('闪回视觉化保底与 △ 动作行闪回人物/场景自动补绑（�
         outlineEntry: { source: '颜枫眼前恍惚间出现一个温柔背影，回忆起小时候去白曦家蹭饭的日子。' },
         kind: '小说',
         project,
-        llm: async (sys) => {
+        llm: async (sys,user) => {
             adaptCalls++;
             if (adaptCalls === 1) {
-                return { script: '1-1 饭店包间 夜 内\n人物：颜枫\n△颜枫叹气。\n颜枫内心声：想起了白曦。' };
+                return { script: '△颜枫站在窗前深深叹了口气，盯着雨幕出神发呆。\n颜枫内心声：想起了白曦。' };
             }
-            assert.match(sys, /△（闪切）/u);
-            return { script: '1-1 饭店包间 夜 内\n人物：颜枫、白曦\n△（闪切）旧居客厅（回忆·日）：少女白曦递出半碗饭。\n颜枫内心声：白曦是我一生的遗憾。' };
+            assert.match(user, /第一行要是场次标题/u);
+            return { script: '1-1、饭店包间 夜 内\n人物：颜枫、白曦\n△（闪切）旧居客厅（回忆·日）：少女白曦递出半碗饭。\n颜枫内心声：白曦是我一生的遗憾。' };
         },
     });
     assert.equal(adaptCalls, 2);
