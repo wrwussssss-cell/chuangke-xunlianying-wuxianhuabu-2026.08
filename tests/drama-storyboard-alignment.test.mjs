@@ -53,6 +53,72 @@ const board=(...shots)=>({characterIds:['lead','friend'],sceneId:'room',blocking
 const wrap=storyboard=>({segments:[{id:'now',storyboard}]});
 const userDoc=text=>JSON.parse(text.slice(text.indexOf('{')).split('\n\n你上一版')[0]);
 
+const stages=[
+    {id:'child',kind:'character',name:'徐川（幼年）',characterName:'徐川',aliases:['小徐川'],englishName:'Xu Chuan',voice:'幼年童声，本集无台词'},
+    {id:'adult',kind:'character',name:'徐川',characterName:'徐川',englishName:'Xu Chuan',voice:'沉稳男中音'},
+    {id:'camp',kind:'scene',name:'营地'},
+];
+const selectedStages=ids=>ids.map((id,i)=>{
+    const {aliases,...ref}=stages.find(a=>a.id===id);
+    return {...ref,subject:i+1};
+});
+
+test('共用英文名的不同阶段按准确 ID、全名及唯一别名定位，交换图序不改变说话人',()=>{
+    const vp=createEngineSandbox().videoPrompt;
+    for(const order of [['child','adult'],['adult','child']]){
+        const refs=selectedStages(order);
+        const mapped=vp.mapDialogueToSubjects([
+            {speaker:'徐川',mode:'inner'}, {speaker:'小徐川'}, {speaker:'徐川(幼年)'},
+            {characterId:'child',speaker:'徐川'}, {speaker:'Xu Chuan'},
+        ],refs,stages);
+        assert.deepEqual(mapped.map(d=>d.characterId),['adult','child','child','child','']);
+        assert.equal(mapped[0].subject,order.indexOf('adult')+1);
+    }
+    const child=selectedStages(['child']);
+    const [voice,spoken]=vp.mapDialogueToSubjects([{speaker:'徐川',mode:'inner'},{speaker:'徐川'}],child,stages);
+    assert.equal(voice.characterId,'adult');
+    assert.equal(voice.subject,null);
+    assert.equal(spoken.characterId,'child');
+    assert.equal(vp.mapDialogueToSubjects([{speaker:'徐川',mode:'inner'}],child,[stages[0]])[0].characterId,'');
+});
+
+test('回忆里的幼年形象静默，成年心声单独保留。逐镜出镜名单优先，旧稿依据完整称呼，不误挂同名图',async()=>{
+    const vp=createEngineSandbox().videoPrompt;
+    for(const [action,visible] of [['小徐川仰头看星星',undefined],['徐川（幼年）望向营火',undefined],
+        ['Xu Chuan仰头看星星',['child']],['徐川在远处',['child']],['徐川的脚步传来',[]]]){
+        const ctx=setup(async()=>wrap({
+            sceneId:'camp',characterIds:['child','adult'],blocking:'山崖下的营地。',endState:'星辰闪烁。',
+            shots:[{...shot(action,[line('adult','那年我还很小。',true)]),visibleCharacterIds:visible}],
+        }),[{speaker:'徐川',mode:'inner',text:'那年我还很小。'}]);
+        ctx.project.assets=stages;
+        ctx.references=selectedStages(['child','camp']);
+        ctx.segment.assets=['child','camp'];
+        ctx.segment.sceneId='camp';
+        ctx.segment.source='△'+action+'。\n徐川内心声：那年我还很小。';
+        const r=await vp.composeSegmentVideoPrompt(ctx);
+        const visual=Array.from(r.compiledRefs).filter(a=>!a.voiceOnlyInSegment).map(a=>a.id);
+        assert.deepEqual(visual,visible?.length===0?['camp']:['child','camp']);
+        assert.equal(r.compiledRefs.find(a=>a.id==='adult').voiceOnlyInSegment,true);
+        assert.match(r.prompt,/沉稳男中音/);
+        assert.doesNotMatch(r.prompt,/幼年童声|本集无台词/);
+        assert.equal(r.prompt.match(/始终使用一种固定的声音/g)?.length,1);
+    }
+});
+
+test('两种造型分别出镜，只有实际发声者声明声线，画外标记不吞掉回到现实的出镜',()=>{
+    const vp=createEngineSandbox().videoPrompt;
+    const references=selectedStages(['child','adult','camp']);
+    const mappedDialogue=vp.mapDialogueToSubjects([{speaker:'徐川',text:'我记住了。',voiceover:true}],references,stages);
+    const result=vp.compileSegmentPrompt({segment:{sceneId:'camp'},references,mappedDialogue,projectAssets:stages,
+        storyboard:{voiceOnlyCharacterIds:['adult'],shots:[
+            {...shot('徐川收起背包',[line('adult','我记住了。',true)]),visibleCharacterIds:['child']},
+            {...shot('回到此刻，徐川离开营地'),visibleCharacterIds:['adult']},
+        ]}});
+    assert.deepEqual(Array.from(result.compiledRefs,a=>a.id),['child','adult','camp']);
+    assert.match(result.prompt,/<Subject2>，S2 永远是说话人/);
+    assert.doesNotMatch(result.prompt,/幼年童声|本集无台词|该人物始终不出镜/);
+});
+
 test('reboard 按段发送声源、前后文和原句，拆句保留内心声且补全漏字',async()=>{
     const eng=createEngineSandbox();
     const ctx=setup(async(sys,input)=>{
@@ -530,7 +596,7 @@ test('同场有编号的临时说话人跨段沿用声线，换场、改名、�
     }
 });
 
-test('与场地无关的取景、遮挡和持物疑点给审镜，原稿保留且不污染提示词',async()=>{
+test('取景、遮挡和表演交给审镜复核，不按动作关键词自动裁定或改写',async()=>{
     const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
     for(const fix of [false,true]){
         let inspected=false;
@@ -538,9 +604,9 @@ test('与场地无关的取景、遮挡和持物疑点给审镜，原稿保留�
             if(sys===R.CAMERA_PLAN) return {segments:[{id:'now',plan:['看见展厅来客。']}]};
             if(sys===R.CAMERA_REVIEW){
                 inspected=true;
-                const checks=userDoc(input).segments[0].checks;
-                assert.equal(checks.length,fix?0:3);
-                return {segments:[{id:'now',changes:[]}]};
+                const row=userDoc(input).segments[0];
+                assert.equal(row.storyboard.shots.length,3);
+                return {segments:[{id:'now',changes:[],questions:fix?[]:['需核对视线方向。']}]};
             }
             return wrap(board(
                 shot('特写，只拍鞋尖。她从后台冲出，'+(fix?'镜头拉远跟拍，':'')+'跑过整个舞台。',[line('lead',dialogue[0].text,true)]),
@@ -550,8 +616,76 @@ test('与场地无关的取景、遮挡和持物疑点给审镜，原稿保留�
         });
         const r=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
         assert.ok(inspected);
-        assert.equal(r.checks.length,fix?0:3);
+        assert.equal(r.checks.length,0);
+        assert.equal(r.questions.includes('需核对视线方向。'),!fix);
         assert.match(r.prompt,/整个舞台/);
         assert.doesNotMatch(r.prompt,/限定了近景|核对视线|取消额外接触/);
+    }
+});
+
+test('定向修改同样经过预案、编排、审镜，站位和末镜同步更新，临时声音保持原镜动作顺序', async()=>{
+    const eng=createEngineSandbox(), R=eng.skills.RUNTIME_RULES;
+    const calls=[];
+    const ctx=setup(async(system,input)=>{
+        const data=userDoc(input);
+        if(system===R.CAMERA_PLAN){
+            calls.push(data.segments[0]);
+            return {segments:[{id:'now',plan:['等通知后入场。']}]};
+        }
+        if(system===R.CAMERA_REVIEW){
+            calls.push(data.segments[0]);
+            return {segments:[{id:'now',characterIds:['lead','friend'],blocking:'小晴在入口，阿宁在她身后。',endState:'小晴进入展厅，阿宁跟在身后。',
+                changes:[{shot:2,action:'全景，小晴进入展厅，阿宁跟上。音效：脚步。'}]}]};
+        }
+        calls.push(data);
+        return wrap(board(shot('小晴侧耳。管理员（声源在画外，男声）：“可以入场。”小晴闻声抬眼',[line('lead','到了。',true)]),
+            shot('小晴在门口停下')));
+    },[{speaker:'管理员',text:'可以入场。'},{speaker:'小晴',text:'到了。',mode:'voiceover'}]);
+    ctx.segment.source='管理员：可以入场。\n小晴内心声：到了。';
+    ctx.segment.prompt='本次参考旧稿';
+    ctx.episode.segments[2].storyboardData=board(shot('两人并肩。'));
+    const result=await eng.videoPrompt.reviseDramaTarget({...ctx,target:ctx.segment,targetKind:'segment',
+        cameraDirection:true,instruction:'保持入场顺序'});
+    assert.equal(calls.length,3);
+    const [plan,main,review]=calls;
+    assert.equal(plan.referencePrompt,'本次参考旧稿');
+    assert.equal(plan.instruction,'保持入场顺序');
+    assert.equal(plan.dialogue[0].speakerName,'小晴');
+    assert.equal(plan.dialogue[0].voiceover,true);
+    assert.equal(plan.soundLines[0].text,'可以入场。');
+    assert.match(plan.neighbours.next.firstShot,/并肩/);
+    assert.deepEqual(main.cameraPlan[0].plan,review.plan);
+    assert.equal(review.originalSourceText,ctx.segment.source);
+    assert.deepEqual(plan.soundLines,review.soundLines);
+    assert.equal(result.kind,'segment');
+    assert.match(result.prompt,/人物站位：小晴在入口/);
+    assert.match(result.prompt,/侧耳。管理员（[^）]+）：“可以入场。”小晴闻声抬眼。音效：风声/);
+    assert.equal(result.endState,'小晴进入展厅，阿宁跟在身后。');
+    assert.equal(result.storyboard.endState,result.endState);
+    assert.match(result.prompt,/阿宁跟上。音效：脚步/);
+});
+
+test('审镜允许切换已绑定的异地场景，不能越过本段引用或改动声源',async()=>{
+    for(const sceneId of ['yard','other','lead']){
+        const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
+        const ctx=setup(async(system,input)=>{
+            if(system===R.CAMERA_PLAN) return {segments:[{id:'now',plan:['切到院中。']} ]};
+            if(system===R.CAMERA_REVIEW) return {segments:[{id:'now',changes:[
+                {shot:2,action:'全景，阿宁抬头。音效：风声。',sceneId}]}]};
+            return wrap(board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('阿宁转头',[line('friend','真的？')])));
+        });
+        const yard={id:'yard',name:'庭院',kind:'scene'};
+        ctx.project.assets=[...assets,yard,{id:'other',name:'花园',kind:'scene'}];
+        ctx.references=[...references,{...yard,subject:4}];
+        ctx.segment.assets.push('yard');
+        const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        if(sceneId==='yard'){
+            assert.match(result.prompt,/画面切到<Subject 4>庭院场景/);
+            assert.match(result.prompt,/阿宁抬头/);
+            assert.deepEqual(Array.from(result.syncedAssetIds),['lead','friend','room','yard']);
+        } else {
+            assert.match(result.questions.join(''),/资产/);
+            assert.match(result.prompt,/阿宁转头/);
+        }
     }
 });

@@ -48,7 +48,7 @@ function harness(segments,options={}){
         llm=model || (async()=>{throw new Error('离线测试不调用模型');});
         return {writePrompt,reviseActiveSegment,withAsset,withSegment,segmentReferenceBindings,restoreVersionPrompt,
             rewriteSegmentStructure,runPipelinedVideos,runFullAutoPromptsOnly,healWipedPromptsFromAdoptedOutput,
-            promptWorkPending,slimProjectForLocalCache,
+            promptWorkPending,slimProjectForLocalCache,episodeBoundAssets,phoneOnlyInEpisode,checkCharacterLooks,
             edit:()=>{promptEditing=activeSegment;saveSegmentPrompt();},
             pause:()=>{pauseBatch=true;autoWorking=true;},
             leave:()=>{project={...project,id:'another'};},
@@ -198,7 +198,7 @@ function draft({segment}){
         storyboard:{endState:'初稿末帧'+segment.id,shots:[{action:'起身'}]}};
 }
 
-test('仅提示词按待写段分组 8 + 2，普通段不登记，下一批接收上一批复核后的末帧',async()=>{
+test('仅提示词跳过已有稿，逐段审完再读回落点，普通段不增加审核',async()=>{
     const events=[],progress=[];
     const segments=[part('0',{prompt:'已有稿件'}),...Array.from({length:10},(_,i)=>part(String(i+1)))];
     const h=harness(segments,{
@@ -227,7 +227,9 @@ test('仅提示词按待写段分组 8 + 2，普通段不登记，下一批接�
     });
     const issues=await h.runFullAutoPromptsOnly('ep','本集',detail=>progress.push(detail));
     assert.equal(issues.length,0);
-    assert.deepEqual(events,['建8','写1','写2','写3','写4','写5','写6','写7','写8','审7','建2','写9','写10','审2']);
+    assert.deepEqual(events,Array.from({length:10},(_,i)=>['建1','写'+(i+1),...(i===2?[]:['审1'])]).flat());
+    assert.equal(h.calls[2].episode.segments[2].endState,'修订末帧2');
+    assert.equal(h.calls[2].episode.segments[2].storyboardData.shots[0].action,'站定');
     const saved=h.ep().segments;
     assert.equal(saved[0].prompt,'已有稿件');
     assert.equal(saved[1].prompt,'初稿1');
@@ -236,7 +238,7 @@ test('仅提示词按待写段分组 8 + 2，普通段不登记，下一批接�
     assert.deepEqual([...saved[2].storyboardData.checks],['修订待查']);
     assert.equal(saved[2].prompt,'修订2');
     assert.equal(h.calls[8].episode.segments[8].endState,'修订末帧8');
-    assert.equal(progress.filter(s=>s.includes('导演核对')).length,2);
+    assert.equal(progress.filter(s=>s.includes('导演核对')).length,9);
     assert.equal(h.videos.length,0);
 });
 
@@ -275,7 +277,7 @@ test('批次中止不再调度下一段和审核，审核失败保留首稿并�
         })});
         const issues=await h.runFullAutoPromptsOnly('ep','本集',()=>{});
         assert.equal(flushed,event==='失败'?1:0);
-        assert.equal(h.calls.length,event==='失败'?2:1);
+        assert.equal(h.calls.length,1);
         assert.equal(issues.length,event==='失败'?1:0);
         if(issues.length) assert.equal(issues[0].location.currentSegmentId,'1');
         assert.equal(h.seg().prompt,'初稿1');
@@ -307,12 +309,12 @@ function offlineCameraModel(events,review){
     };
 }
 const chat={source:'△群聊文字：车到了。'};
-test('工作台与实际导演引擎联调，群聊共用计划和审核，普通段不增加请求',async()=>{
+test('工作台与实际导演引擎联调，群聊逐段完成审核，普通段不增加请求',async()=>{
     const events=[];
     const h=harness([part('1',chat),part('2'),part('3',chat)],{model:offlineCameraModel(events)});
     const issues=await h.runFullAutoPromptsOnly('ep','本集',()=>{});
     assert.deepEqual(Array.from(issues,i=>i.error.message),[]);
-    assert.deepEqual(events,['计划1,3','编排1有计划','编排2','编排3有计划','审核1,3']);
+    assert.deepEqual(events,['计划1','编排1有计划','审核1','编排2','计划3','编排3有计划','审核3']);
     assert.match(h.seg().prompt,/列车停稳/u);
     assert.doesNotMatch(h.seg().prompt,/核对列车位置/u);
     assert.deepEqual([...h.seg().storyboardData.checks],['核对列车位置']);
@@ -329,10 +331,12 @@ test('审核中暂停，序列化后重启只恢复审核。无改动也清除�
         return {segments:data.segments.map(s=>({id:s.id,changes:[]}))};
     })});
     await h.runFullAutoPromptsOnly('ep','本集',()=>{});
-    assert.deepEqual(events,['计划1,2','编排1有计划','编排2有计划','审核1,2']);
+    assert.deepEqual(events,['计划1','编排1有计划','审核1']);
     assert.ok(h.ep().segments.every(h.promptWorkPending));
     const initial=JSON.parse(JSON.stringify(h.slimProjectForLocalCache(h.project())));
-    for(const s of initial.episodes[0].segments){
+    assert.ok(!initial.episodes[0].segments[1].cameraReviewPending);
+    assert.ok(!initial.episodes[0].segments[1].prompt);
+    for(const s of initial.episodes[0].segments.slice(0,1)){
         assert.equal(s.cameraReviewPending.plan.id,s.id);
         assert.equal(s.cameraReviewPending.compiledRefs[0].id,'s');
         assert.equal(s.storyboardData.shots.length,4);
@@ -345,7 +349,7 @@ test('审核中暂停，序列化后重启只恢复审核。无改动也清除�
         const issues=await k.runFullAutoPromptsOnly('ep','本集',()=>{});
         assert.deepEqual(Array.from(issues,e=>e.error.message),[]);
     }
-    assert.deepEqual(events,['审核1,2']);
+    assert.deepEqual(events,['审核1','计划2','编排2有计划','审核2']);
     assert.equal(k.seg().prompt,h.seg().prompt);
     assert.equal(k.seg().cameraReviewPending,undefined);
     assert.ok(!k.ep().segments.some(k.promptWorkPending));
@@ -385,4 +389,36 @@ test('本段编排疑问随分镜保存，重写替换，手改后清除',async(
     assert.deepEqual([...h.seg().storyboardData.checks],['图文冲突']);
     h.edit();
     assert.equal(h.seg().storyboardData,null);
+});
+
+test('同一说话人仅在出镜段需要图，电话声音不占资产任务和图片编号',()=>{
+    const call={speaker:'林远',text:'明天见。',mode:'phone',phoneOnly:true};
+    const h=harness([part('1',{assets:['p','s'],dialogue:[call]})]);
+    const person={id:'p',kind:'character',name:'林远',versions:[]};
+    h.project().assets.push(person);
+    assert.equal(h.phoneOnlyInEpisode(person,h.ep()),true);
+    assert.deepEqual([...h.episodeBoundAssets().map(a=>a.id)],['s']);
+    assert.deepEqual([...h.segmentReferenceBindings(h.seg()).map(a=>a.id)],['s']);
+    assert.equal(h.vp.mapDialogueToSubjects([call],[],h.project().assets)[0].characterId,'p');
+    for(const patch of [{dialogue:[{...call,remoteCutaway:true}]},
+        {dialogue:[call,{speaker:'林远',mode:'spoken',text:'来了。'}]},
+        {presence:{presentCharacterIds:['p']}},{storyboardData:{shots:[{visibleCharacterIds:['p']}]}}]){
+        const other={...h.seg(),...patch};
+        const ep={segments:[h.seg(),other]};
+        assert.equal(h.phoneOnlyInEpisode(person,ep),false);
+        assert.ok(h.episodeBoundAssets(ep).includes(person));
+    }
+});
+
+test('原文分时演出、实拍分镜分别核对造型，同镜、仅提及及含混的别名不能放行',()=>{
+    const {checkCharacterLooks:check}=harness([part('a')]);
+    const cast=[{id:'a',kind:'character',name:'阿青'},{id:'b',kind:'character',name:'阿青（青年）',characterName:'阿青',aliases:['小阿青']}];
+    const source='△ 小阿青走进车站。\n阿青内心声：我记得。\n△ 阿青转身离开。';
+    const verify=(rows,shots,people=cast)=>check(['a','b'],people,{source:rows,storyboardData:{shots}});
+    assert.doesNotThrow(()=>verify(source));
+    assert.throws(()=>verify(source.split('\n△')[0]),/多个造型/u);
+    assert.throws(()=>verify(source,null,[{...cast[0],aliases:['小阿青']},cast[1]]),/多个造型/u);
+    assert.throws(()=>verify(source,[{visibleCharacterIds:['a','b']}]),/多个造型/u);
+    assert.throws(()=>verify(source,[{visibleCharacterIds:['b']}]),/多个造型/u);
+    assert.doesNotThrow(()=>verify('',[{visibleCharacterIds:['b']},{visibleCharacterIds:['a']}]));
 });

@@ -25,6 +25,90 @@ const face = {
 };
 const look = '黑色长发轻拢耳后，脸颊细长，深棕瞳，浅灰棉衬衫，藏青亚麻长裤，黑色皮鞋，左耳铜发卡。'.repeat(5);
 
+test('跨集同名人物换装、同地昼夜共用别名时独立入库和绑定，回读保留各自的卡片与版本',async()=>{
+    const {engine:{bible,plan}} = load();
+    const raw = {characters:[
+        {name:'江雨（通勤）',aliases:['江雨'],baseCharacter:'江雨',appearance:'灰色外套'},
+        {name:'江雨（礼服）',aliases:['江雨'],baseCharacter:'江雨',appearance:'蓝色礼服'},
+    ],scenes:[
+        {name:'档案馆（日）',aliases:['档案馆']},
+        {name:'档案馆（夜）',aliases:['档案馆']},
+    ]};
+    const data = bible.mergeBibleIncremental(null,raw,'第一集');
+    let seq=0;
+    const create=spec=>({...spec,id:'asset'+(++seq),versions:[]});
+    const cards=plan.mergeExtractedAssets([],data,create);
+    cards[0].versions.push({id:'first'}); cards[1].versions.push({id:'second'});
+    const saved=JSON.parse(JSON.stringify(cards));
+    const second=bible.mergeBibleIncremental(data,raw,'第二集');
+    const assets=plan.mergeExtractedAssets(saved,second,create);
+    assert.deepEqual(assets.map(a=>a.name),['江雨（通勤）','江雨（礼服）','档案馆（日）','档案馆（夜）']);
+    assert.deepEqual(assets.map(a=>a.id),saved.map(a=>a.id));
+    assert.deepEqual(assets.slice(0,2).map(a=>a.versions[0].id),['first','second']);
+    assert.equal(bible.findBibleEntry({bible:second},assets[1]).appearance,'蓝色礼服');
+    const episode={id:'ep',adaptedScript:'1-1、档案馆 夜 内\n△江雨推开档案馆的门。\n江雨：请开灯。'};
+    let request;
+    const result=await plan.planEpisodeAndAssets({
+        project:{assets},episode,uid:()=> 's',newAsset:create,
+        llm:async(_,text)=>{
+            if (!text.startsWith('{')) return {segments:[{startLine:1,endLine:3,assetIds:['A02','A04']}]};
+            request=JSON.parse(text);
+            return {bindings:[{segmentId:'s',primarySceneId:'asset4',characterIds:['asset2']}]};
+        },
+    });
+    assert.deepEqual(request.segments[0].candidateAssetIds,['asset2','asset4']);
+    assert.deepEqual(request.segments[0].requiredCharacterIds,['asset2']);
+    assert.deepEqual(Array.from(result.segments[0].assets),['asset2','asset4']);
+});
+
+test('同一造型和同一场景可按明确别名合并，不合并共用第三个别名的两人',()=>{
+    const {engine:{bible,plan}}=load();
+    const initial=bible.mergeBibleIncremental(null,{
+        characters:[{name:'顾琳（工作装）',aliases:['小顾']},{name:'秦茜',aliases:['班长兰姐']}],
+        scenes:[{name:'候车厅（夜）',aliases:['车站大厅']}],
+    });
+    const next=bible.mergeBibleIncremental(initial,{
+        characters:[{name:'小顾（工作装）'},{name:'张兰',aliases:['班长兰姐']}],
+        scenes:[{name:'车站大厅（夜）'}],
+    });
+    assert.deepEqual(Array.from(next.characters,c=>c.name),['顾琳（工作装）','秦茜','张兰']);
+    assert.deepEqual(Array.from(next.scenes,s=>s.name),['候车厅（夜）']);
+    const create=spec=>({...spec,id:spec.name,versions:[]});
+    const assets=plan.mergeExtractedAssets(plan.mergeExtractedAssets([],initial,create),next,create);
+    assert.equal(assets.length,4);
+});
+
+test('时段写在场景名中也参与提取覆盖检查，缺白天场景时补齐且使用同一匹配结果',async()=>{
+    const {engine:{bible,plan,script}}=load();
+    const scriptText='1-1、图书馆 日 内\n△一束日光照亮门厅。\n1-2、图书馆 夜 内\n△深夜闭馆。';
+    const [heading]=script.extractScriptHeadings(scriptText);
+    const scene={name:'图书馆（夜）',aliases:['图书馆']};
+    assert.equal(bible.sceneCoversHeading([scene],heading),false);
+    let calls=0;
+    const result=await bible.buildOrMergeProjectBible({
+        project:{assets:[],style:'真人写实'},scriptText,episode:{title:'白昼'},
+        newAsset:spec=>({...spec,id:spec.name,versions:[]}),
+        llm:async()=>++calls===1 ? {scenes:[scene]} : {scenes:[]},
+    });
+    assert.equal(calls,2);
+    assert.equal(result.assets.length,2);
+    assert.equal(bible.sceneCoversHeading(result.bible.scenes,heading),true);
+    assert.equal(plan.findSceneForHeading(result.assets,heading).name,'图书馆（日）');
+    assert.doesNotMatch(plan.findSceneForHeading(result.assets,heading).description,/深夜闭馆/);
+});
+
+test('按物品用途和可读文字判断，普通陈设不建卡，关键线索到项目卡片仍保留',()=>{
+    const {engine:{bible,plan}}=load();
+    const data=bible.mergeBibleIncremental(null,{props:[
+        {name:'手机',visibleText:['证据已上传']},
+        {name:'钥匙',role:'取出后打开证物箱的唯一钥匙'},
+        {name:'酒杯',description:'桌上普通酒杯'},
+    ]});
+    assert.deepEqual(Array.from(data.props,p=>p.name),['手机','钥匙']);
+    const assets=plan.mergeExtractedAssets([],data,spec=>({...spec,id:spec.name}));
+    assert.deepEqual(assets.map(a=>a.name),['手机','钥匙']);
+});
+
 test('assets 按当前集、已整理的相邻剧本和可见资产发包，排除内存及媒体数据',async()=>{
     const {engine,loads} = load();
     const episode = {id:'a',title:'正篇',adaptedScript:'△林澈握着钥匙。'};
@@ -149,4 +233,23 @@ test('单卡 Sht 不截掉后集、同类资产，3D 保留质量尾缀与负面
         const result=engine.assetPrompt.formatAssetPromptResult(raw,actor,'gpt-realistic',{imageRoute:route});
         assert.equal(result.prompt.endsWith(engine.assetPrompt.CHAR_LORA_TAIL),route==='comfyui');
     }
+});
+
+test('一个场头覆盖多个实际空间时不强补总图，段落也不按列表顺序强选其中一张',async()=>{
+    const {engine:{bible,plan,script}}=load();
+    const scriptText='1-1、音乐厅 夜 内\n△她从音乐厅后台走到音乐厅舞台。';
+    const [heading]=script.extractScriptHeadings(scriptText);
+    const scenes=[{name:'音乐厅后台（夜）'},{name:'音乐厅舞台（夜）'}];
+    let calls=0;
+    const result=await bible.buildOrMergeProjectBible({
+        project:{assets:[],style:'真人写实'},scriptText,episode:{title:'首演'},
+        newAsset:spec=>({...spec,id:spec.name,versions:[]}),
+        llm:async()=>{calls++;return {scenes};},
+    });
+    assert.equal(calls,1);
+    assert.equal(result.assets.length,2);
+    assert.equal(bible.sceneCoversHeading(scenes,heading),true);
+    assert.equal(plan.findSceneForHeading(result.assets,heading),null);
+    assert.equal(plan.findSceneForHeading(result.assets.slice().reverse(),heading),null);
+    assert.equal(bible.sceneCoversHeading(scenes,{sceneName:'候车室',timeOfDay:'夜'}),false);
 });

@@ -112,37 +112,74 @@
         }) || null;
     }
 
-    function findSceneForHeading(assets, headingInfo) {
-        if (!headingInfo?.sceneName) return null;
-        const scenes = (assets || []).filter(a => a.kind === 'scene');
-        if (!scenes.length) return null;
+    function activeVisualAsset(a) {
+        return Boolean(a?.id && !a.archived && !a.deletedAt && a.entityType !== 'voice_only');
+    }
+
+    // A shared alias identifies the person/location, not their costume or time of day.
+    // Use the same comparison for the bible and the persistent asset cards.
+    function findMergeTarget(list, name, aliases = [], options = {}) {
+        const target = cleanText(name,100);
+        if (!target) return null;
+        const gender = normalizeGender(options.gender);
+        const qualifier = qualifierKey(target);
+        const compatible = list.filter(item => {
+            if (qualifierKey(item.name) !== qualifier) return false;
+            const other = normalizeGender(item.gender);
+            return !(gender && other && gender !== '无' && other !== '无' && gender !== other);
+        });
+        const key = ageBaseKey(target);
+        const byName = compatible.find(item => item.name === target) ||
+            compatible.find(item => key && ageBaseKey(item.name) === key);
+        if (byName) return byName;
+        const matchesAlias = (values, label) => !isGenericRoleAlias(label) &&
+            (values || []).some(a => !isGenericRoleAlias(a) && ageBaseKey(a) === ageBaseKey(label) &&
+                (!qualifierKey(a) || qualifierKey(a) === qualifier));
+        const candidates = compatible.filter(item =>
+            matchesAlias(item.aliases,target) || matchesAlias(aliases,item.name));
+        return candidates.length === 1 ? candidates[0] : null;
+    }
+
+    function sceneHeadingCandidates(assets, headingInfo) {
+        if (!headingInfo?.sceneName) return [];
+        const hTime = String(headingInfo.timeOfDay || qualifierKey(headingInfo.sceneName));
+        const night = /(?:^|[（(·\s])(?:夜|晚|深夜|晚上|夜晚|凌晨|前夜|雨夜|雪夜)(?:$|[（()）·\s])/u;
+        const daylight = /(?:^|[（(·\s])(?:日|白天|早晨|清晨|上午|中午|正午|午后|下午)(?:$|[（()）·\s])/u;
+        const hIsFlashback = /回忆|闪回|前夜/u.test(hTime + headingInfo.sceneName);
+        const scenes = (assets || []).filter(a => {
+            if (!activeVisualAsset(a) || a.kind !== 'scene') return false;
+            const label = [a.name,a.timeOfDay].join(' ');
+            if (hIsFlashback !== /回忆|闪回|前夜/u.test(label)) return false;
+            if (/雨/u.test(hTime) && !/雨/u.test(label) && /晴|日/u.test(label)) return false;
+            return !(daylight.test(hTime) && night.test(label)) && !(night.test(hTime) && daylight.test(label));
+        });
+        if (!scenes.length) return [];
         // 1) Exact or fullLabel match
-        const direct = findAssetByName(scenes, 'scene', headingInfo.fullLabel)
-            || findAssetByName(scenes, 'scene', headingInfo.sceneName);
-        if (direct) return direct;
+        const direct = scenes.find(s => s.name === headingInfo.fullLabel);
+        if (direct) return [direct];
         // 2) Core location overlap with compatible time-of-day
         const hBase = nameKey(headingInfo.sceneName);
-        const hTime = String(headingInfo.timeOfDay || '');
         const hIsNight = /夜|晚|深夜|凌晨|前夜/u.test(hTime);
-        const hIsFlashback = /回忆|闪回|前夜/u.test(hTime + headingInfo.sceneName);
         const scored = scenes.map(s => {
             const names = [s.name, ...(s.aliases || [])].filter(Boolean);
-            const full = names.join(' ');
-            const sIsNight = /夜|晚|深夜|凌晨|前夜/u.test(full);
-            const sIsFlashback = /回忆|闪回|前夜/u.test(full);
-            if (hIsFlashback !== sIsFlashback) return { s, score: 0 };
+            const full = [s.name,s.timeOfDay].join(' ');
             let score = 0;
             for (const sn of names) {
                 const sb = nameKey(sn);
-                if (!sb || sb.length < 2) continue;
+                if (!sb) continue;
                 if (sb === hBase) score = Math.max(score, 100);
                 else if (sb.length >= 3 && hBase.includes(sb)) score = Math.max(score, 70 + sb.length);
                 else if (hBase.length >= 3 && sb.includes(hBase)) score = Math.max(score, 65 + hBase.length);
             }
-            if (score > 0 && hTime && sIsNight === hIsNight) score += 20;
+            if (score > 0 && hTime && (hIsNight ? night.test(full) : daylight.test(full))) score += 20;
             return { s, score };
         }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
-        return scored[0]?.s || null;
+        return scored.filter(x=>x.score===scored[0].score).map(x=>x.s);
+    }
+
+    function findSceneForHeading(assets, headingInfo) {
+        const best = sceneHeadingCandidates(assets,headingInfo);
+        return best.length === 1 ? best[0] : null;
     }
 
     function mergeExtractedAssets(existingAssets, extracted, newAsset) {
@@ -164,14 +201,14 @@
                 : '';
 
             const findOpts = kind === 'character' ? { gender } : {};
-            const found = findAssetByName(next, kind, name, findOpts)
-                || aliases.filter(al => kind !== 'character' || !isGenericRoleAlias(al)).map(al => findAssetByName(next, kind, al, findOpts)).find(Boolean);
+            const found = findMergeTarget(next.filter(a => a.kind === kind),name,aliases,findOpts);
             if (found) {
                 const idx = next.indexOf(found);
                 const mergedAliases = [...new Set([...(found.aliases || []), ...aliases, ...(found.name !== name ? [name] : [])])].filter(x => x !== found.name);
                 next[idx] = {
                     ...found,
                     description: found.description || description,
+                    ...(kind === 'scene' && raw.timeOfDay && !found.timeOfDay ? {timeOfDay:cleanText(raw.timeOfDay,60)} : {}),
                     ...(kind === 'character' ? {
                         characterName: found.characterName || characterName,
                         englishName: found.englishName || englishName,
@@ -200,6 +237,7 @@
                 propRole: kind === 'prop' ? 'extracted' : undefined,
                 aliases,
             });
+            if (kind === 'scene' && raw.timeOfDay) created.timeOfDay = cleanText(raw.timeOfDay,60);
             next.push(created);
             return created;
         };
@@ -208,7 +246,7 @@
         for (const s of (extracted?.scenes || [])) upsert('scene', s);
         for (const p of (extracted?.props || [])) {
             const pName = cleanText(typeof p === 'string' ? p : p?.name, 80);
-            if (pName && engine.skills?.isExcludedEverydayProp?.(pName)) continue;
+            if (pName && engine.skills?.isExcludedEverydayProp?.(pName,p)) continue;
             upsert('prop', p);
         }
         return next;
@@ -249,6 +287,20 @@
                 keepVoiceover: isInner ? '原稿标注内心独白' : isMessage ? '原稿明确标注消息画外音' : isPhone ? '原稿明确标注电话画外音' : (voiceover ? '原稿标注画外音' : ''),
             };
         }).filter(Boolean);
+    }
+
+    function speakerAsset(assets, speaker, candidates) {
+        if (!speaker) return null;
+        const people = assets.filter(a => a.kind === 'character');
+        const selected = new Set(candidates || []);
+        const matches = pool => {
+            const exact = pool.find(a => a.name === speaker);
+            if (exact) return exact;
+            const hits = pool.filter(a => findAssetByName([a],'character',speaker) ||
+                (!qualifierKey(speaker) && (a.characterName === speaker || nameKey(a.name) === nameKey(speaker))));
+            return hits.length === 1 ? hits[0] : null;
+        };
+        return matches(people.filter(a => selected.has(a.id))) || matches(people);
     }
 
     function bindSegmentAssets(rawSeg, dialogue, assets, segSource = '', activeHeading = null, codeMap = null) {
@@ -314,8 +366,7 @@
             }
         }
         for (const line of (dialogue || [])) {
-            const speakerAsset = findAssetByName(assets, 'character', line.speaker);
-            if (speakerAsset) add(speakerAsset);
+            add(speakerAsset(assets,line.speaker,ids));
         }
 
         const sceneNames = [
@@ -365,23 +416,27 @@
 
         // 3) Action-line backfill (characters, flashback scenes, and props explicitly depicted in △ lines, up to 6 items)
         if (actionLines) {
+            // Shared shorthand is not evidence that every costume / time variant is visible.
+            const terms = asset => {
+                const bare = asset.kind === 'scene' ? asset.name.replace(/[（(][^）)]*[）)]/gu,'').trim() : '';
+                return [asset.name,bare,...(asset.aliases || [])].filter(n=>n && n.length>=2);
+            };
+            const ambiguous = new Set(), seen = new Set();
+            for (const asset of assets || []) {
+                for (const term of new Set(terms(asset))) {
+                    const key = asset.kind + ':' + term;
+                    if (seen.has(key)) ambiguous.add(key);
+                    seen.add(key);
+                }
+            }
             for (const asset of (assets || [])) {
                 if (ids.length >= 6) break;
                 if (ids.includes(asset.id)) continue;
-                if (asset.kind === 'character') {
-                    const names = [asset.name, ...(asset.aliases || [])].filter(n => n && n.length >= 2);
-                    if (names.some(n => actionLines.includes(n))) add(asset);
-                } else if (asset.kind === 'scene') {
-                    const bare = asset.name.replace(/[（(][^）)]*[）)]/gu, '').trim();
-                    const names = [asset.name, bare, ...(asset.aliases || [])].filter(n => n && n.length >= 3);
-                    if (names.some(n => actionLines.includes(n))) {
-                        if (!sceneId) sceneId = asset.id;
-                        add(asset);
-                    }
-                } else if (asset.kind === 'prop') {
-                    const names = [asset.name, ...(asset.aliases || [])].filter(n => n && n.length >= 2);
-                    if (names.some(n => actionLines.includes(n))) add(asset);
-                }
+                const visible = terms(asset).some(n => (asset.kind !== 'scene' || n.length >= 3) &&
+                    !ambiguous.has(asset.kind + ':' + n) && actionLines.includes(n));
+                if (!visible) continue;
+                if (asset.kind === 'scene' && !sceneId) sceneId = asset.id;
+                add(asset);
             }
         }
 
@@ -547,15 +602,16 @@
     }
 
     function fitStudioProposals(lines, rawSegments, maxSec = BR_MAX, assets = [], codeMap = null) {
+        const eligible = assets.filter(activeVisualAsset);
+        const activeIds = new Set(eligible.map(a => a.id));
         const resolveTokenToId = (token) => {
             if (!token) return '';
-            const mapped = codeMap?.get(token);
-            if (mapped?.id) return mapped.id;
-            const found = findAssetByName(assets, '', token);
-            return found?.id || String(token);
+            const mapped = codeMap?.get(token) || (!codeMap && /^A\d+$/u.test(token) ? assets[Number(token.slice(1))-1] : null);
+            if (mapped) return activeIds.has(mapped.id) ? mapped.id : '';
+            return findAssetByName(eligible, '', token)?.id || '';
         };
         const proposals = [];
-        const sceneIds = new Set((assets || []).filter(a => a.kind === 'scene').map(a => a.id));
+        const sceneIds = new Set(eligible.filter(a => a.kind === 'scene').map(a => a.id));
         let flashbackScene = null; // null = outside, '' = inside but the scene hasn't been bound yet
         for (let idx = 0; idx < (rawSegments || []).length; idx += 1) {
             // Only FSe/VSe's final pieces can describe the packed beat boundaries.
@@ -566,8 +622,14 @@
             const resolvedAssetIds = [...new Set((Array.isArray(item.assetIds) ? item.assetIds : []).map(resolveTokenToId).filter(Boolean))];
             const slice = lines.slice(start, end);
             const startsHeading = slice[0]?.kind === 'heading';
-            const primary = resolvedAssetIds.find(id => sceneIds.has(id)) || '';
             const cue = flashbackCue(slice);
+            // Only a matching scene from the actual heading is evidence. A carried
+            // heading may describe the preceding location or a flashback's origin.
+            if (startsHeading && !resolvedAssetIds.some(id => sceneIds.has(id))) {
+                const headingScene = findSceneForHeading(eligible, slice[0].headingInfo);
+                if (headingScene) resolvedAssetIds.push(headingScene.id);
+            }
+            const primary = resolvedAssetIds.find(id => sceneIds.has(id)) || '';
             const changedScene = Boolean(flashbackScene && primary && flashbackScene !== primary);
             const entering = cue === 'enter' && (flashbackScene === null || changedScene);
             const leaving = cue === 'return' && flashbackScene !== null;
@@ -640,22 +702,19 @@
         }
 
         // Exact AIFISHER `VSe` (`planStudioBeatGroups`) DP packing over the pieces
-        const scenePlaceholder = '__scene_placeholder__';
-        const assetsWithFallback = [...(assets || []), { id: scenePlaceholder, kind: 'scene' }];
         const beats = pieces.map(pc => {
             const rawIds = Array.isArray(pc.item.assetIds) ? pc.item.assetIds : [];
-            const hasScene = rawIds.some(id => assetsWithFallback.some(x => x.id === id && x.kind === 'scene'));
             return {
                 ...pc,
                 lines: lines.slice(pc.start, pc.end),
                 ritual: Boolean(pc.item.ritual),
                 duration: pc.item.duration,
                 reason: pc.item.reason || '',
-                assetIds: hasScene ? rawIds : [...rawIds, scenePlaceholder],
+                assetIds: rawIds,
             };
         });
 
-        const packed = planStudioBeatGroups(beats, assetsWithFallback);
+        const packed = planStudioBeatGroups(beats, eligible);
         if (!packed || !packed.length) {
             return pieces.map((pc, ci) => ({
                 ...pc.item,
@@ -690,6 +749,8 @@
             }) : undefined;
             return {
                 ...first.item,
+                end: last.item.end,
+                boundaryAfter: last.item.boundaryAfter,
                 title,
                 startLine: first.start + 1,
                 endLine: last.end,
@@ -797,8 +858,15 @@
 
     function validateLineRanges(rawSegments, totalLines) {
         if (!Array.isArray(rawSegments) || !rawSegments.length) return { ok: false, reason: '未返回有效 segments 数组' };
-        const hasLineRanges = rawSegments.every(s => Number.isInteger(Number(s?.startLine)) && Number.isInteger(Number(s?.endLine)));
-        if (!hasLineRanges) return { ok: false, legacyMode: true, reason: '' };
+        // Missing one endpoint does not turn a line-number response into a legacy transcript.
+        const transcript = rawSegments.every(s => typeof s?.source === 'string' && s.source.trim()
+            && !Object.hasOwn(s,'startLine') && !Object.hasOwn(s,'endLine'));
+        if (transcript) return { ok: false, legacyMode: true, reason: '' };
+        const lineNumber = v => (typeof v === 'number' || (typeof v === 'string' && /^\d+$/u.test(v.trim())))
+            && Number.isSafeInteger(Number(v));
+        const incomplete = rawSegments.findIndex(s=>!lineNumber(s?.startLine) || !lineNumber(s?.endLine));
+        if (incomplete>=0) return {ok:false, incomplete:true,
+            reason:'第 '+(incomplete+1)+' 段的 startLine 或 endLine 缺失或不是整数。请给每段提供完整行号，按顺序覆盖第 1 至 '+totalLines+' 行。'};
         let expected = 1;
         for (let i = 0; i < rawSegments.length; i++) {
             const start = Number(rawSegments[i].startLine);
@@ -815,6 +883,20 @@
             return { ok: false, reason: `最后一段 endLine 为 ${expected - 1}，未覆盖到最后一行 ${totalLines}` };
         }
         return { ok: true };
+    }
+
+    function checkedLegacyTranscript(items, lines) {
+        // Older replies may omit scene headings and cast lists. Every action and
+        // spoken line must still be present in source order, including intentional repeats.
+        const body = rows=>rows.filter(row=>row.kind!=='heading' && row.kind!=='cast')
+            .map(row=>row.text).join('').replace(/\s+/gu,'');
+        const original=body(lines);
+        const bodies=items.map(item=>body(engine.script.parseScriptLines(item.source)));
+        if (!original || bodies.some(s=>!s)) return null;
+        if (bodies.join('')===original) return items;
+        const unique=items.filter((_,i)=>!i || bodies[i]!==bodies[i-1]);
+        const deduped=bodies.filter((s,i)=>!i || s!==bodies[i-1]);
+        return deduped.join('')===original ? unique : null;
     }
 
     function clampContinuousRanges(rawSegments, totalLines) {
@@ -835,17 +917,8 @@
         return out;
     }
 
-    function buildSegmentFromLineSlice(rawSeg, lines, mergedAssets, codeMap, uid, idx, isFightMode) {
-        const slice = lines.slice(rawSeg.startLine - 1, rawSeg.endLine);
-        const segSource = segmentSourceText(slice);
-        // Active scene heading: prefer last heading inside slice, else carry over from lines[startLine-1].headingInfo
-        const headingsInSlice = slice.filter(l => l.kind === 'heading' && l.headingInfo).map(l => l.headingInfo);
-        // The parser carries the preceding heading across an inline flashback.
-        // It must not replace the explicitly bound flashback scene with the present location.
-        const activeHeading = headingsInSlice[0] || (!rawSeg.flashbackSceneId && slice[0]?.headingInfo) || null;
-
-        // 100% deterministic dialogue extraction directly from parsed lines (ZERO voiceover contamination!)
-        const dialogue = slice
+    function dialogueFromScriptLines(slice) {
+        return slice
             .filter(l => (l.kind === 'dialogue' || l.kind === 'voiceover') && l.speaker && l.dialogueText)
             .map(l => ({
                 speaker: l.speaker,
@@ -856,6 +929,19 @@
                 ...(l.mode === 'phone' ? { phoneOnly: true } : {}),
                 keepVoiceover: l.mode === 'inner' ? '原稿标注内心独白' : l.mode === 'message' ? '原稿明确标注消息画外音' : l.mode === 'phone' ? '原稿明确标注电话画外音' : (l.voiceover ? '原稿标注画外音' : ''),
             }));
+    }
+
+    function buildSegmentFromLineSlice(rawSeg, lines, mergedAssets, codeMap, uid, idx, isFightMode) {
+        const slice = lines.slice(rawSeg.startLine - 1, rawSeg.endLine);
+        const segSource = segmentSourceText(slice);
+        // Active scene heading: prefer last heading inside slice, else carry over from lines[startLine-1].headingInfo
+        const headingsInSlice = slice.filter(l => l.kind === 'heading' && l.headingInfo).map(l => l.headingInfo);
+        // The parser carries the preceding heading across an inline flashback.
+        // It must not replace the explicitly bound flashback scene with the present location.
+        const hasProposedScene = Array.isArray(rawSeg.assetIds) && rawSeg.assetIds.some(id =>
+            (codeMap?.get(id) || findAssetByName(mergedAssets,'scene',id))?.kind === 'scene');
+        const activeHeading = headingsInSlice[0] || (!rawSeg.flashbackSceneId && !hasProposedScene && slice[0]?.headingInfo) || null;
+        const dialogue = dialogueFromScriptLines(slice);
 
         const bound = bindSegmentAssets(rawSeg, dialogue, mergedAssets, segSource, activeHeading, codeMap);
         // If slice spans 2 scene headings, ensure the second heading's scene is also bound in assets
@@ -904,8 +990,11 @@
 
     async function planEpisodeAndAssets(ctx) {
         const { episode, scriptText, settings = '', context = '', project, llm, message, uid, newAsset, isCancelled } = ctx;
-        const source = cleanText(scriptText || episode?.adaptedScript || '', 50000);
+        const source = cleanText(scriptText || episode?.adaptedScript || '', Infinity);
         if (!source) throw new Error('本集缺少可拆段的正文内容。');
+        // parseScriptLines currently reads at most 50,000 characters. Never present
+        // a partial parse as a complete episode.
+        if (source.length>50000) throw new Error('本集剧本超过 50,000 字符，已保留全文，未执行部分拆段。请先分集再拆段。');
 
         const genreMode = engine.skills?.normalizeGenreMode
             ? engine.skills.normalizeGenreMode(project?.genreMode || 'drama')
@@ -923,7 +1012,7 @@
         const baseAssets = (project?.assets || []).slice();
         const codeMap = new Map();
         const catalogForLlm = baseAssets.flatMap((a, i) => {
-            if (a.archived) return [];
+            if (!activeVisualAsset(a)) return [];
             const code = 'A' + String(i + 1).padStart(2, '0');
             codeMap.set(code, a);
             return {
@@ -972,9 +1061,17 @@
             }
             raw = cand;
             const check = validateLineRanges(cand.segments, parsedLines.length);
-            if (check.legacyMode) {
-                useLineMode = false;
-                break;
+            if (check.legacyMode || check.incomplete) {
+                const transcript = check.legacyMode && cand.segments.every(s=>s.source.length<=50000)
+                    && checkedLegacyTranscript(cand.segments,parsedLines);
+                if (transcript) {
+                    raw = {...cand,segments:transcript};
+                    useLineMode = false;
+                    break;
+                }
+                lastRetryReason = check.reason || '旧格式段落正文与本集剧本不一致。请用 startLine 和 endLine 逐段连续覆盖全部原文。';
+                if (attempt < 2) continue;
+                throw new Error(lastRetryReason+' 未保存不完整的段落，原稿已保留。');
             }
             useLineMode = true;
             if (!check.ok) {
@@ -990,8 +1087,17 @@
         }
 
         const mergedAssets = mergeExtractedAssets(baseAssets, raw.assets || {}, newAsset);
+        const visualAssets = mergedAssets.filter(activeVisualAsset);
+        const questions = new Set();
+        const collectQuestions = values => {
+            for (const value of Array.isArray(values) ? values : []) {
+                if (typeof value === 'string' && value.trim()) questions.add(value.trim());
+            }
+        };
+        collectQuestions(raw.questions);
         // Rebuild codeMap in case any newly extracted assets were attached
         mergedAssets.forEach((a, i) => {
+            if (!activeVisualAsset(a)) return;
             const code = 'A' + String(i + 1).padStart(2, '0');
             if (!codeMap.has(code)) codeMap.set(code, a);
         });
@@ -1002,19 +1108,21 @@
             // Exact AIFISHER `FSe` + `VSe`: resolve A01->UUID first, split oversized >15s segments & DP-pack continuous beats into natural 5-15s segments
             const fittedRawSegments = (isExtendedCap || shotList)
                 ? raw.segments
-                : fitStudioProposals(parsedLines, raw.segments, BR_MAX, mergedAssets, codeMap);
+                : fitStudioProposals(parsedLines, raw.segments, BR_MAX, visualAssets, codeMap);
             segments = fittedRawSegments.map((seg, idx) =>
-                buildSegmentFromLineSlice(seg, parsedLines, mergedAssets, codeMap, uid, idx, isExtendedCap)
+                buildSegmentFromLineSlice(seg, parsedLines, visualAssets, codeMap, uid, idx, isExtendedCap)
             );
-            // AIFISHER 2-step `segments`: Pass 2 dedicated per-segment asset binding (D0e / B0e)
+            // AIFISHER JSe: bind assets to the finalized segments.
             if (ctx.enableTwoStepBinding !== false && mergedAssets.length > 0 && segments.length > 0 && !isCancelled?.()) {
                 segments = await bindEpisodeSegmentsPass({
-                    episode,
+                    episode: {...episode, adaptedScript:source},
                     segments,
-                    assets: mergedAssets,
+                    assets: visualAssets,
                     llm,
                     message,
                     context,
+                    referenceLimit:ctx.referenceLimit,
+                    onQuestions:collectQuestions,
                 });
             }
             if (!isExtendedCap && !shotList) {
@@ -1024,19 +1132,11 @@
                 });
             }
         } else {
-            // Backward-compatible legacy path (for existing unit tests mocking { source, dialogue })
-            const stripNorm = s => String(s || '').replace(/\s+/gu, '');
-            const deduped = [];
-            for (const item of raw.segments) {
-                const cur = stripNorm(item?.source);
-                const prev = deduped.length ? stripNorm(deduped[deduped.length - 1]?.source) : '';
-                if (prev && cur && cur === prev) continue;
-                deduped.push(item);
-            }
-            segments = deduped.map((item, idx) => {
-                const segSource = cleanText(item?.source, 4000);
-                const dialogue = normalizeDialogueList(item?.dialogue, segSource);
-                const bound = bindSegmentAssets(item, dialogue, mergedAssets, segSource, null, codeMap);
+            segments = raw.segments.map((item, idx) => {
+                const segSource = cleanText(item.source, Infinity);
+                const spoken = dialogueFromScriptLines(engine.script.parseScriptLines(segSource));
+                const dialogue = spoken.length ? spoken : normalizeDialogueList(item.dialogue, segSource);
+                const bound = bindSegmentAssets(item, dialogue, visualAssets, segSource, null, codeMap);
                 const spokenChars = dialogue.reduce((n, l) => n + countSpokenChars(l.text), 0);
                 const naturalSpeechSec = dialogue.reduce((n, l) => n + countSpokenChars(l.text) / (l.voiceover ? 4 : 5), 0);
                 const rawSec = Number(item?.duration ?? item?.seconds);
@@ -1075,6 +1175,7 @@
             assets: mergedAssets,
             segments,
             estimatedSeconds,
+            questions: [...questions],
             synopsis: cleanText(raw?.synopsis || episode?.synopsis || '', 400),
         };
     }
@@ -1107,8 +1208,10 @@
     }
 
     // The existing binding request also carries 3.0.9 scene continuity, with no extra model call.
-    async function bindEpisodeSegmentsPass({ episode, segments, assets, llm, message, context = '' }) {
-        const activeAssets = (assets || []).filter(a => a && !a.archived);
+    async function bindEpisodeSegmentsPass({ episode, segments, assets, llm, message, context = '', referenceLimit = 6, onQuestions }) {
+        const activeAssets = (assets || []).filter(activeVisualAsset);
+        // The submission route's capacity is independent of VSe's 6-reference packing limit.
+        const limit = referenceLimit === 8 ? 8 : 6;
         segments = segments.map(withoutPresence);
         if (!activeAssets.length || !segments.length) return segments;
 
@@ -1119,11 +1222,12 @@
             operation: 'bind-segment-assets',
             episodeId: episode?.id || '',
             episodeTitle: episode?.title || '',
-            episodeScript: cleanText(episode?.adaptedScript || '', 12000) || undefined,
+            episodeScript: cleanText(episode?.adaptedScript || '', Infinity) || undefined,
+            referenceLimit: limit,
             segments: segments.map(seg => {
                 const requiredCharIds = [...new Set(
                     (seg.dialogue || [])
-                        .map(d => findAssetByName(activeAssets, 'character', d.speaker)?.id)
+                        .map(d => speakerAsset(activeAssets,d.speaker,seg.assets)?.id)
                         .filter(Boolean)
                 )];
                 return {
@@ -1131,59 +1235,75 @@
                     title: seg.title,
                     sourceText: seg.source,
                     requiredCharacterIds: requiredCharIds,
-                    candidateAssetIds: seg.assets || [],
+                    candidateAssetIds: (seg.assets || []).filter(id => byId.has(id)),
                 };
             }),
             assets: activeAssets.map(a => ({
                 id: a.id,
                 kind: a.kind,
                 name: a.name,
-                description: cleanText(a.description, 160),
+                description: cleanText(a.description, 2000),
             })),
         };
 
         message?.('正在执行 AIFISHER 第 2 步精准资产绑定（' + segments.length + ' 段）…');
         try {
             const raw = await llm(system, JSON.stringify(payload), context || '', true);
-            if (!Array.isArray(raw?.bindings) || !raw.bindings.length) return segments;
-            const bindMap = new Map(raw.bindings.map(b => [b?.segmentId, b]));
-            return segments.map(seg => {
+            if (Array.isArray(raw?.questions)) onQuestions?.(raw.questions);
+            if (!Array.isArray(raw?.bindings) || !raw.bindings.length) {
+                onQuestions?.(['未收到有效的分段绑定结果，已保留拆段时的候选参考。']);
+                return segments;
+            }
+            const bindMap = new Map();
+            for (const binding of raw.bindings) {
+                if (binding?.segmentId) bindMap.set(binding.segmentId,bindMap.has(binding.segmentId) ? null : binding);
+            }
+            return segments.map((seg,index) => {
+                const warn = text => onQuestions?.(['第 ' + (index+1) + ' 段「' + (seg.title || seg.id) + '」' + text]);
                 const b = bindMap.get(seg.id);
-                if (!b) return seg;
+                if (!b) {
+                    warn((bindMap.has(seg.id) ? '绑定结果重复' : '缺少绑定结果') + '，已保留拆段时的候选参考。');
+                    return seg;
+                }
                 const state = bindingPresence(b.presence, byId);
                 if (!['primarySceneId','sceneIds','characterIds','propIds'].some(key => Object.hasOwn(b, key))) {
                     return {...seg, ...state};
                 }
-                const reqChars = (seg.dialogue || [])
-                    .map(d => findAssetByName(activeAssets, 'character', d.speaker)?.id)
-                    .filter(Boolean);
                 const validOfKind = (list, kind) => [...new Set((Array.isArray(list) ? list : []).filter(id => byId.get(id)?.kind === kind))];
-                const primaryScene = b.primarySceneId && byId.get(b.primarySceneId)?.kind === 'scene' ? b.primarySceneId : '';
-                const extraScenes = validOfKind(b.sceneIds, 'scene').filter(id => id !== primaryScene);
-                const chars = [...new Set([...reqChars, ...validOfKind(b.characterIds, 'character')])].slice(0, 5);
+                const missingPrimary = b.primarySceneId === null;
+                const invalid = [['sceneIds','scene'],['characterIds','character'],['propIds','prop']].some(([key,kind]) =>
+                    Object.hasOwn(b,key) && (!Array.isArray(b[key]) || b[key].some(id => byId.get(id)?.kind !== kind)));
+                if (invalid || (b.primarySceneId && byId.get(b.primarySceneId)?.kind !== 'scene')) {
+                    warn('已忽略不存在、已移除或类型不匹配的绑定，请复核本段参考。');
+                }
+                const scenes = missingPrimary ? [] : validOfKind(b.sceneIds, 'scene');
+                const selectedChars = validOfKind(b.characterIds, 'character');
+                const reqChars = (seg.dialogue || [])
+                    .map(d => speakerAsset(activeAssets,d.speaker,selectedChars.length ? selectedChars : seg.assets)?.id)
+                    .filter(Boolean);
+                const chars = [...new Set([...reqChars, ...selectedChars])];
                 const props = validOfKind(b.propIds, 'prop');
-
-                // Verify explicit heading scene takes precedence if primaryScene missing/misaligned
-                const headings = engine.script?.extractScriptHeadings ? engine.script.extractScriptHeadings(seg.source) : [];
-                let finalSceneId = primaryScene || seg.sceneId || '';
-                if (headings[0]) {
-                    const headingScene = findSceneForHeading(activeAssets, headings[0]);
-                    if (headingScene && (!finalSceneId || !findSceneForHeading([byId.get(finalSceneId)].filter(Boolean), headings[0]))) {
-                        finalSceneId = headingScene.id;
-                    }
+                // null explicitly reports a missing location. Only legacy replies omitting
+                // the field altogether may inherit a previously verified scene.
+                let finalSceneId = validOfKind([b.primarySceneId], 'scene')[0] || scenes[0] || '';
+                if (!finalSceneId && !Object.hasOwn(b,'primarySceneId')) {
+                    const heading = engine.script?.extractScriptHeadings?.(seg.source)?.[0];
+                    finalSceneId = findSceneForHeading(activeAssets,heading)?.id || validOfKind([seg.sceneId],'scene')[0] || '';
                 }
-                const combined = [];
-                for (const id of [...chars, ...(finalSceneId ? [finalSceneId] : []), ...extraScenes, ...props]) {
-                    if (id && !combined.includes(id) && combined.length < 6) combined.push(id);
-                }
+                if (!finalSceneId) warn('没有合适的主场景，请核对本段实际地点。');
+                if (chars.length > 5) warn('人物超过 5 个，请核对说话人与出镜角色。');
+                const combined = [...new Set([...chars.slice(0,5), finalSceneId, ...scenes, ...props].filter(Boolean))];
+                if (combined.length > limit) warn('参考超出 ' + limit + ' 张，待核对：' +
+                    combined.slice(limit).map(id => byId.get(id).name).join('、') + '。');
                 return {
                     ...seg,
                     ...state,
-                    sceneId: finalSceneId || seg.sceneId,
-                    assets: combined.length ? combined : seg.assets,
+                    sceneId: finalSceneId,
+                    assets: combined.slice(0,limit),
                 };
             });
         } catch (_err) {
+            onQuestions?.(['分段绑定请求未完成，已保留拆段时的候选参考。']);
             return segments;
         }
     }
@@ -1287,7 +1407,9 @@
         nameKey,
         normalizePaceMode,
         findAssetByName,
+        findMergeTarget,
         findSceneForHeading,
+        sceneHeadingCandidates,
         isShotList,
         lineLoad,
         createStudioTimingClock,

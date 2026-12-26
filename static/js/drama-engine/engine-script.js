@@ -768,12 +768,15 @@
     const moveVerb='(?:走|跑|冲|迈|奔|挤|钻|闯|跨|跳|踏|爬|逃|溜|飞|推门|转身)';
     function movementEvidence(source) {
         const anchors = [];
-        const motion = new RegExp(moveVerb+/(进|出|入)(?:了)?([\p{Script=Han}]{2,7})(?=[，。！？；、\n]|$)/u.source,'gu');
-        const narrative = String(source || '').replace(/“[^”]*”|「[^」]*」|「[^」]*$|"[^"\n]*"/gu,'').replace(/\r/g,'');
+        // Match the destination after the verb or the origin before a directional complement.
+        const motion = new RegExp(moveVerb+/(进|出|入)了?([\p{Script=Han}]{2,7}?)(?:之后|以后|后|时)?(?=[，。！？；、\n]|$)/u.source+
+            '|(?:从|由)'+/([\p{Script=Han}]{2,7}?)(?:门口|门前|入口|外面|里面|门外|里|内|中)?(?:快步|缓缓|直接|径直|一路|大步)?/u.source+
+            moveVerb+'了?(进|出|入)了?[去来]?(?=[，。！？；、\\n]|$)','gu');
+        const narrative = String(source || '').replace(/“[^”]*”|「[^」]*」|『[^』]*』|「[^」]*$|"[^"\n]*"/gu,'').replace(/\r/g,'');
         for (const line of narrative.split('\n')) {
             if (/^[^。！？]{1,12}[：:]/u.test(line)) continue;
             for (const match of line.matchAll(motion)) {
-                const [,dir,place]=match;
+                const dir=match[1] || match[4], place=match[2] || match[3];
                 const lead=line.slice(0,match.index).split(/[，。！？；、：:]/u).at(-1).trim();
                 if (/(?:如果|假如|假使|要是|倘若|假设|除非|万一|即使|一旦)/u.test(lead) ||
                     /(?:没(?:有)?|别|勿|不要|不敢|不会|不曾|不想|不愿|不准|未(?:曾|能)?|打算|想要|想|准备|试图|正要|将要|差点儿?|险些)(?:再|真的|直接|马上|立刻|径直|独自|贸然|擅自|继续|快步|缓缓|偷偷|悄悄|地){0,3}$/u.test(lead) ||
@@ -788,11 +791,21 @@
         if (!anchors.length) return [];
         const lines=String(script || '').split(/\r?\n/u).map(line=>line.trim());
         const cast=[...new Set(lines.filter(l=>/^人物[：:]/u.test(l)).flatMap(l=>l.slice(3).split(/[、，,]/u)).map(n=>n.trim()).filter(n=>n.length>=2))];
-        const clauses=lines.filter(l=>l.startsWith('△')).flatMap(l=>l.slice(1).split(/[，。！？；]/u)).map(c=>c.trim());
+        cast.sort((a,b)=>b.length-a.length);
+        const clauses=lines.filter(l=>l.startsWith('△')).flatMap(line=>{
+            let actor='';
+            return line.slice(1).split(/[，。！？；]/u).map(c=>{
+                const text=c.trim();
+                actor=cast.find(n=>text.startsWith(n)) || actor;
+                return {text,actor};
+            });
+        });
         return anchors.filter(({lead,place,inside})=>{
-            // Only exclude competing movements when both actors are explicitly named.
-            const scoped=cast.includes(lead) && clauses.some(c=>c.startsWith(lead) && c.includes(place));
-            const actions=(scoped ? clauses.filter(c=>!cast.some(n=>n!==lead && c.startsWith(n) && !c.includes(lead))) : clauses).join('\n');
+            // A modifier before the movement verb need not be part of the actor's name.
+            const names=cast.filter(name=>lead.includes(name));
+            const subject=names.length===1 ? names[0] : '';
+            const scoped=subject && clauses.some(c=>c.actor===subject && c.text.includes(place));
+            const actions=clauses.filter(c=>!scoped || c.actor===subject).map(c=>c.text).join('\n');
             if (!actions.includes(place)) return false;
             // “从门口跑进去”和“从屋里走出来”的地名是起点，落点由后面的趋向补语决定。
             const via='(?:从|由)'+place+'(?:门口|门前|入口|外面|里|内|中|里面|门外)?(?:快步|缓缓|直接|径直|一路|大步)?'+moveVerb+'了?';
@@ -810,11 +823,90 @@
         return quotes.length ? {movementEvidence:quotes} : {};
     }
 
+    // Skill 24.2 permits solo speech to become inner voice, adjacent turns to merge
+    // and transit scenes to move into the next opening action. Check their evidence.
+    function pacingTrace(script) {
+        const scenes=[];
+        for (const line of parseScriptLines(script)) {
+            if (line.kind==='heading') {
+                scenes.push({...line.headingInfo,turns:[],opening:'',cast:[]});
+                continue;
+            }
+            const scene=scenes.at(-1);
+            if (!scene) continue;
+            if (line.kind==='cast') scene.cast=line.text.slice(3).split(/[、，,]/u);
+            if (line.kind==='action' && !scene.opening && !scene.turns.length) scene.opening=line.text;
+            if (line.speaker) scene.turns.push({speaker:line.speaker,mode:line.mode});
+        }
+        return scenes;
+    }
+
+    // Inner narration can overlap the exchange. A break for a thought or action
+    // must not turn one question into two, nor should it erase an actual reply.
+    function voiceRuns(turns,inner) {
+        const runs=[];
+        for (const turn of turns) {
+            if ((turn.mode==='inner')!==inner) continue;
+            const last=runs.at(-1);
+            if (last?.speaker!==turn.speaker || last.mode!==turn.mode) runs.push(turn);
+        }
+        return runs;
+    }
+
+    function openingKeepsTransit(scene,next) {
+        if (next.opening.includes(scene.sceneName)) return true;
+        // Headings can qualify a short place name with its building or district.
+        // Compare the actual narrated movement, not just the heading string.
+        const first=movementEvidence(scene.opening), second=movementEvidence(next.opening);
+        return first.some(a=>scene.sceneName.includes(a.place) &&
+            second.some(b=>a.place===b.place && a.inside===b.inside));
+    }
+
+    function pacingIssue(before,after,questions) {
+        let j=0, pending=[];
+        for (const [index,scene] of before.entries()) {
+            const next=after[j];
+            if (!next) return '缺少场次「'+scene.raw+'」或其行动。';
+            const solo=scene.cast.length===1 && scene.turns.every(t=>t.speaker===scene.cast[0]);
+            const expected=scene.turns.map(t=>solo && t.mode==='spoken' ? {...t,mode:'solo'} : t);
+            const samePlace=next.sceneName.endsWith(scene.sceneName) || scene.sceneName.endsWith(next.sceneName);
+            if (!samePlace || scene.intExt!==next.intExt) {
+                const fewerScenes=before.length-index>after.length-j;
+                if (fewerScenes && expected.every(t=>['solo','inner','voiceover'].includes(t.mode)) && openingKeepsTransit(scene,next)) {
+                    pending.push(...expected.map(t=>t.mode==='solo' ? {...t,mode:'inner'} : t));
+                    continue;
+                }
+                const note='核对独立场次「'+scene.raw+'」，纯过渡并场时须在下一场首拍保留原空间及经过动作。';
+                if (fewerScenes || (!samePlace && scene.intExt!==next.intExt)) return note;
+                questions.push(note);
+            }
+            const required=[...pending,...expected].map(t=>t.mode!=='solo' ? t : {
+                ...t,mode:next.turns.some(n=>n.speaker===t.speaker && n.mode==='spoken') ? 'spoken' : 'inner',
+            });
+            for (const inner of [false,true]) {
+                const actual=voiceRuns(next.turns,inner);
+                let at=0;
+                for (const turn of voiceRuns(required,inner)) {
+                    // Extra internal narration can restore background omitted from the first draft.
+                    if (inner) while (at<actual.length && turn.speaker!==actual[at].speaker) at++;
+                    if (turn.speaker!==actual[at]?.speaker || turn.mode!==actual[at].mode) {
+                        return '核对「'+scene.raw+'」问答次序和声音归属，保留「'+turn.speaker+'」的原意及回应。';
+                    }
+                    at++;
+                }
+                if (!inner && at<actual.length) questions.push('请核对「'+scene.raw+'」末尾新增的发声轮次是否来自原文。');
+            }
+            pending=[];
+            j++;
+        }
+        return j===after.length ? '' : '精修稿改变了原有场次顺序，请核对原稿。';
+    }
+
     async function tightenEpisodeScript(ctx) {
         const { script, scriptText, novelText = '', previousScript = '', episode, project, settings = '', context = '', llm, message, isCancelled } = ctx;
         const epNum = ctx.epNum || resolveEpisodeNumber(project, episode);
-        const sourceScript = cleanText(script || scriptText, 50000);
-        if (!sourceScript || sourceScript.length < 120) return { script: sourceScript, paced: false };
+        const sourceScript = cleanText(script || scriptText, Infinity);
+        if (!sourceScript || sourceScript.length < 120 || sourceScript.length > 50000) return { script: sourceScript, paced: false };
         if (isCancelled?.()) throw new Error('已停止拆解。');
         const tightenDoc = engine.skills?.getTightenInstructions
             ? await engine.skills.getTightenInstructions()
@@ -825,8 +917,10 @@
         const kmt = engine.skills?.RUNTIME_RULES?.TIGHTEN_CONTRACT || '';
         const system = kmt+'\n'+tightenDoc;
 
-        const origHeadings = extractScriptHeadings(sourceScript);
-        const origVoCount = parseScriptLines(sourceScript).filter(l => l.kind === 'voiceover').length;
+        // A merged transition must survive in the next scene rather than disappear.
+        const originalTrace = pacingTrace(sourceScript);
+        const anchors = movementEvidence(novelText);
+        const original = new Set(movementIssues(anchors,sourceScript));
         const compact = (s) => s.replace(/\s+/gu, '').length;
         const origLen = compact(sourceScript);
 
@@ -836,38 +930,39 @@
             ...movementBrief(novelText),
             previousScript:String(previousScript || '').slice(-2000),
         });
-        let request = input;
+        let request = input, lastIssue='';
         for (let attempt = 0; attempt < 2; attempt++) {
             try {
                 if (isCancelled?.()) throw new Error('已停止拆解。');
                 const raw = await llm(system, request, '', true);
-                const tightened = normalizeEpisodeHeadingNumbers(cleanText(raw?.script || '', 50000), epNum);
+                if (isCancelled?.()) throw new Error('已停止拆解。');
+                const tightened = normalizeEpisodeHeadingNumbers(cleanText(raw?.script || '', Infinity), epNum);
                 const nextHeadings = extractScriptHeadings(tightened);
-                const nextVoCount = parseScriptLines(tightened).filter(l => l.kind === 'voiceover').length;
+                const questions=Array.isArray(raw?.questions) ? raw.questions.filter(q=>typeof q==='string' && q.trim()) : [];
+                const pacingError = pacingIssue(originalTrace,pacingTrace(tightened),questions);
                 const nextLen = compact(tightened);
                 const stdCheck = checkDramaStudioStandardScript(tightened);
-                const missingHeadings = origHeadings.length > 0 && nextHeadings.length < origHeadings.length;
-                const droppedTooManyVo = origVoCount >= 3 && nextVoCount < Math.ceil(origVoCount * 0.75);
+                const missingHeading = nextHeadings.length===0;
                 const tooShort = nextLen < origLen * 0.5;
-                const anchors=movementEvidence(novelText);
-                const original=new Set(movementIssues(anchors,sourceScript));
                 const moved=movementIssues(anchors,tightened).filter(note=>!original.has(note));
-                if (tightened && nextHeadings.length > 0 && !missingHeadings && !droppedTooManyVo && !tooShort && !moved.length && stdCheck.ok) {
-                    return { script: tightened, paced: true };
-                }
                 const errs = [...moved];
+                if (tightened.length>50000) errs.push('精修稿超长，请给出本集精简完整稿。');
+                if (pacingError) errs.push(pacingError);
                 if (!stdCheck.ok) errs.push('剧本行格式不符合标准：' + stdCheck.issues.slice(0, 4).map(u => `「${u.text.slice(0, 24)}」${u.reason}`).join('；'));
-                if (missingHeadings) errs.push(`原剧本有 ${origHeadings.length} 个独立场次（${origHeadings.map(h => h.raw).join(' / ')}），精修后只剩 ${nextHeadings.length} 个，不得合并或删除任何场次标题`);
-                if (droppedTooManyVo) errs.push(`原剧本有 ${origVoCount} 句内心声/画外音，精修后只剩 ${nextVoCount} 句，不得删掉核心动机独白`);
+                if (missingHeading) errs.push('剧本缺少场次标题。');
+                if (tightened && nextHeadings.length > 0 && !errs.length && !tooShort) {
+                    return { script: tightened, paced: true, questions };
+                }
                 if (tooShort) errs.push(`加快节奏的结果比原剧本少了一半以上（${nextLen}/${origLen} 字），疑似删了内容，只压短句式不得删事件或对白`);
-                if (!engine.core?.repairRequest) break;
-                request = engine.core.repairRequest(input,JSON.stringify(raw),errs.join('；') || '未返回可用剧本。');
+                lastIssue=errs.join('；') || '未返回可用剧本。';
+                if (!engine.core?.repairRequest || attempt) break;
+                request = engine.core.repairRequest(input,JSON.stringify(raw),lastIssue);
             } catch (_err) {
-                if (_err?.planStopped || isCancelled?.()) throw _err;
+                if (_err?.planStopped || _err?.name==='AbortError' || isCancelled?.()) throw _err;
                 break;
             }
         }
-        return { script: sourceScript, paced: false };
+        return { script: sourceScript, paced: false, questions:lastIssue ? ['精修已保留初稿。'+lastIssue] : [] };
     }
 
     function buildOutputContract(epNum, kind, hasReference = false) {
@@ -891,7 +986,8 @@
 
         const epNum = resolveEpisodeNumber(project, episode);
         const hash = scriptHash(rawSource, kind, epNum);
-        if (episode?.adaptedScript && episode.adaptedSourceHash === hash) {
+        if (episode?.adaptedScript && episode.adaptedSourceHash === hash &&
+            String(episode.originalSource || '').trim() === rawSource) {
             return {
                 script: episode.adaptedScript,
                 summary: episode.synopsis || '',
@@ -1002,7 +1098,7 @@
         if (kind === '小说' && ctx.enableTighten === true && !isCancelled?.()) {
             const tightened = await tightenEpisodeScript({
                 script: finalScript,
-                novelText: rawSource,
+                novelText: effectiveSource,
                 previousScript: crossBatch.previousScriptTail || '',
                 episode,
                 project,
@@ -1013,6 +1109,7 @@
                 message,
                 isCancelled,
             });
+            if (tightened?.questions?.length) questions.push(...tightened.questions);
             if (tightened?.paced && tightened.script) {
                 finalScript = tightened.script;
                 paced = true;

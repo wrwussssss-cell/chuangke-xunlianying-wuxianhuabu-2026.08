@@ -153,7 +153,7 @@
         return ref?.kind === '物品' || ref?.kind === 'prop';
     }
 
-    function buildReferenceHeader(segment, references) {
+    function buildReferenceHeader(segment, references, speakingSubjects) {
         const blocks = [...(references || [])]
             .sort((a,b)=>Number(Boolean(a.voiceOnlyInSegment))-Number(Boolean(b.voiceOnlyInSegment))).map(item => {
             if (isSceneRef(item)) {
@@ -162,7 +162,7 @@
             if (isPropRef(item)) {
                 return '<Subject ' + item.subject + '>是' + item.name + '道具。';
             }
-            const voiceText = cleanVoiceText(item.voice || '');
+            const voiceText = speakingSubjects && !speakingSubjects.has(item.subject) ? '' : cleanVoiceText(item.voice || '');
             const voiceLine = voiceText
                 ? '<Subject' + item.subject + '>，S' + item.subject + ' 永远是说话人。S' + item.subject + '始终使用一种固定的声音：' + voiceText + '。'
                 : '';
@@ -208,32 +208,53 @@
         return m ? cleanText(m[1], 500) : '';
     }
 
+    const fullNameKey=value=>String(value || '').normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
+    const unique=rows=>rows.length===1 ? rows[0] : null;
+    function withProjectIdentity(ref,assets) {
+        const match=ref.id ? assets.find(a=>a.id===ref.id) :
+            unique(assets.filter(a=>isCharacterRef(a) && fullNameKey(a.name)===fullNameKey(ref.name)));
+        return {...ref,id:ref.id || match?.id,aliases:ref.aliases || match?.aliases || []};
+    }
+    function characterPool(references,projectAssets) {
+        const people=(references || []).filter(r=>isCharacterRef(r) && !r.archived);
+        const cast=(projectAssets || []).filter(r=>isCharacterRef(r) && !r.archived);
+        const selected=people.map(r=>withProjectIdentity(r,cast));
+        return {selected,all:[...selected,...cast.filter(r=>!selected.some(p=>p.id===r.id))]};
+    }
+
+    // A stage name includes its qualifier. A shared English name or family
+    // name is not enough to pick a voice from two different performances.
+    function namedPerson(name,people,allowBase=true) {
+        const key=fullNameKey(name);
+        if (!key) return null;
+        const exact=people.filter(r=>fullNameKey(r.name)===key);
+        if (exact.length) return unique(exact);
+        const aliases=people.filter(r=>fullNameKey(r.englishName)===key ||
+            (r.aliases || []).some(alias=>fullNameKey(alias)===key));
+        if (aliases.length) return unique(aliases);
+        if (!allowBase || nameKey(name)!==key) return null;
+        return unique(people.filter(r=>nameKey(r.name)===key || nameKey(r.characterName)===key));
+    }
+
     function mapDialogueToSubjects(rawDialogue, references, projectAssets = []) {
-        const people = (references || []).filter(isCharacterRef);
-        const projChars = (projectAssets || []).filter(a => a?.kind === 'character' && !a.archived);
+        const {selected,all}=characterPool(references,projectAssets);
         return (rawDialogue || []).map((line, index) => {
-            const key = nameKey(line.speaker);
-            const matched = people.find(p => p.id && p.id === line.characterId) || people.find(p =>
-                nameKey(p.name) === key ||
-                (p.characterName && nameKey(p.characterName) === key)
-            );
-            const matchedProj = !matched ? projChars.find(c => c.id === line.characterId) || projChars.find(c =>
-                nameKey(c.name) === key ||
-                (c.characterName && nameKey(c.characterName) === key) ||
-                (c.aliases || []).some(al => nameKey(al) === key)
-            ) : null;
             const mode = line.mode || (line.remoteCutaway ? 'message' : line.phoneOnly ? 'phone' : line.voiceover ? 'inner' : 'spoken');
+            const voiceover=Boolean(line.voiceover || ['inner','voiceover','message','phone'].includes(mode));
+            const person=all.find(p=>p.id && p.id===line.characterId) ||
+                (!voiceover && namedPerson(line.speaker,selected)) ||
+                namedPerson(line.speaker,all,!voiceover);
             return {
                 cue: index + 1,
                 speaker: line.speaker,
-                characterId: matched ? (matched.id || ('char_' + matched.subject)) : (matchedProj ? matchedProj.id : ''),
-                subject: matched ? matched.subject : null,
+                characterId: person ? (person.id || ('char_' + person.subject)) : '',
+                subject: person?.subject ?? null,
                 text: line.text,
                 mode,
-                voiceover: Boolean(line.voiceover || mode === 'inner' || mode === 'message' || mode === 'phone'),
-                remoteCutaway: Boolean((matched || matchedProj) && (mode === 'message' || line.remoteCutaway)),
+                voiceover,
+                remoteCutaway: Boolean(person && (mode === 'message' || line.remoteCutaway)),
                 phoneOnly: Boolean(mode === 'phone' || line.phoneOnly),
-                inlineExtra: !matched && !matchedProj,
+                inlineExtra: !person,
             };
         });
     }
@@ -385,9 +406,10 @@
         if (token == null || token === '' || !Array.isArray(pool) || !pool.length) return null;
         const raw = String(token).trim();
         if (!raw) return null;
-        // Direct id / exact name / englishName
-        let hit = pool.find(r => r.id === raw || r.name === raw || (r.englishName && r.englishName.toLowerCase() === raw.toLowerCase()));
+        let hit = pool.find(r => r.id === raw);
         if (hit) return hit;
+        const exact=pool.filter(r=>r.name===raw);
+        if (exact.length) return unique(exact);
         // Subject / S number shorthand (e.g. "S1", "Subject 2", "2")
         const numMatch = raw.match(/^(?:<)?(?:Subject\s*|S|char_|scene_|prop_)?(\d+)(?:>)?$/i);
         if (numMatch) {
@@ -395,7 +417,8 @@
             hit = pool.find(r => r.subject === sub);
             if (hit) return hit;
         }
-        // Normalized nameKey match
+        if (pool.every(isCharacterRef)) return namedPerson(raw,pool);
+        // Normalized location / object name
         const key = nameKey(raw);
         if (key) {
             hit = pool.find(r => nameKey(r.name) === key || (r.characterName && nameKey(r.characterName) === key));
@@ -453,7 +476,7 @@
                 sceneId: resolvedScene ? (resolvedScene.id || resolvedScene.name) : cleanText(item.sceneId || item.scene, 80),
                 action,
                 dialogue: dlgList,
-                visibleCharacterIds: Array.isArray(item.visibleCharacterIds) ? item.visibleCharacterIds : [],
+                ...(Array.isArray(item.visibleCharacterIds) && {visibleCharacterIds:item.visibleCharacterIds}),
                 rawTextMode: false,
             });
         }
@@ -494,6 +517,31 @@
         return !stripped.includes(bareName);
     }
 
+    function visibleCast(shot,action,{selected,all}) {
+        // An explicit empty list is a shot without people, not a missing field.
+        if (Array.isArray(shot.visibleCharacterIds)) {
+            return shot.visibleCharacterIds.map(id=>resolveRef(id,all)).filter(Boolean);
+        }
+        // Legacy boards have only prose. Consume complete, unambiguous names
+        // before shorter substrings, so an alias cannot light up two variants.
+        const names=new Set(all.flatMap(p=>[p.name,p.characterName,p.name?.replace(/[（(][^）)]*[）)]/gu,'').trim(),
+            p.englishName,...(p.aliases || [])]).filter(n=>typeof n==='string' && n.length>=2));
+        const seen=new Set();
+        let rest=action.normalize('NFKC');
+        for (const name of [...names].sort((a,b)=>b.length-a.length)) {
+            const label=name.normalize('NFKC');
+            if (!rest.includes(label)) continue;
+            const person=namedPerson(name,all);
+            if (person && !isMentionedOffscreenOnly(rest,label)) {
+                const chosen=selected.filter(r=>nameKey(r.name)===nameKey(person.name));
+                const ref=chosen.length===1 && nameKey(person.name)===fullNameKey(name) ? chosen[0] : person;
+                seen.add(ref);
+            }
+            rest=rest.replaceAll(label,' ');
+        }
+        return [...seen];
+    }
+
     /**
      * Deterministic bidirectional prompt compiler (modeled directly on AIFISHER 3.0.9 `y0e` + `Omt` + `pk`):
      * - Auto-backfills any registered `projectAssets` character/scene/prop explicitly depicted on screen in `shots` (eliminates S-02 & S-03 & S-04!)
@@ -521,6 +569,8 @@
         const projScenes = projPool.filter(a => a?.kind === 'scene');
         const projChars = projPool.filter(a => a?.kind === 'character');
         const projProps = projPool.filter(a => a?.kind === 'prop');
+        const performers=characterPool(references,projChars);
+        const shotCast=new Map();
 
         // A bystander can mention an existing cast member, prop or location in speech
         // without bringing them on screen. Keep that quote in the final sound track only.
@@ -544,7 +594,10 @@
         }
 
         for (const shot of (storyboard?.shots || [])) {
-            for (const id of shot.visibleCharacterIds || []) pushBackfill(projChars.find(c=>c.id===id));
+            const act=visualAction(shot);
+            const visible=visibleCast(shot,act,performers);
+            shotCast.set(shot,visible);
+            for (const person of visible) if (person.id) pushBackfill(person);
             // Backfill scene referenced by shot.sceneId
             if (shot.sceneId) {
                 const inRefs = resolveRef(shot.sceneId, allRefs.filter(isSceneRef));
@@ -561,30 +614,12 @@
                 const tok = d.characterId || d.speaker;
                 if (!tok) continue;
                 if (!resolveRef(tok, allRefs.filter(isCharacterRef))) {
-                    const matchedProjChar = projChars.find(c =>
-                        c.id === tok || c.name === tok || nameKey(c.name) === nameKey(tok) ||
-                        (c.aliases || []).some(al => nameKey(al) === nameKey(tok))
-                    );
+                    const matchedProjChar = resolveRef(tok,projChars);
                     if (matchedProjChar) pushBackfill(matchedProjChar);
                 }
             }
-            // Backfill on-screen characters & scenes explicitly depicted in shot.action (eliminates S-02!)
-            const act = visualAction(shot);
-            if (act) {
-                for (const c of projChars) {
-                    if (hasAssetId(c.id)) continue;
-                    const bare = String(c.name || '').replace(/[（(][^）)]*[）)]/gu, '').trim();
-                    if (!bare || bare.length < 2) continue;
-                    const sameRole = allRefs.some(r=>isCharacterRef(r) && nameKey(r.name)===nameKey(c.name));
-                    if (sameRole && !act.includes(c.name)) continue;
-                    if (sameRole && bare===c.name && !storyboard.characterIds?.includes(c.id)) continue;
-                    if (act.includes(bare) && !isMentionedOffscreenOnly(act, bare)) {
-                        pushBackfill(c);
-                    }
-                }
-                if (!explicitProps) for (const p of projProps) {
-                    if (!hasAssetId(p.id) && propTerms(p).some(term=>act.includes(term))) pushBackfill(p);
-                }
+            if (act && !explicitProps) for (const p of projProps) {
+                if (!hasAssetId(p.id) && propTerms(p).some(term=>act.includes(term))) pushBackfill(p);
             }
         }
         // Match AIFISHER J0e (dropUncast): NEVER pull uncast characters from `blocking` background prose;
@@ -619,8 +654,8 @@
         };
 
         for (const shot of (storyboard?.shots || [])) {
-            for (const id of shot.visibleCharacterIds || []) {
-                const ref = charRefs.find(r=>r.id===id);
+            for (const person of shotCast.get(shot)) {
+                const ref = charRefs.find(r=>person.id ? r.id===person.id : r.subject===person.subject);
                 if (ref) { usedOrigSubjects.add(ref.subject); visuallyOnScreenSubjects.add(ref.subject); }
             }
             const sRef = resolveRef(shot.sceneId, sceneRefs);
@@ -643,15 +678,8 @@
                     if (!explicitProps && propTerms(r).some(term=>act.includes(term) && !isHiddenPropMention(act,term))) {
                         usedOrigSubjects.add(r.subject);
                     }
-                } else if (bare.length >= 2 && act.includes(bare)) {
-                    if (isCharacterRef(r)) {
-                        if (!isMentionedOffscreenOnly(act, bare)) {
-                            usedOrigSubjects.add(r.subject);
-                            visuallyOnScreenSubjects.add(r.subject);
-                        }
-                    } else {
-                        usedOrigSubjects.add(r.subject);
-                    }
+                } else if (isSceneRef(r) && bare.length >= 2 && act.includes(bare)) {
+                    usedOrigSubjects.add(r.subject);
                 }
             }
         }
@@ -670,9 +698,9 @@
         const keptRaw = allRefs.filter(r => usedOrigSubjects.has(r.subject));
         // Order: on-screen characters first, then off-screen voice-only characters, then scenes, then props
         const isVoiceOnlyRaw = r => isCharacterRef(r)
+            && !storyboard.shots.some(s=>s.visibleCharacterIds?.includes(r.id))
             && (storyboard.voiceOnlyCharacterIds?.includes(r.id) || !visuallyOnScreenSubjects.has(r.subject)
-                || ((mappedDialogue || []).some(d=>d.characterId===r.id && d.phoneOnly)
-                    && !storyboard.shots.some(s=>s.visibleCharacterIds?.includes(r.id))))
+                || (mappedDialogue || []).some(d=>d.characterId===r.id && d.phoneOnly))
             && !spokenOnScreenSubjects.has(r.subject)
             && (spokenVoiceoverSubjects.has(r.subject)
                 || (mappedDialogue || []).some(d => (d.subject === r.subject || d.characterId === r.id) && (d.phoneOnly || d.voiceover)));
@@ -701,7 +729,10 @@
         const primaryScene = resolveRef(mainSceneId,activeScenes) || activeScenes[0] || null;
         let currentScene = primaryScene;
 
-        const header = buildReferenceHeader(segment, compiledRefs);
+        const allowStructuredDialogue = !Array.isArray(mappedDialogue) || mappedDialogue.length > 0;
+        const speakers=new Set(allowStructuredDialogue ?
+            [...spokenOnScreenSubjects,...spokenVoiceoverSubjects].map(n=>subjectRemap.get(n)) : []);
+        const header = buildReferenceHeader(segment, compiledRefs, speakers);
         const blocks = [];
         if (header) blocks.push(header);
         if (storyboard.blocking) blocks.push('人物站位：' + cleanMetaLeak(storyboard.blocking));
@@ -728,7 +759,6 @@
                 if (shotScene) currentScene = shotScene;
 
                 lines.push(cleanMetaLeak(remapInlineTags(shot.action)));
-                const allowStructuredDialogue = !Array.isArray(mappedDialogue) || mappedDialogue.length > 0;
                 for (const d of (allowStructuredDialogue && Array.isArray(shot.dialogue) ? shot.dialogue : [])) {
                     const cRef = resolveRef(d.characterId || d.speaker, activeChars);
                     const cleanLine = sanitizeSpokenText(d.text);
@@ -994,12 +1024,13 @@
             shot.dialogue = shot.dialogue.filter(d => d.characterId ||
                 !soundLines.some(sl => sl.speaker === d.speaker && dialogueKey(sl.text) === dialogueKey(d.text)));
             const kept = [];
+            const effectsAt=shot.action.search(/音效[：:]/u);
             // Some providers emit the word "voice" from the template, moving the
             // actual speaker description after the quote. Consume both styles in
             // shot order before filling missing lines, never by a cast-name mention.
             const cuePattern = /(?:\bvoice[：:]\s*[“"]([^”"\n]+)[”"](?:[，, ]*\s*(?:voice[：:]\s*([^\s，,。！？；：（]{1,24})(（[^）\n]*）)|([^\s，,。！？；：（]{1,24})为((?:画外|画面中|声源)[^。\n]{1,90})))?|([^\s，,。！？；：\n]{1,24})(（(?:画外|声源|画面中)[^）\n]*）)[：:]\s*[“"]([^”"\n]+)[”"])[。]?/giu;
             shot.action = shot.action.replace(cuePattern,
-                (match,body,named,tag,who,description,speaker,aside,quote) => {
+                (match,body,named,tag,who,description,speaker,aside,quote,offset) => {
                     const text = body || quote;
                     const key = dialogueKey(text);
                     const cue = pending[0];
@@ -1014,7 +1045,11 @@
                         const voice=conflict ? cue.voice.replace('画面中或画外',
                             direction.match(/画面中或画外|画面中|画外/u)?.[0] || '画面中或画外') :
                             cue.fixed || !direction ? cue.voice : label+direction;
-                        kept.push({voice,text:sanitizeSpokenText(text),conflict:conflict && cue});
+                        // Preserve the cue's original position relative to the reactions in this shot.
+                        const inline=effectsAt<0 || offset<effectsAt;
+                        const line={voice,text:sanitizeSpokenText(text),conflict:conflict && cue,inline};
+                        kept.push(line);
+                        if (inline) return voice+'：“'+line.text+'”'+(match.endsWith('。')?'。':'');
                     } else if (!bound.some(d=>(!label || same(d)) && dialogueKey(d.text)===key &&
                         shot.dialogue.some(row=>row.characterId===d.characterId && dialogueKey(row.text)===key))) {
                         errors.push('行内声音与 requiredSoundLines 的说话人、文字或顺序不一致：'+match);
@@ -1028,13 +1063,14 @@
                 const {speaker,previous}=kept[0].conflict;
                 const role=(previous.gender==='男'?'女':'男')+previous.role;
                 const at=shot.action.indexOf(role);
-                if (at>=0 && at===shot.action.lastIndexOf(role) && !/[“”]/u.test(shot.action) &&
+                const visual=shot.action.replace(kept[0].voice+'：“'+kept[0].text+'”','');
+                if (at>=0 && at===visual.lastIndexOf(role) && !/[“”]/u.test(visual) &&
                     /^(?:从|站|走|探|开口|说|喊|抬|向|压低|低声|[，、])/u.test(shot.action.slice(at+role.length)) &&
                     /开口|插话|嘴唇|出声|说|喊|发言|口型/u.test(shot.action.slice(at))) {
                     shot.action=shot.action.replace(role,speaker);
                 }
             }
-            for (const sl of kept) insert(shot, sl);
+            for (const sl of kept) if (!sl.inline) insert(shot, sl);
         }
         function insert(shot, line) {
             const pos = shot.action.search(/音效[：:]/u);
@@ -1090,7 +1126,7 @@
                 shot?.visibleCharacterIds?.length >= 2 && (!shot.sceneId || shot.sceneId===s.sceneId));
             const shared = frames.find(shot=>/(?:站|坐|靠|挨|蹲|停|立)在[^，。；]{0,14}[左右]|并肩/u.test(shot.action)) ||
                 frames.find(shot=>/[左右](?:侧|方|后|前|边)/u.test(shot.action));
-            const lastTogether = cleanText(shared?.action,1100).split('音效：')[0];
+            const lastTogether = cleanText(shared?.action,1100).split(/音效[：:]/u)[0];
             return {lastShot,endState,...(lastTogether && {lastTogether})};
         };
         const tail = prev && state(prev);
@@ -1099,7 +1135,9 @@
             sourceTail:tail.lastShot || tail.endState ? lines(prev).slice(-3).join('\n').slice(-200) : tailLines(lines(prev)),
             ...tail,
         } : null;
-        const pair = {previous,next:next ? {title:next.title || '',sourceHead:lines(next).slice(0,3).join('\n').slice(0,200)} : null};
+        const opening=next?.storyboardData || next?.storyboard;
+        const pair = {previous,next:next ? {title:next.title || '',sourceHead:lines(next).slice(0,3).join('\n').slice(0,200),
+            ...(opening?.shots?.[0]?.action && {blocking:opening.blocking,firstShot:opening.shots[0].action})} : null};
         const scene = references.find(r=>r.id===segment.sceneId && isSceneRef(r));
         const compatible = s=>{
             if (s.sceneId!==segment.sceneId) return false;
@@ -1278,7 +1316,13 @@
             isAsset && rule==='gpt-3d' && rules.GPT_3D_ASSET_NOTE].filter(Boolean).join('\n');
         const payload = {...data, ...(notes.length && {characterNotes:notes}),
             targets:[{kind:targetKind,id:target.id}],modificationRequest:cleanInst};
-        return checkedStudioCall(ctx,studioSystem(skill,contract),payload,'定向修改 · '+(target.name || target.title), raw=>{
+        const directed=targetKind==='segment' && ctx.cameraDirection &&
+            engine.skills.normalizeGenreMode(project.genreMode || 'drama')==='drama' && needsCameraPlan(target);
+        const scope=directed && {...ctx,segment:target,instruction:cleanInst};
+        const batch=directed && createCameraBatch({...scope,segments:[target]});
+        const plan=batch && await batch.plan(scope);
+        if (plan?.plan) payload.cameraPlan=[plan.plan];
+        const result=await checkedStudioCall(ctx,studioSystem(skill,contract),payload,'定向修改 · '+(target.name || target.title), raw=>{
             const questions = Array.isArray(raw?.questions) ? raw.questions : [];
             if (isAsset) {
                 const update = oneTarget(raw,'assets',target.id);
@@ -1307,6 +1351,9 @@
             if (result.review) invalid(result.review);
             return {...result,kind:'segment',questions:[...questions,...result.checks]};
         });
+        if (!directed) return result;
+        if (plan?.warning) result.questions.push(plan.warning);
+        return finishCameraDirection(scope,batch,plan,result);
     }
 
 
@@ -1386,42 +1433,10 @@
             '」，本段已分配的场景和动作未指定这些画面。请按下列原文动作演完，背景解释、假设和打算保留为画外音，勿另编支线或人物出场。'+visual;
     }
 
-    // Flag high-confidence unit changes and axis reversals for the editor. A
-    // reverse shot or an intentional prop change must not block delivery.
-
-    // Only surface inconsistencies as director notes. The script may call for
-    // unusual blocking, so a heuristic must never cut or rewrite the action.
-    function shotContinuityNotes(board) {
-        const notes=[];
-        for (const [index,shot] of board.shots.entries()) {
-            const action=shot.action.split(/音效[：:]/u)[0]
-                .replace(/“[^”]*”/gu,'').replace(/（[^）]*）/gu,'');
-            const label='镜 '+(index+1)+'：';
-            const movement=/摇向|摇到|移向|移到|跟拍|跟随|拉远|拉开|推近|转向|变焦|转焦|移焦|转场|切到/u;
-            if (/(?:近景|特写)[^。]{0,42}(?:只收[入进]|只拍|仅拍|只框住|仅框住)/u.test(action) &&
-                /(?:推搡|拖拽|抛出|扔出|摔出|冲出|飞出|跑出|踉跄|追赶|追逐|穿过|跨过)/u.test(action) &&
-                !movement.test(action)) {
-                notes.push(label+'限定了近景取景范围，又有跨位置动作。核对起点和落点能否同时入画，必要时跟移或切镜。');
-            }
-            const transfer=/换手|松开|放开|放下|腾出|抽回|撒手|交给|递给|收回/u;
-            if (/双手[^，。；]{0,16}(?:攥|握|抓|捏|按|托|捧|抱|拽|扶|提|举|扣|捂|压|拎)/u.test(action) &&
-                /左手/u.test(action) && /右手/u.test(action) &&
-                /(?:两人|二人|彼此|相互|互相|对方)[^。；]{0,12}(?:交握|握手|牵手|十指相扣|手拉手)/u.test(action) &&
-                !transfer.test(action)) {
-                notes.push(label+'双方双手已有动作，又发生手部接触。核对是否需要先放下物品、换手或取消额外接触。');
-            }
-            const layouts=[...action.matchAll(/(?:在|居|处于)(?:画面)?([左右])(?:侧|边)?(?:前景|中景|后景|近景|远景)/gu)];
-            const look=action.match(/(?:目光|视线)[^，。；]{0,8}(?:越过|穿过|经过)(?:她|他|对方)[^，。；]{0,12}?(?:画面|画外)([左右])/u);
-            if (look && layouts.length===2 && layouts[0][1]===look[1] && layouts[1][1]!==look[1] && !movement.test(action)) {
-                notes.push(label+'视线要越过对侧人物，却落向起始一侧画外。核对视线、遮挡和目标的相对位置。');
-            }
-        }
-        return notes;
-    }
-
+    // Check explicit continuity facts only. Shot composition belongs to the director.
     function continuityChecks(segment,board,neighbours) {
-        const notes = shotContinuityNotes(board);
-        const actions = board.shots.map(s=>s.action.split('音效：')[0]).join('\n');
+        const notes = [];
+        const actions = board.shots.map(s=>s.action.split(/音效[：:]/u)[0]).join('\n');
         const source = String(segment.source || '').split(/\r?\n/u).filter(l=>/^\s*△/u.test(l)).join('\n');
         for (const [phrase,item] of source.matchAll(/[零一二三四五六七八九十百千万两\d]+(?:公斤|千克|毫升|克拉|斤|两|升|万元|元)([\p{Script=Han}]{2,6})(?=[，。：；、！？\n]|$)/gu)) {
             const count = actions.match(new RegExp('[零一二三四五六七八九十百千万两\\d]+[小大]?[个张块件枚包瓶袋颗粒份箱]'+item,'u'));
@@ -1442,9 +1457,9 @@
 
     function finishStoryboard(ctx, raw, characters = []) {
         const {segment,project} = ctx;
-        const references = (ctx.references || []).map(r=>({...r}));
         const {lines,bound,sounds} = segmentLines(ctx);
         const projectAssets = (project.assets || []).filter(a=>!a.archived);
+        const references = (ctx.references || []).map(r=>isCharacterRef(r) ? withProjectIdentity(r,projectAssets) : {...r});
         const pool = [...references,...projectAssets.filter(a=>!references.some(r=>r.id===a.id))
             .map((a,i)=>assetToRef(a,references.length+i+1))];
         for (const profile of Array.isArray(characters) ? characters : []) {
@@ -1483,7 +1498,9 @@
         const text = String(segment.source || '');
         return /^\s*△\s*群聊文字[：:]/mu.test(text) ||
             engine.script?.parseScriptLines?.(text).some(line=>line.kind==='voiceover') ||
-            (segment.dialogue || []).some(d=>d.voiceover || ['inner','voiceover','message','phone'].includes(d.mode));
+            segment.messages?.length>0 ||
+            (segment.dialogue || []).some(d=>d.voiceover || d.phoneOnly || d.remoteCutaway ||
+                ['inner','voiceover','message','phone'].includes(d.mode));
     }
 
     function boardCues(ctx) {
@@ -1497,13 +1514,34 @@
         };
     }
 
-    function directorInput(episode,segment,project) {
-        const index=episode.segments.findIndex(s=>s.id===segment.id);
-        const names=Object.fromEntries((project.assets || []).filter(a=>!a.archived && segment.assets?.includes(a.id)).map(a=>[a.id,a.name]));
+    function directorInput(ctx) {
+        const {episode,segment,project,instruction}=ctx;
+        const active=(project.assets || []).filter(a=>!a.archived);
+        const references=ctx.references || active.filter(a=>segment.assets?.includes(a.id));
+        const names=Object.fromEntries(references.map(a=>[a.id,a.name]));
+        const {bound,sounds}=segmentLines({...ctx,references});
+        const {neighbours,scenePhotoLayouts,precedingSceneText,plannedBeats}=storyboardContext(episode,segment,references,project);
+        const person=id=>active.find(a=>a.kind==='character' && a.id===id)?.name;
+        const messages=Array.isArray(segment.messages) && segment.messages.length ? segment.messages.filter(Boolean).map(m=>
+            typeof m==='string' ? {sourceText:m} : ({
+            senderId:m.senderId,senderName:person(m.senderId) || m.senderName,text:m.text,sourceText:m.sourceText,
+            letter:(Array.isArray(m.letter) ? m.letter : []).map(ref=>{
+                const id=ref?.id || ref;
+                const target=episode.segments.find(s=>s.id===id && !s.archived && !s.deletedAt);
+                return target && {id,sourceText:target.source};
+            }).filter(Boolean),
+        })) : String(segment.source||'').split(/\n/u).filter(s=>/^\s*△\s*群聊文字[：:]/u.test(s))
+            .map(sourceText=>({sourceText}));
         return {id:segment.id,sourceText:segment.source,duration:segment.seconds,
-            scene:names[segment.sceneId],assets:names,precedingSceneText:extractPrecedingSceneText(episode,index,segment),
-            dialogue:(segment.dialogue || []).map(d=>({speaker:d.speaker,text:d.text,mode:d.mode,voiceover:d.voiceover})),
-            messages:String(segment.source||'').split(/\n/u).filter(s=>/^\s*△\s*群聊文字[：:]/u.test(s))};
+            instruction:instruction || undefined,referencePrompt:instruction ? segment.prompt : undefined,
+            scene:names[segment.sceneId],sceneId:segment.sceneId,assets:names,
+            ...engine.plan?.bindingPresence?.(segment.presence,new Map(active.map(a=>[a.id,a]))),
+            neighbours:neighbours[segment.id],precedingSceneText:precedingSceneText?.[segment.id],
+            plannedBeats:plannedBeats?.[segment.id],scenePhotoLayouts,
+            pictureAssetIds:references.filter(r=>r.mode==='image' && !r.voiceOnlyInSegment).map(r=>r.id),
+            dialogue:bound.map(({characterId,speaker,text,mode,voiceover})=>({characterId,
+                speakerName:person(characterId) || speaker,text:sanitizeSpokenText(text),mode,voiceover})),
+            soundLines:sounds.map(({voice,text})=>({voice,text})),messages};
     }
 
     function matchingSegments(response,items) {
@@ -1544,11 +1582,31 @@
         const changes=review.changes;
         if (!Array.isArray(changes)) throw new Error('未返回镜头修改清单');
         const notes=Array.isArray(review.questions)?review.questions.filter(q=>typeof q==='string' && q.trim()):[];
-        if (!changes.length && !notes.length) return;
         const questions=[...new Set([...(result.questions || []),...notes])];
-        if (!changes.length) return {...result,questions};
+        // A review may correct staging using the shot's assigned variants, never
+        // create a new cast member or attach a different project asset by name.
+        const active=new Map(ctx.project.assets.filter(a=>!a.archived).map(a=>[a.id,a.kind]));
+        const assigned=new Set([...(ctx.references || []),...result.compiledRefs].map(r=>r.id));
+        const checkedId=(id,kind)=>{
+            if (!assigned.has(id) || active.get(id)!==kind) throw new Error('审片引用了本段以外或类型不符的资产');
+            return id;
+        };
+        const updates={};
+        for (const [key,kind] of [['characterIds','character'],['propIds','prop']]) {
+            if (review[key]===undefined) continue;
+            if (!Array.isArray(review[key])) throw new Error('审片资产清单格式异常');
+            updates[key]=[...new Set(review[key].map(id=>checkedId(id,kind)))];
+        }
+        if (review.sceneId!=null) updates.sceneId=checkedId(review.sceneId,'scene');
+        for (const key of ['blocking','endState']) if (review[key]!=null) {
+            if (typeof review[key]!=='string' || !review[key].trim() ||
+                /<\s*\/?(?:Subject|Picture|d)\b|\[Shot\s/iu.test(review[key])) throw new Error('审片站位或末帧格式异常');
+            updates[key]=review[key].trim();
+        }
+        if (!changes.length && !Object.keys(updates).length) return notes.length ? {...result,questions} : undefined;
         const seen=new Set();
-        const shots=board.shots.map(shot=>({...shot}));
+        const shots=board.shots.map(shot=>({...shot,
+            sceneId:updates.sceneId && shot.sceneId===board.sceneId ? updates.sceneId : shot.sceneId}));
         for (const patch of changes) {
             const n=patch?.shot;
             if (!Number.isInteger(n) || n<1 || n>shots.length || seen.has(n)) throw new Error('镜号重复或越界');
@@ -1559,24 +1617,44 @@
                 (/音效[：:]/u.test(shot.action) && !/音效[：:]/u.test(action))) throw new Error('镜头动作或声音格式异常');
             const voices=s=>[...s.matchAll(/（(?:画外|声源|画面中)[^）\n]*）[：:]\s*“([^”\n]+)”/gu)].map(m=>m[0]);
             if (JSON.stringify(voices(action))!==JSON.stringify(voices(shot.action))) throw new Error('审片修改了行内人声');
-            if (Object.keys(patch).some(k=>!['shot','action'].includes(k))) throw new Error('审片试图修改动作以外的字段');
-            if (n===shots.length) checkLastFrame(action,shot.action,board.endState);
+            if (Object.keys(patch).some(k=>!['shot','action','sceneId'].includes(k))) throw new Error('审片试图修改未授权字段');
+            if (patch.sceneId!==undefined) shot.sceneId=patch.sceneId===null ?
+                (updates.sceneId || board.sceneId) : checkedId(patch.sceneId,'scene');
+            if (n===shots.length) checkLastFrame(action,shot.action,updates.endState || board.endState);
             shot.action=action;
         }
+        if (updates.endState && updates.endState!==board.endState && !seen.has(shots.length)) {
+            throw new Error('审片修改了末帧但没有提供对应末镜');
+        }
         // Reuse the same voice, reference and shot validation as first compilation.
-        const revised=finishStoryboard(ctx,{...board,shots},result.compiledRefs);
-        if (revised.review || JSON.stringify(revised.compiledRefs.map(r=>r.id))!==JSON.stringify(result.compiledRefs.map(r=>r.id))) {
+        const revised=finishStoryboard(ctx,{...board,...updates,shots},result.compiledRefs);
+        const explicit=new Set([...(updates.characterIds || []),...(updates.propIds || []),
+            updates.sceneId,...changes.map(c=>c.sceneId)].filter(Boolean));
+        const original=new Map(result.compiledRefs.map(r=>[r.id,r]));
+        const retained=new Map(revised.compiledRefs.map(r=>[r.id,r]));
+        const dropped=result.compiledRefs.some(ref=>!retained.has(ref.id) && (
+            isSceneRef(ref) ? !(updates.sceneId || changes.some(c=>c.sceneId!==undefined)) :
+                !(isCharacterRef(ref) ? updates.characterIds : updates.propIds)));
+        if (revised.review || dropped ||
+            revised.compiledRefs.some(r=>!original.has(r.id) && !explicit.has(r.id)) ||
+            result.compiledRefs.some(r=>!!r.voiceOnlyInSegment!==!!retained.get(r.id)?.voiceOnlyInSegment)) {
             throw new Error('审片改变了拍摄对象或地点');
         }
         if (revised.checks.some(note=>!result.checks?.includes(note))) throw new Error('修改引入新的连续性冲突');
         const cues=b=>JSON.stringify(b.shots.map(s=>s.dialogue.map(d=>[d.characterId,d.text,d.voiceover])));
         if (cues(board)!==cues(revised.storyboard)) throw new Error('台词或声源变化');
-        return {...revised,questions:[...questions.filter(q=>!result.checks?.includes(q)),...revised.checks]};
+        // A persisted draft can have pruned references. Compare against that draft,
+        // not just the pre-composition input, when the review restores a reference.
+        const ids=refs=>refs.filter(r=>!r.voiceOnlyInSegment).map(r=>r.id);
+        if (JSON.stringify(ids(revised.compiledRefs))!==JSON.stringify(ids(result.compiledRefs))) {
+            revised.syncedAssetIds=ids(revised.compiledRefs);
+        }
+        return {...result,...revised,questions:[...questions.filter(q=>!result.checks?.includes(q)),...revised.checks]};
     }
 
     function createCameraBatch({episode,segments,project,llm,llmOptions={},message}) {
         const targets=segments.filter(s=>!s.archived && !s.deletedAt && needsCameraPlan(s));
-        const items=targets.map(s=>directorInput(episode,s,project));
+        const items=targets.map(s=>({id:s.id,sourceText:s.source,duration:s.seconds}));
         const entries=new Map();
         let pendingPlans,planWarning;
         const task=async(type,data,label)=>{
@@ -1584,9 +1662,10 @@
             return llm(engine.skills.RUNTIME_RULES[type],studioInput(data),'',true,[],llmOptions.planner,label,
                 {...llmOptions,maxRepairs:0});
         };
-        async function prepare() {
+        async function prepare(ctx) {
             const script=episode.adaptedScript || episode.originalSource || episode.segments.map(s=>s.source).join('\n');
-            const data={segments:items,...(script.length<30000 && {episodeScript:script})};
+            const data={segments:targets.map(segment=>directorInput(segment.id===ctx.segment.id ? ctx :
+                {episode,segment,project})),...(script.length<30000 && {episodeScript:script})};
             const response=await task('CAMERA_PLAN',data,'规划画外音与群聊镜头 · '+items.length+' 段');
             const plans=matchingSegments(response,items);
             for (const plan of plans.values()) {
@@ -1600,7 +1679,7 @@
             async plan(ctx) {
                 const info=items.find(s=>s.id===ctx.segment.id);
                 if (!info || info.sourceText!==ctx.segment.source || info.duration!==ctx.segment.seconds) return;
-                pendingPlans ??=prepare().catch(error=>{
+                pendingPlans ??=prepare(ctx).catch(error=>{
                     if (error?.name==='AbortError') throw error;
                     planWarning='镜头方案未完成，已按本段原文编排。'+error.message;
                     return new Map();
@@ -1628,13 +1707,14 @@
                 entries.clear();
                 if (!reviewing.length) return;
                 const segments=reviewing.map(({info,plan,result,ctx})=>({
-                    ...info,plan,storyboard:result.storyboard,
-                    requiredSoundLines:boardCues(ctx).requiredSoundLines[info.id] || [],
+                    ...directorInput(ctx),originalSourceText:info.sourceText,plan:plan.plan,storyboard:result.storyboard,
                     checks:result.checks || [],
                     characters:Object.fromEntries(result.compiledRefs.filter(isCharacterRef).map(r=>[r.id,r.name])),
-                    neighbours:neighboursOf(ctx.episode,ctx.segment,ctx.references),
                 }));
-                const scenes=Object.fromEntries(project.assets.filter(a=>a.kind==='scene' && !a.archived).map(a=>[a.id,a.name]));
+                const sceneIds=new Set(reviewing.flatMap(({ctx,result})=>[...(ctx.references || []),...result.compiledRefs]
+                    .filter(isSceneRef).map(a=>a.id)));
+                const scenes=Object.fromEntries(project.assets.filter(a=>sceneIds.has(a.id) && a.kind==='scene' && !a.archived)
+                    .map(a=>[a.id,a.name]));
                 const report=(entry,msg)=>entry.save({...entry.result,cameraPending:false,questions:[
                     ...(entry.result.questions || []),'镜头审核未采用，已保留首稿。'+msg]});
                 let reviewed;
@@ -1683,9 +1763,13 @@
             if (result.review && attempt===0) invalid(result.review);
             return {...result,questions:[...(Array.isArray(raw?.questions) ? raw.questions : []),...result.checks,result.review,plan?.warning].filter(Boolean)};
         });
+        return finishCameraDirection(ctx,batch,plan,result);
+    }
+
+    async function finishCameraDirection(ctx,batch,plan,result) {
         if (!plan?.plan) return result;
         if (ctx.cameraBatch) return {...result,cameraPending:true,cameraPlan:plan.plan};
-        batch.record(segId,{...result,cameraPending:true},revised=>{ result=revised; });
+        batch.record(ctx.segment.id,{...result,cameraPending:true},revised=>{ result=revised; });
         await batch.flush();
         return result;
     }

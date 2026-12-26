@@ -90,91 +90,21 @@
         return base;
     }
 
-    function qualifierKey(name) {
-        const s = String(name || '').normalize('NFKC').trim();
-        const m = s.match(/[（(]([^）)]+)[）)]/u);
-        if (m) {
-            const q = m[1].replace(/\s+/gu, '').toLowerCase();
-            if (/^(?:童年|幼年|小时候|少年|少女|儿童|孩童|年幼)$/u.test(q)) return '__young__';
-            return q;
-        }
-        // Treat "小白曦" / "小颜枫" / "童年白曦" / "幼年颜枫" as same age-stage qualifier as "白曦（童年）"
-        if (/^(?:小|童年|幼年|年幼的?|小时候的?)[\u4e00-\u9fa5]{2,3}$/u.test(s)) return '__young__';
-        return '';
-    }
-
-    function ageBaseKey(name) {
-        const stripped = String(name || '').normalize('NFKC').replace(/[（(][^）)]*[）)]/gu, '').trim();
-        const young = stripped.match(/^(?:小|童年|幼年|年幼的?|小时候的?)([\u4e00-\u9fa5]{2,3})$/u);
-        return nameKey(young ? young[1] : stripped);
-    }
-
     function isGenericRoleAlias(name) {
         if (engine.skills?.isGenericRoleAlias) return engine.skills.isGenericRoleAlias(name);
         return /^(?:老板|总裁|经理|老师|大叔|姐姐|哥哥|妹妹|弟弟|妈妈|爸爸|阿姨|叔叔|同学|同事|男友|女友|男朋友|女朋友)$/u.test(String(name || '').trim());
     }
 
     function matchEntry(list, name, aliases, options = {}) {
-        const target = cleanText(name, 100);
-        if (!target) return null;
-        const targetGender = options.gender ? normalizeGender(options.gender) : '';
-        const genderConflict = (item) => {
-            const itemGender = normalizeGender(item?.gender);
-            return Boolean(targetGender && itemGender && targetGender !== '无' && itemGender !== '无' && targetGender !== itemGender);
-        };
-        const exact = list.find(item => item.name === target && !genderConflict(item));
-        if (exact) return exact;
-        const targetQual = qualifierKey(target);
-        const targetKey = ageBaseKey(target);
-        const safeAliasKeys = new Set(
-            (aliases || []).filter(al => al && !isGenericRoleAlias(al)).map(ageBaseKey).filter(Boolean)
-        );
-        return list.find(item => {
-            if (genderConflict(item)) return false;
-            const itemQual = qualifierKey(item.name);
-            const itemKey = ageBaseKey(item.name);
-            // 1) Primary name matches existing primary name (including 小白曦 <-> 白曦（童年）!)
-            if (targetKey && targetKey === itemKey && targetQual === itemQual) return true;
-            // 2) Primary name matches an existing non-generic alias (or vice versa)
-            const itemSafeAliases = (item.aliases || []).filter(al => al && !isGenericRoleAlias(al));
-            if (targetKey && !isGenericRoleAlias(target) && itemSafeAliases.some(al => ageBaseKey(al) === targetKey && targetQual === qualifierKey(al))) {
-                return true;
-            }
-            if (itemKey && !isGenericRoleAlias(item.name) && safeAliasKeys.has(itemKey) && targetQual === itemQual) {
-                return true;
-            }
-            return false;
-        }) || null;
+        return engine.plan.findMergeTarget(list, name, aliases, options);
     }
 
-    /**
-     * Check whether a scene heading (e.g. "老面馆（夜）") is already covered by any scene in bible.scenes.
-     * Matches exact/alias OR strong core-place overlap with compatible time-of-day (day/night/flashback).
-     */
     function sceneCoversHeading(scenes, headingInfo) {
         if (!headingInfo?.sceneName) return true;
-        const hBase = nameKey(headingInfo.sceneName);
-        if (!hBase || hBase.length < 2) return true;
-        const hTime = String(headingInfo.timeOfDay || '');
-        const hIsNight = /夜|晚|深夜|凌晨|前夜/u.test(hTime);
-        const hIsFlashback = /回忆|闪回|前夜/u.test(hTime + headingInfo.sceneName);
-        const hIsRain = /雨/u.test(hTime + headingInfo.sceneName);
-
-        return (scenes || []).some(s => {
-            const sNames = [s.name, ...(s.aliases || [])].filter(Boolean);
-            const sFull = sNames.join(' ') + ' ' + String(s.timeOfDay || '');
-            const sIsNight = /夜|晚|深夜|凌晨|前夜/u.test(sFull);
-            const sIsFlashback = /回忆|闪回|前夜/u.test(sFull);
-            const sIsRain = /雨/u.test(sFull);
-            if (hIsFlashback !== sIsFlashback) return false;
-            if (hTime && s.timeOfDay && hIsNight !== sIsNight) return false;
-            if (hIsRain && !sIsRain && /晴|日/u.test(sFull)) return false;
-            return sNames.some(sn => {
-                const sb = nameKey(sn);
-                if (!sb || sb.length < 2) return false;
-                return sb === hBase || (sb.length >= 3 && hBase.includes(sb)) || (hBase.length >= 3 && sb.includes(hBase));
-            });
-        });
+        // A broad heading may span several matched spaces. Coverage needs at least
+        // one candidate. Only the segment's own binding can choose between ties.
+        const candidates = (scenes || []).map((entry,i) => ({...entry,kind:'scene',id:'scene_'+i}));
+        return engine.plan.sceneHeadingCandidates(candidates,headingInfo).length > 0;
     }
 
     function normalizeExtractedGroups(raw) {
@@ -250,7 +180,7 @@
 
         for (const raw of groups.props) {
             const name = cleanText(raw?.name, 80);
-            if (!name || engine.skills?.isExcludedEverydayProp?.(name)) continue;
+            if (!name || engine.skills?.isExcludedEverydayProp?.(name,raw)) continue;
             const aliases = uniqueStrings(raw?.aliases, 60);
             const found = matchEntry(next.props, name, aliases);
             const entry = {
@@ -283,7 +213,7 @@
                 : asset.kind === 'prop'
                     ? project.bible.props
                     : [];
-        return matchEntry(list || [], asset.name, asset.aliases || []);
+        return matchEntry(list || [], asset.name, asset.aliases || [], {gender:asset.gender});
     }
 
     // rht: nearest complete scripts first (next episode wins a tie), then chronological order.
@@ -367,7 +297,7 @@
                     if (item?.name && item.prompt) prompts.set(kind + ':' + item.name.trim(),item);
                 }
             }
-            // Deterministic scene-heading + flashback-location coverage check (aligning AIFISHER Tmt)
+            // Check source locations before accepting the set of assets.
             const missingScenes = [];
             const seenH = new Set();
             for (const h of scriptHeadings) {
@@ -405,7 +335,7 @@
                 const synthScenes = [];
                 for (const h of missingScenes) {
                     const excerptLines = parsedLines
-                        .filter(l => l.headingInfo && l.headingInfo.sceneName === h.sceneName && (l.kind === 'action' || l.kind === 'heading'))
+                        .filter(l => l.headingInfo?.fullLabel === h.fullLabel && (l.kind === 'action' || l.kind === 'heading'))
                         .slice(0, 10)
                         .map(l => l.text.replace(/^△\s*/u, ''));
                     const excerpt = excerptLines.join(' ').slice(0, 420);
@@ -461,9 +391,8 @@
         const style = project?.style || '真人写实';
         const ratio = project?.ratio || '9:16';
 
-        const findAsset = (kind, entry) => assets.find(a =>
-            a.kind === kind && (a.name === entry.name || nameKey(a.name) === nameKey(entry.name))
-        );
+        const findAsset = (kind, entry) => matchEntry(assets.filter(a=>a.kind===kind),
+            entry.name,entry.aliases,{gender:entry.gender});
 
         const charList = [...bible.characters];
         for (const a of assets.filter(x => x.kind === 'character')) {

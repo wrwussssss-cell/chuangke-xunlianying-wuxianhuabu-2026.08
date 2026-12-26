@@ -1101,3 +1101,12 @@ test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ub
     assert.match(p01Compiled.prompt, /鲁家婆母是画外声音来源。本段仅闻其声，该人物始终不出镜。/);
     assert.equal(p01Compiled.syncedAssetIds?.includes('c_pomo'), false, 'Off-screen shouting speaker must not occupy a visual portrait slot');
 });
+
+test('场景提取共用原文语境，普通物件按独立剧情用途及可读文字保留',()=>{
+    const eng=createEngineSandbox(),r=eng.skills.RUNTIME_RULES;
+    assert.ok(r.ASSETS_EXTRACT_CONTRACT.includes(r.SCENE_WRITING));
+    assert.ok(r.ASSETS_EXTRACT_CONTRACT.replace(r.SCENE_WRITING,r.GPT_3D_CY.scene).includes('沿剧本动作'));
+    assert.equal(eng.skills.isExcludedEverydayProp('钱包'),true);
+    assert.equal(eng.skills.isExcludedEverydayProp('钱包',{role:'归还失主的关键证据'}),false);
+    assert.equal(eng.skills.isExcludedEverydayProp('手机',{visibleText:['清单']}),false);
+});

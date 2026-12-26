@@ -543,8 +543,7 @@ function updateEpisode(episode,revised){
     commit({...project,episodes:project.episodes.map(item => item.id === episode.id ? {...item,...revised} : item)});
 }
 function episodeBoundAssets(episode = selectedEpisode()){
-    return [...new Set((episode?.segments || []).flatMap(segment => segment.assets || []))]
-        .map(id => project.assets.find(asset => asset.id === id) || {id,name:'已缺失的资产'});
+    return assetsNeeded(episode);
 }
 function assetsNeeded(episode = selectedEpisode()){
     return [...new Set((episode?.segments || []).flatMap(segment => visualAssetIds(segment)))]
@@ -610,7 +609,7 @@ function checkEpisodeAssetBindings(episode){
     for(const [index,segment] of episode.segments.entries()){
         const missing = missingSegmentSpeaker(segment);
         if(missing) throw new Error('第 '+(index+1)+' 段的说话人「'+missing.speaker+'」缺少唯一对应的造型。请核对本集资产与该段的引用。');
-        checkCharacterLooks(segment.assets,project.assets);
+        checkCharacterLooks(visualAssetIds(segment),project.assets,segment);
     }
 }
 function confirmEpisodeAssets(episode){
@@ -1502,16 +1501,76 @@ function isDisembodiedVoiceAsset(asset,speakerName = '',segment = null){
     if(isCaptionOrNarratorSpeaker(name)) return true;
     return /^(?:(?:AI|人工智能|金手指|任务|提示|电子|机械|广播|导航)?系统|旁白|画外音|系统音|系统提示音?|广播(?:声|员)?|报站(?:声|广播)?|机械音|电子音)$/iu.test(name);
 }
-function phoneOnlyAssetIds(){ return new Set(); }
-function visualAssetIds(segment){ return Array.isArray(segment?.assets) ? segment.assets : []; }
-function phoneOnlyInEpisode(){ return false; }
-function hasMixedCharacterLooks(ids,assets){
-    const people = assets.filter(asset=>asset.kind === 'character' && ids.includes(asset.id));
-    return new Set(people.map(characterIdentity)).size !== people.length;
+function phoneOnlyAssetIds(segment,assets = project.assets){
+    const dialogue = Array.isArray(segment?.dialogue) ? segment.dialogue : [];
+    if(!dialogue.some(d=>d.phoneOnly || d.mode === 'phone')) return new Set();
+    // 与成稿使用同一说话人映射。声源留给对白，带有出镜依据的角色仍参加画面引用。
+    const cast = assets.filter(a=>a.kind === 'character' && segment.assets?.includes(a.id) && !a.archived);
+    const lines = window.DramaEngine?.videoPrompt?.mapDialogueToSubjects?.(dialogue,cast,cast) || [];
+    const visible = new Set([...(segment.presence?.presentCharacterIds || []),
+        ...(segment.storyboardData?.shots || []).flatMap(shot=>shot.visibleCharacterIds || [])]);
+    const sound = new Set();
+    for(const line of lines){
+        if(!line.characterId) continue;
+        if(line.phoneOnly && !line.remoteCutaway) sound.add(line.characterId);
+        else visible.add(line.characterId);
+    }
+    for(const id of visible) sound.delete(id);
+    return sound;
 }
-function checkCharacterLooks(ids,assets){
-    if(hasMixedCharacterLooks(ids,assets)){
-        throw new Error('本段同时引用了同一角色的多个造型。请按剧情阶段拆段，并给每段选择对应的造型。');
+function visualAssetIds(segment){
+    const ids = Array.isArray(segment?.assets) ? segment.assets : [];
+    const sound = phoneOnlyAssetIds(segment);
+    return sound.size ? ids.filter(id=>!sound.has(id)) : ids;
+}
+function phoneOnlyInEpisode(asset,episode){
+    if(asset?.kind !== 'character') return false;
+    const used = episode?.segments?.filter(s=>s.assets?.includes(asset.id)) || [];
+    return used.length > 0 && used.every(s=>phoneOnlyAssetIds(s).has(asset.id));
+}
+function separateLookBeats(looks,segment){
+    // 先看已编排的实拍镜头。未编排时仅采纳原剧本独立动作行，角色表与声音均不证明出镜。
+    const shots = segment?.storyboardData?.shots;
+    let beats;
+    if(shots?.some(shot=>Array.isArray(shot.visibleCharacterIds))){
+        beats = shots.map(shot=>new Set(shot.visibleCharacterIds || []));
+    }else{
+        const labels = new Map();
+        for(const a of looks){
+            for(const text of [a.name,...(Array.isArray(a.aliases) ? a.aliases : [])]){
+                const key = characterKey(String(text || ''));
+                if(!key) continue;
+                if(!labels.has(key)) labels.set(key,a.id);
+                else if(labels.get(key)!==a.id) labels.set(key,null);
+            }
+        }
+        const names = [...labels.keys()].sort((a,b)=>b.length-a.length);
+        beats = String(segment?.source || '').split(/\r?\n/u).filter(row=>/^\s*△/u.test(row)).map(row=>{
+            const seen = new Set();
+            let text = characterKey(row);
+            for(const name of names){
+                if(!text.includes(name)) continue;
+                if(labels.get(name)) seen.add(labels.get(name));
+                text = text.replaceAll(name,'\0');
+            }
+            return seen;
+        });
+    }
+    return beats.every(ids=>looks.filter(a=>ids.has(a.id)).length<=1) &&
+        looks.every(a=>beats.some(ids=>ids.has(a.id)));
+}
+function checkCharacterLooks(ids,assets,segment){
+    const groups = new Map();
+    for(const asset of assets){
+        if(asset.kind!=='character' || !ids.includes(asset.id)) continue;
+        const key = characterIdentity(asset);
+        if(!groups.has(key)) groups.set(key,[]);
+        groups.get(key).push(asset);
+    }
+    for(const looks of groups.values()){
+        if(looks.length>1 && !separateLookBeats(looks,segment)){
+            throw new Error('本段同时引用了同一角色的多个造型，未能确认各自独立出镜。请核对对应造型或按剧情阶段拆段。');
+        }
     }
 }
 function isBathingLookAsset(asset){
@@ -2098,7 +2157,8 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
         onEpisode?.(fixed,'拆段与资产绑定');
         const planned = await eng.plan.planEpisodeAndAssets({
             episode:fixed,scriptText:outline[epIdx].source,settings,context:epContext,
-            project,llm,message,uid,newAsset,isCancelled:()=>Boolean(planning?.cancelled || (automatic && pauseBatch)),
+            referenceLimit:segmentImageLimit(),project,llm,message,uid,newAsset,
+            isCancelled:()=>Boolean(planning?.cancelled || (automatic && pauseBatch)),
         });
         if(automatic && pauseBatch) return;
         const episodes = project.episodes.map((ep,i)=>i === epIdx ? {
@@ -2106,6 +2166,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
             segments:planned.segments,partsDone:1,partsTotal:1,planSceneCheckpoint:null,planFailure:null,
         } : ep);
         commit({...project,assets:planned.assets,episodes,generatedOutline:outline,
+            questions:[...new Set([...(project.questions || []),...(planned.questions || [])])],
             nextPart:episodes.reduce((s,e)=>s+(e.partsDone || 0),0),
             totalParts:episodes.reduce((s,e)=>s+(e.partsTotal || 1),0),planStale:false});
         void syncProjectBibleWorkspace(project);
@@ -3217,7 +3278,7 @@ async function reviseActiveSegment(){
     const vpEng = requireCleanEngine('videoPrompt').videoPrompt;
     const input = await preparePromptInputs(episode,seg,vpEng,llmOptions.planner,true);
     const res = await vpEng.reviseDramaTarget({
-        targetKind:'segment',target:input.segment,enforceMinCuts:true,instruction:instruction.trim(),
+        targetKind:'segment',target:input.segment,enforceMinCuts:true,cameraDirection:true,instruction:instruction.trim(),
         project,episode:input.episode,references:input.references,llm,message,
         llmOptions,
     });
@@ -4006,7 +4067,7 @@ function renderRefs(segment){
             if(!nextAsset || (images >= limit && activeVersion(nextAsset) && nextAsset.referenceMode !== 'text' && !chenyuTextFallback(seg,nextAsset.id))){
                 throw new Error('每段最多可引用 '+limit+' 张参考图。');
             }
-            checkCharacterLooks([...seg.assets,candidate.value],project.assets);
+            checkCharacterLooks([...seg.assets,candidate.value],project.assets,{source:seg.source});
             withSegment({...seg,assets:[...seg.assets,candidate.value]});
             renderSegments();
         });
@@ -6516,7 +6577,7 @@ function prepareSegmentVideo(segment,allowDraftSave = false,episode = null,{dire
     if(retrySameInput) return {mapping,prompt:original.prompt,refs,snapshot:original};
     const editorPrompt = formatVideoPrompt(seg.prompt,seg);
     if(!editorPrompt) throw new Error('请先填写本段视频提示词。');
-    checkCharacterLooks(seg.assets,project.assets);
+    checkCharacterLooks(visualAssetIds(seg),project.assets,seg);
     checkVideoPictureCapacity(refs,mapping);
     if(!direct){
         checkPromptPictures(editorPrompt,refs,seg.assets);
@@ -7509,51 +7570,38 @@ async function runFullAutoPromptsOnly(episodeId,label,progress){
         progress(label+' · 已有提示词 '+doneCount+' 段自动跳过，仅编排剩余 '+queue.length+' 段','prompt');
     }
     const issues = [];
-    // 续审与新写分批，避免重启后把已落盘的首稿重新送去规划或改写。
-    const groups = [];
-    const canResume = seg=>Boolean(seg.cameraReviewPending && seg.prompt && !promptChanged(seg));
-    for(const seg of queue){
-        const resume = canResume(seg);
-        if(groups.at(-1)?.resume !== resume || groups.at(-1).ids.length === 8) groups.push({resume,ids:[]});
-        groups.at(-1).ids.push(seg.id);
-    }
-    for(const {resume,ids} of groups){
+    // 后段读取的是前段已保存的终稿。中断时保留首稿和预案，继续只补待审步骤。
+    for(const {id} of queue){
         if(stopped()) break;
         const ep = autoEp();
-        const group = ids.map(id=>ep.segments.find(item=>item.id===id)).filter(Boolean);
-        if(!group.length) continue;
+        const current = ep.segments.find(s=>s.id === id);
+        if(!current || current.archived || current.deletedAt || !promptWorkPending(current)) continue;
+        const resume = current.cameraReviewPending && current.prompt && !promptChanged(current);
         const llmOptions = videoPromptOptions();
         const cameraBatch = requireCleanEngine('videoPrompt').videoPrompt.createCameraBatch?.({
-            episode:ep,segments:group,project,llm:request,llmOptions,message,
+            episode:ep,segments:[current],project,llm:request,llmOptions,message,
         });
-        const loc = (detail,id)=>({detail,stage:'segments',phase:'prompt',currentEpisodeId:episodeId,currentSegmentId:id,currentAssetId:''});
-        const pending = [];
-        for(const seg of group){
-            if(stopped()) break;
-            const latest = autoEp();
-            const current = latest.segments.find(item=>item.id === seg.id);
-            if(!current || current.archived || current.deletedAt) continue;
-            const pos = latest.segments.indexOf(current)+1;
-            const detail = label+' · 第 '+pos+'/'+latest.segments.length+' 段 · '+current.title+(resume ? ' · 恢复导演核对' : ' · 编排提示词');
-            progress(detail,'prompt');
-            try {
-                if(resume){
-                    if(!canResume(current)) continue;
-                    resumeCameraReview(cameraBatch,latest,current,request,llmOptions);
-                    pending.push(current.id);
-                } else if(await writePrompt(current,latest,{allowWithoutImages:true,cameraBatch,cameraRequest:request,llmOptions})) pending.push(current.id);
-            } catch(error){
-                if(!stopped()) issues.push({error,location:loc(detail,current.id)});
-            }
-        }
-        if(!cameraBatch || stopped()) continue;
-        const detail = label+' · 导演核对 '+pending.length+' 段分镜';
-        if(pending.length) progress(detail,'prompt');
-        if(stopped()) break;
+        const pos = ep.segments.indexOf(current)+1;
+        const step = label+' · 第 '+pos+'/'+ep.segments.length+' 段 · '+current.title;
+        let detail = step+(resume ? ' · 恢复导演核对' : ' · 编排提示词');
+        progress(detail,'prompt');
         try {
+            if(stopped()) break;
+            if(resume) resumeCameraReview(cameraBatch,ep,current,request,llmOptions);
+            else if(!await writePrompt(current,ep,{allowWithoutImages:true,cameraBatch,cameraRequest:request,llmOptions})) continue;
+            if(stopped()) break;
+            detail = step+' · 导演核对';
+            if(!resume) progress(detail,'prompt');
+            if(stopped()) break;
             await cameraBatch.flush();
+            if(!stopped() && autoEp().segments.find(s=>s.id === id)?.cameraReviewPending){
+                // 审核期间用户已修改或发起任务，放弃迟到的回包，交由全自动收尾核对。
+                break;
+            }
         } catch(error){
-            if(!stopped()) issues.push({error,location:loc(detail,pending[0] || group[0].id)});
+            if(stopped()) break;
+            issues.push({error,location:{detail,stage:'segments',phase:'prompt',currentEpisodeId:episodeId,currentSegmentId:id,currentAssetId:''}});
+            if(autoEp().segments.find(s=>s.id === id)?.cameraReviewPending) break;
         }
     }
     return issues;

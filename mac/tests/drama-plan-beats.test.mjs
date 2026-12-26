@@ -28,6 +28,69 @@ const proposals = [
         plannedBeats:[{sourceText:'伪造内容',assetIds:[]}]},
 ];
 
+const fiveRows=['1-1、庭院 夜 外','人物：阿甲、阿乙','△阿甲背着手叹气。','阿甲：不要走！','阿乙：我会回来的。'];
+function isolatedPlan(scriptText,respond) {
+    const {plan}=load();
+    let seq=0;
+    return plan.planEpisodeAndAssets({scriptText, episode:{id:'e',title:'归来'}, project:{assets:[]},
+        uid:()=> 's'+(++seq), llm:async(_,user)=>({segments:respond(user)})});
+}
+
+test('缺少一个结束行号先纠错，恢复完整行号后按原文取回全部对白',async()=>{
+    const calls=[];
+    const out=await isolatedPlan(fiveRows.join('\n'),user=>{
+        calls.push(user);
+        return calls.length===1 ? [{startLine:1,endLine:3},{startLine:4}] :
+            [{startLine:'1',endLine:'3'},{startLine:'4',endLine:'5'}];
+    });
+    assert.equal(calls.length,2);
+    assert.match(calls[1],/第 2 段.*endLine/);
+    assert.deepEqual(out.segments.flatMap(s=>s.source.split(/\n+/u)).join('\n'),fiveRows.join('\n'));
+    assert.equal(out.segments.flatMap(s=>s.dialogue.map(l=>l.speaker+l.text)).join('/'),'阿甲不要走！/阿乙我会回来的。');
+});
+
+test('混合格式、空正文、伪行号、旧正文不全都不能保存成空段或错段',async()=>{
+    const text=fiveRows.join('\n');
+    for (const invalid of [
+        [{startLine:1,endLine:3},{startLine:4}],
+        [{startLine:1,endLine:3},{source:fiveRows.slice(3).join('\n')}],
+        [{title:'未给行号'}],[null],[{source:'  '}],[{source:'△她跑了。'}],
+        [{source:fiveRows.slice(0,4).join('\n')}],
+        ...[null,false,'',' ','2.5',{},[1]].map(value=>[{startLine:value,endLine:5,source:text}]),
+    ]) {
+        let calls=0;
+        await assert.rejects(isolatedPlan(text,()=>{calls++;return invalid;}),/原稿已保留/);
+        assert.equal(calls,3);
+    }
+});
+
+test('旧版正文允许省略场次和人物表，保留真实的重复对白和声源，去重不能损失原文',async()=>{
+    const repeated='阿甲：不要走！';
+    const end='阿乙内心声：我会回来的。';
+    const script=[...fiveRows.slice(0,3),repeated,repeated,end].join('\n');
+    const out=await isolatedPlan(script,()=>[
+        {source:fiveRows[2]}, {source:repeated},{source:repeated},{source:end},
+    ]);
+    assert.equal(out.segments.length,4);
+    assert.equal(out.segments[3].dialogue[0].mode,'inner');
+    const legacy=await isolatedPlan(fiveRows.join('\n'),()=>[
+        {source:fiveRows[2]},{source:repeated},{source:repeated},{source:fiveRows[4]},
+    ]);
+    assert.equal(legacy.segments.length,3);
+    assert.equal(legacy.segments[2].dialogue[0].text,'我会回来的。');
+});
+
+test('旧正文超过四千字保留尾句，超过解析器长度上限明确拒绝且不发送半集',async()=>{
+    const body='△'+'跑'.repeat(4500)+'。\n阿乙：'+'等'.repeat(1001)+'到了。';
+    const legacy=await isolatedPlan(body,()=>[{source:body}]);
+    assert.equal(legacy.segments[0].source,body);
+    assert.ok(legacy.segments[0].dialogue[0].text.endsWith('到了。'));
+    const long='△'+'跑'.repeat(50000)+'。\n阿乙：终于到了。';
+    let calls=0;
+    await assert.rejects(isolatedPlan(long,()=>{calls++;return [];}),/50,000.*已保留全文/);
+    assert.equal(calls,0);
+});
+
 async function plan(binding) {
     const {plan} = load();
     const episode = {id:'episode',title:'离开',adaptedScript:lines.join('\n')};
@@ -171,14 +234,112 @@ test('先拆超长拍再并相邻短拍，仅记录实际装入本段的行，�
     const text = Array.from({length:5},(_,i) => '艾琳：' + (i+1) + '回来'.repeat(15) + '。');
     const parsed = script.parseScriptLines(text.join('\n'));
     const fitted = structuredClone(plan.fitStudioProposals(parsed,[
-        {startLine:1,endLine:3,title:'前半',assetIds:['actor']},
-        {startLine:4,endLine:4,title:'后半',assetIds:['actor']},
-        {startLine:5,endLine:5,title:'结尾',boundary:'break',assetIds:['actor']},
+        {startLine:1,endLine:3,title:'前半',assetIds:['hall','actor']},
+        {startLine:4,endLine:4,title:'后半',assetIds:['hall','actor']},
+        {startLine:5,endLine:5,title:'结尾',boundary:'break',assetIds:['hall','actor']},
     ],15,assets));
     assert.deepEqual(fitted.map(s => [s.startLine,s.endLine,s.duration]),[[1,2,13],[3,4,13],[5,5,7]]);
     assert.deepEqual(fitted[1].plannedBeats.map(b => b.sourceText),text.slice(2,4));
-    assert.deepEqual(fitted[1].plannedBeats.map(b => b.assetIds),[['actor'],['actor']]);
+    assert.deepEqual(fitted[1].plannedBeats.map(b => b.assetIds),[['hall','actor'],['hall','actor']]);
     assert.ok(!fitted[0].plannedBeats && !fitted[2].plannedBeats);
+});
+
+test('VSe 只合并有可用场景的短拍，不以虚构场景、已移除场景或错误时段占位', () => {
+    const {script,plan} = load();
+    const parsed = script.parseScriptLines('△擦去窗上的雨水。\n△另一边，墙上挂钟摆动。');
+    const catalog = [...assets,{id:'old',kind:'scene',name:'旧屋',archived:true}];
+    for (const id of ['old','unknown','actor']) {
+        const fitted = plan.fitStudioProposals(parsed,[
+            {startLine:1,endLine:1,assetIds:['hall']},
+            {startLine:2,endLine:2,assetIds:[id]},
+        ],15,catalog);
+        assert.equal(fitted.length,2);
+        assert.match(fitted[1].shortReason,/缺少主场景/);
+    }
+    assert.equal(plan.findSceneForHeading([{id:'s',kind:'scene',name:'车站（夜）'}],
+        {sceneName:'车站', timeOfDay:'日'}),null);
+    const [packed] = plan.fitStudioProposals(script.parseScriptLines(lines.slice(0,4).join('\n')),[
+        {startLine:1,endLine:3,assetIds:['actor'],start:'进门',end:'错位'},
+        {startLine:4,endLine:4,assetIds:['hall'],end:'告别',boundaryAfter:'scene'},
+    ],15,assets);
+    assert.equal(packed.endLine,4);
+    assert.deepEqual([packed.start,packed.end,packed.boundaryAfter],['进门','告别','scene']);
+});
+
+test('显式缺场景不回填旧图，段内实际切换场景不被上一段场头覆盖，问题随计划保存', async () => {
+    const {plan} = load();
+    let index=0, candidates;
+    const result = await plan.planEpisodeAndAssets({
+        episode:{id:'e'},uid:()=> 's'+(++index),
+        scriptText:'1-1、车站 日 外\n△艾琳站定。\n△切至山下的候车棚。',
+        project:{assets:[...assets,{id:'shed',kind:'scene',name:'候车棚'}]},
+        llm:async(_,input)=>{
+            if (!input.startsWith('{')) return {questions:['确认时间'],segments:[
+                {startLine:1,endLine:2,assetIds:['A01','A02']},
+                {startLine:3,endLine:3,assetIds:['A04'],boundary:'break'},
+            ]};
+            candidates=JSON.parse(input).segments;
+            return {questions:['缺少站外实景','确认时间'],bindings:[
+                {segmentId:'s1',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[]},
+                {segmentId:'s2',primarySceneId:'shed',sceneIds:['shed']},
+            ]};
+        },
+    });
+    assert.deepEqual(candidates[1].candidateAssetIds,['shed']);
+    assert.deepEqual(structuredClone(result.segments.map(s=>[s.sceneId,s.assets])),[['',[]],['shed',['shed']]]);
+    assert.deepEqual(structuredClone(result.questions.slice(0,2)),['确认时间','缺少站外实景']);
+    assert.equal(result.questions.filter(q=>q==='确认时间').length,1);
+});
+
+test('绑定使用本次拆段正文与完整场景定义，重复回包不以后一个覆盖前一个', async () => {
+    const {plan} = load();
+    let payload;
+    const description='室内的陈设与灯光。'.repeat(24)+'窗在门的右侧。';
+    const scriptText=lines.join('\n');
+    const result=await plan.planEpisodeAndAssets({
+        episode:{id:'e',adaptedScript:'旧稿'},scriptText,uid:()=> 's',
+        project:{assets:[{...assets[0],description},...assets.slice(1)]},
+        llm:async(_,input)=>{
+            if (!input.startsWith('{')) return {segments:[{startLine:1,endLine:6,assetIds:['A01']}]};
+            payload=JSON.parse(input);
+            return {bindings:[
+                {segmentId:'s',primarySceneId:'hall'},
+                {segmentId:'s',primarySceneId:null},
+            ]};
+        },
+    });
+    assert.equal(payload.episodeScript,scriptText);
+    assert.equal(payload.assets[0].description,description);
+    assert.equal(result.segments[0].sceneId,'hall');
+    assert.ok(result.questions.some(q=>q.includes('重复')));
+});
+
+test('后续绑定支持晨羽八图，普通线路六图，装段始终按六图判断，超额项目可追查', async () => {
+    const {plan} = load();
+    const props=Array.from({length:5},(_,i)=>({id:'p'+i,kind:'prop',name:'器材'+i}));
+    const catalog=[...assets,...props];
+    for (const referenceLimit of [undefined,8]) {
+        let index=0, inputLimit;
+        const result=await plan.planEpisodeAndAssets({
+            episode:{id:'e'},project:{assets:catalog},uid:()=> 's'+(++index),referenceLimit,
+            scriptText:'△她推门。\n△她清点器材。',
+            llm:async(_,input)=>{
+                if (!input.startsWith('{')) return {segments:[
+                    {startLine:1,endLine:1,assetIds:['A01','A02','A03']},
+                    {startLine:2,endLine:2,assetIds:['A01','A04','A05','A06','A07','A08']},
+                ]};
+                inputLimit=JSON.parse(input).referenceLimit;
+                return {bindings:[
+                    {segmentId:'s1',primarySceneId:'hall',characterIds:['actor'],propIds:['letter',...props.map(p=>p.id)]},
+                    {segmentId:'s2',primarySceneId:'hall',propIds:props.map(p=>p.id)},
+                ]};
+            },
+        });
+        assert.equal(result.segments.length,2);
+        assert.equal(inputLimit,referenceLimit || 6);
+        assert.equal(result.segments[0].assets.length,inputLimit);
+        assert.equal(result.questions.some(q=>q.includes('器材4')),inputLimit===6);
+    }
 });
 
 test('缺行或重叠时不把不完整拍点带给编排', () => {
