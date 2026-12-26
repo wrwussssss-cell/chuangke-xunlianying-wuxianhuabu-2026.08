@@ -191,3 +191,41 @@ test('多人场中唯一发声者可以将独白原句并入心声，缺句、�
         assert.equal(out.paced,accepted,candidate);
     }
 });
+
+test('精修拆出表演行只认同场唯一角色、紧邻的完整动作、原位原句及原声源',async()=>{
+    const {script} = harness(fresh());
+    const source=['1-1、排练厅 日 内','人物：邓岚、田宁',
+        '△舞台两侧的工作灯刚亮，田宁从后台抱来一箱道具，邓岚与她逐一核对清单上的数量。',
+        '田宁：今天要试两场戏，先排哪一场？','邓岚：先看场地。',
+        '邓岚放下秒表：等灯光师准备好再开始。','田宁：行，我先去检查幕布。',
+        '△田宁沿着舞台侧边走到角落，拉开帘子看了一眼，点头示意。'].join('\n');
+    const cue='△邓岚放下秒表。';
+    const candidate=source.replace('邓岚放下秒表：',cue+'\n邓岚：');
+    const outcome=async (before,after)=>(await script.tightenEpisodeScript({
+        script:before,epNum:1,llm:async()=>({script:after}),
+    })).paced;
+    assert.equal(await outcome(source,candidate),true);
+    assert.equal(script.parseScriptLines(source).find(t=>t.dialogueText?.startsWith('等灯光师')).speaker,'邓岚放下秒表');
+    for(const bad of [
+        candidate.replace(cue,''),
+        candidate.replace(cue,'△邓岚放下纸杯。'),
+        candidate.replace(cue,'△田宁放下秒表。'),
+        candidate.replace(cue,'字幕：邓岚放下秒表。'),
+        candidate.replace(cue,cue+'\n△田宁转身。'),
+        candidate.replace('等灯光师','不用等灯光师'),
+        candidate.replace('邓岚：等','田宁：等'),
+        candidate.replace('邓岚：等','邓岚内心声：等'),
+        candidate.replace('邓岚：先看场地。\n','').replace('再开始。','再开始。\n邓岚：先看场地。'),
+        candidate.replace('人物：邓岚、田宁','人物：田宁'),
+    ]) assert.equal(await outcome(source,bad),false,bad);
+    for(const label of ['邓岚青','邓岚的哥哥']){
+        const tagged=source.replace('、田宁','、田宁、'+label).replace('邓岚放下秒表：',label+'放下秒表：');
+        const shortened=tagged.replace(label+'放下秒表：','△'+label+'放下秒表。\n邓岚：');
+        assert.equal(await outcome(tagged,shortened),false);
+        assert.equal(await outcome(tagged,shortened.replace('、'+label,'')),false);
+        assert.equal(await outcome(tagged.replace('、'+label,''),shortened),false);
+    }
+    const phone=source.replace('放下秒表：','放下秒表（电话中）：');
+    assert.equal(await outcome(phone,candidate.replace('邓岚：等','邓岚（电话中）：等')),true);
+    assert.equal(await outcome(phone,candidate),false);
+});

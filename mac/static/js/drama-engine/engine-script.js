@@ -826,8 +826,8 @@
     // Skill 24.2 permits solo speech to become inner voice, adjacent turns to merge
     // and transit scenes to move into the next opening action. Check their evidence.
     function pacingTrace(script) {
-        const scenes=[];
-        for (const line of parseScriptLines(script)) {
+        const scenes=[], lines=parseScriptLines(script);
+        for (const [i,line] of lines.entries()) {
             if (line.kind==='heading') {
                 scenes.push({...line.headingInfo,turns:[],opening:'',actions:[],cast:[]});
                 continue;
@@ -839,7 +839,12 @@
                 scene.actions.push(line.text);
                 if (!scene.opening && !scene.turns.length) scene.opening=line.text;
             }
-            if (line.speaker) scene.turns.push({speaker:line.speaker,mode:line.mode,text:line.dialogueText});
+            if (line.speaker) {
+                const prior=lines[i-1];
+                const cue=prior?.kind==='action' && /^[△▲]/u.test(prior.text)
+                    ? prior.text.slice(1).trim().replace(/[。.!！]$/u,'') : '';
+                scene.turns.push({speaker:line.speaker,mode:line.mode,text:line.dialogueText,cue});
+            }
         }
         return scenes;
     }
@@ -890,6 +895,20 @@
         return i===spoken.length;
     }
 
+    // When a performance cue moves out of a speaker label, require the entire
+    // label as its own action immediately before the same utterance. Never
+    // shorten a cast name, or infer an alias from a shared name prefix.
+    function speakerWithDetachedCue(turn,at,scene,next) {
+        const revised=next.turns[at];
+        if (!revised || revised.speaker===turn.speaker || revised.cue!==turn.speaker ||
+            revised.mode!==turn.mode || revised.text!==turn.text || !turn.speaker.startsWith(revised.speaker)) return turn;
+        for (const cast of [scene.cast,next.cast]) {
+            const candidates=cast.filter(name=>turn.speaker.startsWith(name));
+            if (candidates.length!==1 || candidates[0]!==revised.speaker) return turn;
+        }
+        return {...turn,speaker:revised.speaker};
+    }
+
     function pacingIssue(before,after,questions) {
         let j=0, pending=[];
         for (const [index,scene] of before.entries()) {
@@ -906,7 +925,10 @@
             }
             const solo=(scene.cast.length===1 && scene.turns.every(t=>t.speaker===scene.cast[0])) ||
                 (samePlace && scene.intExt===next.intExt && preservedMonologue(scene,next));
-            const expected=scene.turns.map(t=>solo && t.mode==='spoken' ? {...t,mode:'solo'} : t);
+            const expected=scene.turns.map((t,i)=>{
+                if (solo && t.mode==='spoken') return {...t,mode:'solo'};
+                return samePlace && scene.intExt===next.intExt ? speakerWithDetachedCue(t,i,scene,next) : t;
+            });
             if (!samePlace || scene.intExt!==next.intExt) {
                 if (fewerScenes && expected.every(t=>['solo','inner','voiceover'].includes(t.mode)) && openingKeepsTransit(scene,next)) {
                     pending.push(...expected.map(t=>t.mode==='solo' ? {...t,mode:'inner'} : t));
