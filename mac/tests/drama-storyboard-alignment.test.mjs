@@ -191,3 +191,20 @@ test('移除画外音人物图再定向修改，旧图号有空位也不和场�
     assert.match(result.prompt,/<Subject 3>是展厅场景/);
     assert.ok(!result.syncedAssetIds?.includes('friend'));
 });
+
+test('定向改机位时用返回的演员 ID 核对临时加戏，动作里的简称不会绕过检查',async()=>{
+    const eng=createEngineSandbox();
+    const ctx=setup(null);
+    ctx.project.assets=[...assets,{id:'boss',kind:'character',name:'展厅负责人'}];
+    const speaking=shot('小晴叹气，阿宁站在门边',[line('lead','我昨天把信寄走了。',true),line('friend','真的？')]);
+    ctx.segment.storyboardData=board(speaking);
+    let attempts=0;
+    const result=await eng.videoPrompt.reviseDramaTarget({...ctx,target:ctx.segment,targetKind:'segment',instruction:'改为近景',
+        llm:async(_,input)=>{
+            if(!attempts++)return wrap({...board(shot('画面切到负责人查信'),speaking),characterIds:['lead','friend','boss']});
+            assert.match(input,/展厅负责人/);
+            return wrap(board(speaking));
+        }});
+    assert.equal(attempts,2);
+    assert.doesNotMatch(result.prompt,/查信/);
+});

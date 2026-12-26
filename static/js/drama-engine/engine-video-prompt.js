@@ -1166,6 +1166,7 @@
             }
             const updated = oneTarget(raw,'segments',target.id);
             const result = finishStoryboard({...ctx,segment:target},updated.storyboard,raw.characters);
+            if (result.review) invalid(result.review);
             return {...result,kind:'segment',questions};
         });
     }
@@ -1193,11 +1194,17 @@
 
     // Confirm unexpected cutaways against the *visual* beats of a staged script.
     // Leave unscripted prose and explicit cross-scene actions to the storyboard director.
-    function reviewExtraShots(segment, references, compiled, lines) {
+    function reviewExtraShots(segment, references, compiled, lines, storyboard, assets, instruction) {
         const actions = String(segment.source || '').split(/\r?\n/u).filter(s=>s.trim().startsWith('△'));
         if (!actions.length || !lines.some(d=>d.mode==='inner') || !references.some(isSceneRef)) return '';
         const visual = actions.join('\n');
-        const extra = compiled.compiledRefs.filter(r=>{
+        // The director may use a shorter name in action text. Prefer declared cast IDs
+        // over inference from prose, even when the compiler has pruned the unused slot.
+        const declared = new Set(storyboard.characterIds.filter(id=>!storyboard.voiceOnlyCharacterIds.includes(id)));
+        const candidates = [...compiled.compiledRefs,...assets.filter(a=>declared.has(a.id)
+            && !compiled.compiledRefs.some(r=>r.id===a.id))];
+        const extra = candidates.filter(r=>{
+            if (instruction && (instruction.includes(r.name) || segment.storyboardData?.characterIds?.includes(r.id))) return false;
             if (r.voiceOnlyInSegment || isPropRef(r) || references.some(a=>a.id===r.id)) return false;
             if (lines.some(d=>d.characterId===r.id)) return false;
             const names = [r.name,r.characterName,...(r.aliases || [])].map(nameKey).filter(Boolean);
@@ -1235,7 +1242,7 @@
             requireScene:projectAssets.some(a=>a.kind==='scene'),enforceMinCuts:Boolean(ctx.enforceMinCuts)});
         errors.push(...check.errors);
         if (errors.length) invalid(errors.join('；'));
-        const review = ctx.targetKind ? '' : reviewExtraShots(segment,references,compiled,lines);
+        const review = reviewExtraShots(segment,references,compiled,lines,storyboard,projectAssets,ctx.instruction);
         return {...compiled,storyboard,dialogue:lines,review};
     }
 
