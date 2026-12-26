@@ -208,3 +208,184 @@ test('定向改机位时用返回的演员 ID 核对临时加戏，动作里的�
     assert.equal(attempts,2);
     assert.doesNotMatch(result.prompt,/查信/);
 });
+
+test('跨闪回复位使用本集最近同场和上段真实末镜，前文保留完整行',async()=>{
+    const eng=createEngineSandbox();
+    const ctx=setup(async(_,input)=>{
+        const data=userDoc(input);
+        const n=data.neighbours.now;
+        assert.equal(n.previous.lastShot,'镜头停在水面。');
+        assert.equal(n.previous.endState,'水面渐暗。');
+        assert.equal(n.lastInScene.endState,'展柜在门旁。');
+        assert.equal(n.previous.sourceTail,'第二行\n第三行\n第四行');
+        assert.equal(data.precedingSceneText.now,'第一行\n第二行\n第三行\n第四行');
+        assert.deepEqual(data.plannedBeats.now.map(b=>b.assetIds),[['room'],['lead']]);
+        return wrap(board(shot('小晴站在展柜前')));
+    },[]);
+    ctx.segment.source='△展厅开门。\n\n△小晴入场。';
+    ctx.segment.plannedBeats=[{sourceText:'△展厅开门。',assetIds:['room']},{sourceText:'△小晴入场。',assetIds:['lead']}];
+    const prev=ctx.episode.segments[0];
+    Object.assign(prev,{sceneId:'lake',endState:'旧值',source:'1-2、湖畔 日 外\n第一行\n第二行\n第三行\n第四行',
+        storyboardData:{endState:'水面渐暗。',shots:[{action:'镜头停在水面。'}]}});
+    ctx.episode.segments.unshift({id:'early',sceneId:'room',endState:'展柜在门旁。'});
+    await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+    delete prev.storyboardData;
+    delete prev.endState;
+    prev.prompt='[Shot 1]\n手改稿不伪装为末帧';
+    prev.source='甲'.repeat(550)+'\n'+'乙'.repeat(520);
+    ctx.segment.assets=['room'];
+    ctx.llm=async(_,input)=>{
+        const data=userDoc(input);
+        assert.equal(data.neighbours.now.previous.endState,'');
+        assert.equal(data.neighbours.now.previous.sourceTail,'乙'.repeat(520));
+        assert.ok(!data.plannedBeats);
+        return wrap(board(shot('展厅开门')));
+    };
+    await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+});
+
+test('本段锁定旧图时用该版本的外观与布局，初编及定向修改均检查版本和图片地址',async()=>{
+    const eng=createEngineSandbox();
+    const ctx=setup(async(_,input)=>{
+        const data=userDoc(input);
+        assert.deepEqual(data.scenePhotoLayouts,{'展厅':'入口在左'});
+        const room=data.assets.find(a=>a.id==='room');
+        assert.equal(room.prompt,'白墙木门');
+        assert.equal(room.description,'白墙木门');
+        assert.doesNotMatch(input,/蓝墙旧提示/);
+        return wrap(board(shot('小晴打开木门')));
+    },[]);
+    const room={...assets[2],prompt:'蓝墙旧提示',adopted:'v2',photoLayout:'入口在右',photoLayoutVersion:'v2',
+        versions:[{id:'v1',url:'one',photoLayout:'入口在左',photoLayoutUrl:'one'},{id:'v2',url:'two'}]};
+    ctx.project.assets=[assets[0],assets[1],room];
+    const ref={...references[2],mode:'image',version:'v1',visualDescription:'白墙木门'};
+    ctx.references=[references[0],references[1],ref];
+    await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+    await eng.videoPrompt.reviseDramaTarget({...ctx,target:ctx.segment,targetKind:'segment',instruction:'补充开门时的表情'});
+    const layouts=more=>eng.videoPrompt.collectScenePhotoLayouts([{...ref,...more}],ctx.project);
+    assert.equal(layouts({mode:'text'}),undefined);
+    assert.equal(layouts({version:'v2'})['展厅'],'入口在右');
+    room.versions[0].url='swapped';
+    assert.equal(layouts({}),undefined);
+    assert.equal(layouts({id:'other'}),undefined);
+});
+
+test('明确的道具清单优先于描述和同名物品，空清单和旧稿分开处理',()=>{
+    const eng=createEngineSandbox();
+    const item={id:'key',kind:'prop',name:'七号钥匙'};
+    const compile=(props,act)=>eng.videoPrompt.compileSegmentPrompt({
+        segment:{sceneId:'room'},references:references.slice(2),mappedDialogue:[],
+        projectAssets:[...assets,item],storyboard:{...board(shot(act)),...props}
+    }).compiledRefs.map(r=>r.id);
+    assert.ok(compile({propIds:['key']},'铜片反光，齿口清晰').includes('key'));
+    assert.ok(!compile({propIds:[]},'保安提到七号钥匙').includes('key'));
+    assert.ok(compile({},'他捡起七号钥匙').includes('key'));
+    assert.ok(!compile({},'他摸着口袋里的七号钥匙').includes('key'));
+});
+
+test('主场景按本次编排，省略镜头场景时切回，纯画外段可清空图片',()=>{
+    const eng=createEngineSandbox();
+    const other={id:'dock',name:'码头',kind:'scene',subject:4};
+    const res=eng.videoPrompt.compileSegmentPrompt({
+        segment:{sceneId:'dock'},references:[references[2],other],mappedDialogue:[],projectAssets:[],
+        storyboard:board(shot('展厅门外'),{...shot('码头边'),sceneId:'dock'},shot('门旁空无一人'))
+    });
+    assert.equal(res.syncedSceneId,'room');
+    assert.match(res.prompt,/画面切到<Subject \d+>码头场景/);
+    assert.match(res.prompt,/画面切回<Subject \d+>展厅场景/);
+    const vo=line('lead','下雨了。',true);
+    const only=eng.videoPrompt.compileSegmentPrompt({segment:{},references:[references[0]],mappedDialogue:[vo],
+        storyboard:{characterIds:['lead'],voiceOnlyCharacterIds:['lead'],shots:[shot('听筒响起',[vo])]}});
+    assert.equal(only.syncedAssetIds.length,0);
+    assert.match(only.prompt,/本段仅闻其声/);
+});
+
+test('既有逐镜出镜名单不自动挪台词，旧稿分句不能跨地点或占用路人发言',async()=>{
+    const eng=createEngineSandbox();
+    const text='今天早上他已经把全部材料都拿走了，你不用再来。';
+    const reply=board({...shot('小晴面向阿宁开口',[line('lead',text)]),visibleCharacterIds:['lead']},
+        {...shot('阿宁低头听完沉默'),visibleCharacterIds:['friend']});
+    const ctx=setup(async()=>wrap(reply),[{speaker:'小晴',text}]);
+    const res=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+    assert.equal(res.storyboard.shots[1].dialogue.length,0);
+    for(const next of [{...shot('另一处空镜'),sceneId:'pier'},shot('路人甲（声源在画面中）：“请等一等。”')]){
+        const shots=[shot('小晴开口',[line('lead',text)]),next];
+        eng.videoPrompt.autoDistributeLongDialogue(shots,references);
+        assert.equal(shots[1].dialogue.length,0);
+    }
+});
+
+test('声源占位符和后置说明按原镜消费，不能因两人同框提前补词或重复',async()=>{
+    const eng=createEngineSandbox();
+    const ctx=setup(async()=>wrap(board(
+        shot('路人甲与路人乙并肩。voice：“开门吧！” 路人甲为画面中青年男声，焦急'),
+        {action:'转向窗外。音效：风声；voice：“等等。”，voice：路人乙（声源在画外，女声）。',dialogue:[]},
+        shot('脚步传来。voice: "别走"')
+    )),[{speaker:'路人甲',text:'开门吧！'},{speaker:'路人乙',text:'等等。'},{speaker:'路人甲',text:'别走'}]);
+    const res=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+    const shots=res.storyboard.shots;
+    assert.match(shots[0].action,/路人甲（声源在画面中青年男声，焦急）：“开门吧！”/);
+    assert.doesNotMatch(shots[0].action,/等等/);
+    assert.match(shots[1].action,/路人乙（声源在画外，女声）：“等等。”/);
+    assert.match(shots[2].action,/路人甲（[^）]+）：“别走”/);
+    assert.doesNotMatch(res.prompt,/voice[：:]/);
+    for(const text of ['开门吧','等等','别走']) assert.equal(res.prompt.split(text).length,2);
+});
+
+test('占位说话人写错或台词虚构不能蒙混过关',async()=>{
+    const eng=createEngineSandbox();
+    for(const action of ['voice：“停下！”，voice：乘客乙（声源在画面中）','voice：“走吧！”']){
+        const ctx=setup(async()=>wrap(board(shot(action))),[{speaker:'乘客甲',text:'停下！'}]);
+        await assert.rejects(eng.videoPrompt.composeSegmentVideoPrompt(ctx),/行内声音/);
+    }
+});
+
+test('沿用相同图版的主轴与相对站位，旧图、归档段、校对备注不污染新稿',async()=>{
+    const eng=createEngineSandbox();
+    for(const swap of [true,false]){
+        const ctx=setup(async(_,input)=>{
+            const n=userDoc(input).neighbours.now;
+            assert.equal(n.sceneAnchor,swap ? undefined : '机位固定，拱门在左后方');
+            assert.equal(n.previous.lastTogether,'阿宁在小晴右侧。');
+            assert.doesNotMatch(input,/过期问题/);
+            return wrap(board(shot('小晴打开门')));
+        },[]);
+        ctx.references=references.map(r=>r.kind==='scene'?{...r,version:swap?'v2':'v1'}:r);
+        const prev=ctx.episode.segments[0];
+        Object.assign(prev,{sceneId:'room',promptPictures:[{asset:'room',version:'v1'}],storyboardData:{
+            blocking:'天色灰白。机位固定，拱门在左后方。保安尚未出门。',checks:['过期问题'],
+            shots:[{action:'阿宁在小晴右侧。音效：风声。',visibleCharacterIds:['lead','friend']},shot('守卫关门')]}});
+        ctx.episode.segments.unshift({archived:true,id:'arch',sceneId:'room',storyboardData:{sceneAxis:'拱门在右边'}});
+        await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+    }
+});
+
+test('计量单位与同轴地标翻转提示可定位，正常反打及原文数量不拦截',async()=>{
+    const eng=createEngineSandbox();
+    for(const correct of [false,true]){
+        let requests=0;
+        const ctx=setup(async()=>{
+            requests++;
+            return wrap({...board(shot(correct?'推入五公斤货物。':'推入五小箱货物。')),
+                blocking:(correct?'反打。':'沿原轴。')+'货架与灯箱在画面左后方。'});
+        },[]);
+        ctx.segment.source='△小晴推入五公斤货物。';
+        Object.assign(ctx.episode.segments[0],{sceneId:'room',storyboardData:{sceneAxis:'保持货架与柱子在画面右后方。'}});
+        const result=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+        assert.equal(requests,1);
+        assert.equal(result.questions.length,correct?0:2);
+        assert.doesNotMatch(result.prompt,/核对机位|计量单位/);
+    }
+});
+
+test('临时人物的行内台词提及异地、人物、物品，不因此挂额外参考',async()=>{
+    const eng=createEngineSandbox();
+    const text='阿宁拿着七号钥匙去了码头！';
+    const ctx=setup(async()=>wrap({...board(shot('保安甲（声源在画面中，男声）：“'+text+'”')),characterIds:[]}),
+        [{speaker:'保安甲',text}]);
+    ctx.references=[references[2]];
+    ctx.project.assets=[...assets,{id:'key',kind:'prop',name:'七号钥匙'},{id:'dock',kind:'scene',name:'码头'}];
+    const res=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+    assert.deepEqual([...res.compiledRefs].map(r=>r.id),['room']);
+    assert.ok(res.prompt.includes(text));
+});

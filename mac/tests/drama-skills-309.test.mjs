@@ -970,12 +970,20 @@ test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childh
     assert.equal(revSeg.endState, '慢推落定。');
 });
 
-test('100% Verbatim AIFISHER char-count & mechanism parity (Omt/iht/ebe/oht/ube/Lmt/Zmt/qI/XG/Abe/VSe/appearance/offscreen)', async () => {
+test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ube/Lmt/Zmt/qI/XG/Abe/VSe/appearance/offscreen)', async () => {
     const eng = createEngineSandbox();
     const R = eng.skills.RUNTIME_RULES;
 
     // 1) Exact AIFISHER verbatim contract length & phrase parity (1-char delta from '一键下沉剧' -> '一键短剧')
-    assert.equal(R.VIDEO_STORYBOARD_RUNTIME.length, 4345, 'Omt must match full 4,345-char verbatim rebranded AIFISHER contract');
+    // The current storyboard also exposes per-shot visibility and the effective beat plan.
+    const schema=JSON.parse(R.VIDEO_STORYBOARD_RUNTIME.split('storyboard 严格为 ')[1].split('。纯环境')[0].split('。propIds')[0]);
+    assert.deepEqual(schema.propIds,[]);
+    assert.deepEqual(schema.voiceOnlyCharacterIds,[]);
+    assert.deepEqual(schema.shots[0].visibleCharacterIds,['A01']);
+    for(const field of ['plannedBeats','previous.lastShot','scenePhotoLayouts','lastInScene']) {
+        assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes(field),field);
+    }
+    assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/哪怕只有一句，也不要让人物站着念/);
     assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('"blocking":"明确起始站位、机位轴线、姿态、视线和道具状态"'), 'Omt blocking must be AIFISHER verbatim 21-char definition');
     assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('每段镜头数不少于时长除以 3 向上取整、不多于时长除以 2 向下取整'));
     assert.equal(R.SEGMENTS_CONTRACT.length, 2544, 'iht must match full 2,544-char verbatim rebranded AIFISHER contract (incl. ritual & rule #9 shotList)');
@@ -984,7 +992,11 @@ test('100% Verbatim AIFISHER char-count & mechanism parity (Omt/iht/ebe/oht/ube/
     assert.equal(R.TRANSITIONS_CONTRACT.length, 959, 'oht must match full 959-char verbatim AIFISHER contract');
     assert.equal(R.ASSETS_EXTRACT_CONTRACT.length, 2945, 'ube must match full 2,945-char verbatim rebranded AIFISHER contract');
     assert.equal(R.EPISODE_REFERENCE_RULE.length, 203, 'Lmt reference hook continuity rule must be present verbatim');
-    assert.equal(R.REBOARD_CONTRACT.length, 1574, 'sht.reboard must match full 1,574-char verbatim AIFISHER contract');
+    for (const token of ['requestedSegmentIds','requiredDialogue','voiceover','neighbours','characters','storyboard']) {
+        assert.ok(R.REBOARD_CONTRACT.includes(token),token);
+    }
+    assert.doesNotMatch(R.REBOARD_CONTRACT+R.VIDEO_STORYBOARD_RUNTIME,/内心声讲到的场景|格式为 voice：“原文”/);
+    assert.match(R.VIDEO_STORYBOARD_RUNTIME,/同一句只写一次/);
 
     // 2) getBibleInstructions() matches AIFISHER qI({ phase: "planning" }): plan-reading + shared-assets (NO script-asset-workflow 9:16 pollution!)
     const bibleInst = await eng.skills.getBibleInstructions();

@@ -240,6 +240,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 .reference-rail #references>select{border-style:dashed}
 .reference-rail #references>button{border-style:dashed;width:100%}
 .prompt-desk .bar button,.prompt-desk .prompt-revision>button{padding:5px 8px;font-size:12px}
+.prompt-desk #promptChecks{color:#f2c175;font-size:13px;overflow-wrap:anywhere}.prompt-desk #promptChecks ul{padding-left:1.5em;margin:6px 0;line-height:1.6}
 .prompt-desk #videoPrompt{height:clamp(170px,25vh,340px);min-height:120px;line-height:1.7}
 .prompt-desk #videoPrompt[readonly]{cursor:default;background:rgba(12,16,23,.65);border-color:rgba(148,163,184,.2)}
 .prompt-desk #videoPrompt:not([readonly]){border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
@@ -443,6 +444,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <details id="chenyuRefs" hidden><summary>晨羽参考顺序</summary><small>可选 0～8 张，按这里的顺序提交。选择不传参考图时，使用本段文字设定。</small><div id="chenyuSlots" class="stack"></div></details></aside>
     <div class="segment-panel prompt-desk stack"><h3 id="segmentTitle"></h3>
       <div class="prompt-revision" id="promptRevision" hidden><details><summary id="historyPromptLabel"></summary><pre id="historyPrompt"></pre></details><button id="restorePrompt" type="button">采用历史提示词</button></div><div class="bar"><h3>视频提示词</h3><small id="promptState"></small><div class="actions"><button id="editPrompt" type="button">编辑本段</button><button id="reviseSegment" type="button">AI 定向修改</button><button id="writePrompt" type="button">AI 编排本段</button><button id="expandPrompt" type="button">放大</button></div></div>
+      <details id="promptChecks" hidden><summary id="promptChecksTitle"></summary><ul id="promptChecksList"></ul></details>
       <label class="screen-reader" for="videoPrompt">视频提示词</label><textarea id="videoPrompt" readonly placeholder="可用 AI 编排本段，也可手动编辑。"></textarea>
       <small id="pictureCheck" class="muted" style="white-space:pre-line" role="status" hidden></small>
       <div class="bar"><h3>剧本片段</h3><button id="expandSource" type="button">放大</button></div>
@@ -794,11 +796,11 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <p id="configStatus" role="status"></p><div class="actions"><button type="button" hidden id="setupT8">前往 API 设置</button><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
 <script src="/static/js/drama-b/bridge.js?v=2026.12.25.1.1797659050"></script>
 <script src="/static/js/drama-engine/aifisher-core.js?v=2026.12.25.1.1798286607"></script>
-<script src="/static/js/drama-engine/engine-skills.js?v=2026.12.25.1.1798284154"></script>
+<script src="/static/js/drama-engine/engine-skills.js?v=2026.12.25.1.1798289338"></script>
 <script src="/static/js/drama-engine/engine-script.js?v=2026.12.25.1.1798285938"></script>
 <script src="/static/js/drama-engine/engine-bible.js?v=2026.12.25.1.1798284344"></script>
-<script src="/static/js/drama-engine/engine-plan.js?v=2026.12.25.1.1798286478"></script>
+<script src="/static/js/drama-engine/engine-plan.js?v=2026.12.25.1.1798288583"></script>
 <script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.25.1.1798285761"></script>
-<script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.25.1.1798287008"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.25.1.1798286668"></script>
+<script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.25.1.1798289523"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.25.1.1798289500"></script>
 </body></html>

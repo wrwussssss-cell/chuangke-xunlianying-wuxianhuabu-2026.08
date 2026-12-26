@@ -277,7 +277,7 @@
             const resolved = codeMap?.get(token) || findAssetByName(assets, '', token);
             if (!resolved) continue;
             if (resolved.kind === 'scene') {
-                if (isPureFlashback) {
+                if (isPureFlashback && resolved.id !== rawSeg.flashbackSceneId) {
                     const bare = resolved.name.replace(/[（(][^）)]*[）)]/gu, '').trim();
                     const matchesFb = [resolved.name, bare, ...(resolved.aliases || [])].filter(n => n && n.length >= 2).some(n => actionLines.includes(n));
                     if (!matchesFb) continue;
@@ -523,6 +523,29 @@
         return SHOT_LIST_PATTERNS.filter(re => body.filter(l => re.test(String(l.text || ''))).length >= threshold).length >= 3;
     }
 
+    function segmentSourceText(lines) {
+        return lines.map(line => line.text).join('\n\n');
+    }
+
+    // GSe: keep a plan only for the exact source and asset set that survived binding.
+    function currentBeatPlan(beats, source, assetIds) {
+        return beats?.length > 1
+            && beats.every(b => b.sourceText && b.assetIds.every(id => assetIds.includes(id)))
+            && beats.map(b => b.sourceText).join('\n\n') === source;
+    }
+
+    // A flashback opens on a direction, not on a word in a character's line.
+    // An unmarked action or voiceover can continue it until a cut back or a new scene.
+    function flashbackCue(slice) {
+        for (const line of slice) {
+            if (line.kind !== 'action') continue;
+            const cue = line.text.replace(/^\s*△?\s*[（(【\[]?\s*(?:画面|镜头)?/u, '');
+            if (/^(?:(?:闪回|闪切|回忆)结束|(?:闪切|切|叠)回(?!忆)|回到(?:现实|现在|当下))/u.test(cue)) return 'return';
+            if (/^(?:闪切|闪回|进入回忆|切入回忆)/u.test(cue)) return 'enter';
+        }
+        return '';
+    }
+
     function fitStudioProposals(lines, rawSegments, maxSec = BR_MAX, assets = [], codeMap = null) {
         const resolveTokenToId = (token) => {
             if (!token) return '';
@@ -532,20 +555,28 @@
             return found?.id || String(token);
         };
         const proposals = [];
+        const sceneIds = new Set((assets || []).filter(a => a.kind === 'scene').map(a => a.id));
+        let flashbackScene = null; // null = outside, '' = inside but the scene hasn't been bound yet
         for (let idx = 0; idx < (rawSegments || []).length; idx += 1) {
-            const item = rawSegments[idx];
+            // Only FSe/VSe's final pieces can describe the packed beat boundaries.
+            const { plannedBeats: _ignored, ...item } = rawSegments[idx];
             const start = Math.max(0, Number(item.startLine) - 1);
             const end = Math.min(lines.length, Number(item.endLine));
             if (end <= start) continue;
             const resolvedAssetIds = [...new Set((Array.isArray(item.assetIds) ? item.assetIds : []).map(resolveTokenToId).filter(Boolean))];
             const slice = lines.slice(start, end);
-            const prevSlice = proposals.length ? lines.slice(proposals[proposals.length - 1].start, proposals[proposals.length - 1].end) : [];
             const startsHeading = slice[0]?.kind === 'heading';
-            const isFb = slice.some(l => /闪切|闪回/u.test(l.text));
-            const prevFb = prevSlice.some(l => /闪切|闪回/u.test(l.text));
-            const inferredBreak = idx === 0 || startsHeading || isFb !== prevFb || item.boundary === 'break' || item.ritual;
+            const primary = resolvedAssetIds.find(id => sceneIds.has(id)) || '';
+            const cue = flashbackCue(slice);
+            const changedScene = Boolean(flashbackScene && primary && flashbackScene !== primary);
+            const entering = cue === 'enter' && (flashbackScene === null || changedScene);
+            const leaving = cue === 'return' && flashbackScene !== null;
+            const inferredBreak = idx === 0 || startsHeading || entering || leaving || changedScene || item.boundary === 'break' || item.ritual;
+            if (startsHeading || changedScene || cue === 'return') flashbackScene = null;
+            if (cue === 'enter' || flashbackScene === '') flashbackScene = primary;
             proposals.push({
-                item: { ...item, assetIds: resolvedAssetIds, boundary: inferredBreak ? 'break' : 'continue' },
+                item: { ...item, assetIds: resolvedAssetIds, boundary: inferredBreak ? 'break' : 'continue',
+                    flashbackSceneId: flashbackScene || '' },
                 start,
                 end,
             });
@@ -649,6 +680,14 @@
             titleSeen.set(title, cnt);
             if (cnt > 1) title = `${title}（${cnt}）`;
             const mergedAssetIds = [...new Set(groupPieces.flatMap(pc => Array.isArray(pc.item.assetIds) ? pc.item.assetIds : []))];
+            const plannedBeats = groupPieces.length > 1 ? groupPieces.map(pc => {
+                const beatLines = lines.slice(pc.start, pc.end);
+                return {
+                    sourceText: segmentSourceText(beatLines),
+                    assetIds: [...pc.item.assetIds],
+                    duration: Number(segmentSeconds(beatLines).toFixed(2)),
+                };
+            }) : undefined;
             return {
                 ...first.item,
                 title,
@@ -656,6 +695,8 @@
                 endLine: last.end,
                 duration: g.duration,
                 assetIds: mergedAssetIds,
+                ...(plannedBeats && currentBeatPlan(plannedBeats, segmentSourceText(lines.slice(first.start, last.end)), mergedAssetIds)
+                    ? { plannedBeats } : {}),
                 shortReason: g.reason || first.item.shortReason || '',
             };
         });
@@ -796,10 +837,12 @@
 
     function buildSegmentFromLineSlice(rawSeg, lines, mergedAssets, codeMap, uid, idx, isFightMode) {
         const slice = lines.slice(rawSeg.startLine - 1, rawSeg.endLine);
-        const segSource = slice.map(l => l.text).join('\n\n');
+        const segSource = segmentSourceText(slice);
         // Active scene heading: prefer last heading inside slice, else carry over from lines[startLine-1].headingInfo
         const headingsInSlice = slice.filter(l => l.kind === 'heading' && l.headingInfo).map(l => l.headingInfo);
-        const activeHeading = headingsInSlice[0] || slice[0]?.headingInfo || null;
+        // The parser carries the preceding heading across an inline flashback.
+        // It must not replace the explicitly bound flashback scene with the present location.
+        const activeHeading = headingsInSlice[0] || (!rawSeg.flashbackSceneId && slice[0]?.headingInfo) || null;
 
         // 100% deterministic dialogue extraction directly from parsed lines (ZERO voiceover contamination!)
         const dialogue = slice
@@ -972,6 +1015,12 @@
                     llm,
                     message,
                     context,
+                });
+            }
+            if (!isExtendedCap && !shotList) {
+                segments.forEach((seg, index) => {
+                    const beats = fittedRawSegments[index].plannedBeats;
+                    if (currentBeatPlan(beats, seg.source, seg.assets)) seg.plannedBeats = beats;
                 });
             }
         } else {

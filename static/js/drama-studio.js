@@ -304,6 +304,9 @@ function composer(){
 function saveComposer(){
     const updated = composer();
     if(!updated.title) throw new Error('请填写项目名。');
+    if(updated.source !== project.source || updated.kind !== project.kind || updated.style !== project.style || updated.ratio !== project.ratio){
+        updated.episodes = updated.episodes.map(ep=>({...ep,segments:ep.segments.map(withoutContinuity)}));
+    }
     if(draftChanged(false)){
         updated.confirmed = false;
         if(project.episodes.length) updated.planStale = true;
@@ -3175,22 +3178,16 @@ async function reviseActiveSegment(){
     if(!episode || !seg) throw new Error('请先选择要定向修改的段落。');
     const instruction = window.prompt('请输入对本段「'+seg.title+'」视频提示词的定向修改要求（例如：第2镜改为过肩反打、放慢停顿节奏）：','');
     if(!instruction || !instruction.trim()) return;
-    const pictures = videoReferences(seg,false);
-    const references = segmentReferenceBindings(seg,pictures);
     const videoPromptModel = activeVideoPromptPlanner();
     const videoPromptOverride = videoPromptModel && videoPromptModel !== value('planner') ? videoPromptModel : undefined;
-    const res = await requireCleanEngine('videoPrompt').videoPrompt.reviseDramaTarget({
-        targetKind:'segment',target:seg,enforceMinCuts:true,instruction:instruction.trim(),project,episode,references,llm,message,
+    const vpEng = requireCleanEngine('videoPrompt').videoPrompt;
+    const input = await preparePromptInputs(episode,seg,vpEng,videoPromptOverride,true);
+    const res = await vpEng.reviseDramaTarget({
+        targetKind:'segment',target:input.segment,enforceMinCuts:true,instruction:instruction.trim(),
+        project,episode:input.episode,references:input.references,llm,message,
         llmOptions:{allowThinking:true,planner:videoPromptOverride},
     });
-    const nextAssets = Array.isArray(res.syncedAssetIds) && res.syncedAssetIds.length ? res.syncedAssetIds : seg.assets;
-    const nextSceneId = res.syncedSceneId || seg.sceneId;
-    const updated = {...seg,assets:nextAssets,sceneId:nextSceneId};
-    const nextPictures = videoReferences(updated,false);
-    withSegment({...updated,prompt:res.prompt,endState:res.endState || seg.endState || '',storyboardData:res.storyboard,
-        promptStyle:project.style,promptPictures:nextPictures,promptBindingVersion:1,
-        promptDialogueOverride:false,promptBasis:segmentBasis(updated),promptReferenceReview:referenceReviewKey(nextPictures),
-        promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},episode.id);
+    saveComposedPrompt(input,res);
     void syncProjectBibleWorkspace(project);
     renderSegments();
     message('已完成对「'+seg.title+'」的 AI 定向修改。');
@@ -3562,10 +3559,13 @@ async function uploadAsset(file){
     const version = addVersion(media?.url,asset,'upload');
     message(activeVersion(selectedAsset())?.id === version ? '参考图已上传并采用。' : '候选图已上传，可在对应段落选用。');
 }
-function withSegment(revised,episodeId = activeEpisode){
+function withoutContinuity(segment){
+    return segment.endState || segment.storyboardData ? {...segment,endState:'',storyboardData:null} : segment;
+}
+function withSegment(revised,episodeId = activeEpisode,compiled = false){
     commit({...project,episodes:project.episodes.map(episode => episode.id === episodeId
         ? {...episode,segments:episode.segments.map(segment => segment.id === revised.id
-            ? trackLegacyInputs(segment,revised) : segment)} : episode)});
+            ? trackLegacyInputs(segment,revised,project.assets,compiled) : segment)} : episode)});
 }
 function refVersion(segment,asset){
     const pinned = segment.versions?.[asset.id];
@@ -3587,9 +3587,22 @@ function segmentBasis(segment,assets = project.assets){
     return JSON.stringify(basis);
 }
 function phonePromptNeedsRewrite(){ return false; }
-function trackLegacyInputs(before,revised,assets = project.assets){
-    if(!revised.prompt && !revised.outputs?.length) return revised;
-    if(segmentBasis(before) === segmentBasis(revised,assets)) return revised;
+function trackLegacyInputs(before,revised,assets = project.assets,compiled = false){
+    const hasState = !compiled && (revised.endState || revised.storyboardData);
+    if(!hasState && !revised.prompt && !revised.outputs?.length) return revised;
+    const changed = segmentBasis(before) !== segmentBasis(revised,assets) ||
+        (assets !== project.assets && before.assets.some(id=>{
+            const prev = project.assets.find(a=>a.id === id);
+            const next = assets.find(a=>a.id === id);
+            return prev !== next && prev && next && refVersion(before,prev)?.url !== refVersion(revised,next)?.url;
+        }));
+    if(hasState && (changed || before.sceneId !== revised.sceneId ||
+        Boolean(before.holdFinalFrame) !== Boolean(revised.holdFinalFrame) ||
+        (revised.holdFinalFrame && finalFrameDescription(before) !== finalFrameDescription(revised)) ||
+        (before.prompt !== revised.prompt && videoPromptBody(before.prompt) !== videoPromptBody(revised.prompt)))){
+        revised = withoutContinuity(revised);
+    }
+    if(!changed || (!revised.prompt && !revised.outputs?.length)) return revised;
     const pictures = videoReferences(before,false);
     const changedPictures = referenceReviewKey(pictures) !== referenceReviewKey(videoReferences(revised,false,assets));
     return {...revised,
@@ -4150,6 +4163,10 @@ function renderSegments(){
     const changed = promptChanged(seg);
     set('promptState',changed ? '内容已改，待重写' : seg.prompt ? '已保存' : '待编排');
     $('promptState').classList.toggle('changed',changed);
+    const checks = !changed && seg.prompt && Array.isArray(seg.storyboardData?.checks) ? seg.storyboardData.checks : [];
+    $('promptChecks').hidden = !checks.length;
+    set('promptChecksTitle','本段有 '+checks.length+' 项需核对');
+    $('promptChecksList').replaceChildren(...checks.map(text=>node('li', text)));
     $('videoPrompt').value = formatVideoPrompt(seg.prompt,seg);
     $('holdFinalFrame').checked = seg.holdFinalFrame === true;
     $('finalFrameDescription').value = finalFrameDescription(seg);
@@ -4289,6 +4306,80 @@ function checkSubjectSlots(rows,refs){
         }
     }
 }
+async function cacheScenePhotoLayouts(pictures,vpEng,planner){
+    if(!vpEng.analyzeScenePhotoLayout || !pictures.some(pic=>pic.role === 'scene')) return;
+    const visionPlanner = visionPlannerCandidates(planner || '')[0];
+    if(!visionPlanner) return;
+    const projectId = project.id;
+    for(const ref of pictures){
+        if(ref.role !== 'scene' || !ref.version || !ref.url) continue;
+        if(project.id !== projectId || (autoWorking && pauseBatch)) return;
+        const asset = project.assets.find(a=>a.id === ref.asset);
+        const matches = v=>v.id === ref.version && v.url === ref.url;
+        const version = asset?.versions?.find(matches);
+        if(!version || (version.photoLayout && (!version.photoLayoutUrl || version.photoLayoutUrl === ref.url)) ||
+            (asset.photoLayout && asset.photoLayoutVersion === ref.version && (!asset.photoLayoutUrl || asset.photoLayoutUrl === ref.url))) continue;
+        const layout = await vpEng.analyzeScenePhotoLayout({asset,imageUrl:ref.url,llm,message,planner:visionPlanner});
+        if(!layout || project.id !== projectId) continue;
+        // 分析期间可能已有其他版本被采用，始终合并到这张图，不回写之前的整份资产。
+        const latest = project.assets.find(a=>a.id === ref.asset);
+        if(!latest?.versions?.some(matches)) continue;
+        withAsset({...latest,versions:latest.versions.map(v=>matches(v) ? {...v,photoLayout:layout,photoLayoutUrl:ref.url} : v)});
+    }
+}
+async function preparePromptInputs(episode,draft,vpEng,planner,allowWithoutImages){
+    const projectId = project.id;
+    const original = episode.segments.find(item=>item.id === draft.id);
+    const pictures = videoReferences(draft,!allowWithoutImages);
+    if(pictures.length) checkVideoPictureCapacity(pictures,effectiveConfig('video'));
+    const initialKey = pictureKey(pictures);
+    const stale = ()=>{ throw new Error('本段内容或参考图片已变化，已保留最新内容，请重新编排。'); };
+    function current(){
+        if(pauseBatch && autoWorking) throw new Error('全自动已暂停。');
+        const ep = project.episodes.find(item=>item.id === episode.id);
+        const seg = ep?.segments.find(item=>item.id === draft.id);
+        if(project.id !== projectId || !seg || !original || seg.source !== original.source || seg.prompt !== original.prompt ||
+            seg.seconds !== original.seconds || seg.sceneId !== original.sceneId ||
+            seg.holdFinalFrame !== original.holdFinalFrame || seg.finalFrameDescription !== original.finalFrameDescription ||
+            JSON.stringify(seg.assets) !== JSON.stringify(original.assets) ||
+            pictureKey(videoReferences(seg,false)) !== initialKey) stale();
+        return {ep,seg};
+    }
+    current();
+    if(pictures.length) await verifySegmentReferenceImages(draft,pictures);
+    current();
+    await cacheScenePhotoLayouts(pictures,vpEng,planner);
+    const {ep,seg} = current();
+    const refs = videoReferences(seg,!allowWithoutImages);
+    const basis = segmentBasis(seg);
+    const segment = draft === original ? seg : trackLegacyInputs(seg,{...seg,seconds:draft.seconds,
+        holdFinalFrame:draft.holdFinalFrame,finalFrameDescription:draft.finalFrameDescription,prompt:draft.prompt});
+    const prev = ep.segments[ep.segments.indexOf(seg)-1];
+    // 上段重编失败时，只提供原文承接。旧稿和视频仍留在项目供用户查阅。
+    const context = prev && (!prev.prompt || promptChanged(prev)) ? {...ep,segments:ep.segments.map(s=>
+        s === prev ? {...withoutContinuity(s),prompt:''} : s)} : ep;
+    return {episode:context,segment,references:segmentReferenceBindings(segment,refs),allowWithoutImages,
+        latest:()=>{
+            const latest = current().seg;
+            if(segmentBasis(latest) !== basis) stale();
+            return latest;
+        }};
+}
+function saveComposedPrompt(input,composed){
+    const current = input.latest();
+    const {seconds,holdFinalFrame,finalFrameDescription} = input.segment;
+    const assets = Array.isArray(composed.syncedAssetIds) ? composed.syncedAssetIds : current.assets;
+    const sceneId = composed.syncedSceneId ?? (assets.includes(current.sceneId) ? current.sceneId : '');
+    const updated = {...current,assets,sceneId,seconds,holdFinalFrame,finalFrameDescription};
+    const pictures = videoReferences(updated,!input.allowWithoutImages);
+    const checks = [...new Set((Array.isArray(composed.questions) ? composed.questions : [])
+        .filter(text=>typeof text==='string' && text.trim()))];
+    const board = composed.storyboard;
+    withSegment({...updated,prompt:composed.prompt,endState:composed.endState ?? composed.storyboard?.endState ?? '',
+        storyboardData:board && checks.length ? {...board,checks} : board || null,promptStyle:project.style,promptPictures:pictures,promptBindingVersion:1,
+        promptDialogueOverride:false,promptBasis:segmentBasis(updated),promptReferenceReview:referenceReviewKey(pictures),
+        promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},input.episode.id,true);
+}
 async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
     const episode = targetEp ? (project.episodes.find(item=>item.id === targetEp.id) || targetEp) : selectedEpisode();
     const rawTarget = targetSeg ? (episode?.segments.find(item=>item.id === targetSeg.id) || targetSeg) : selectedSegment();
@@ -4298,16 +4389,9 @@ async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
     } else {
         requireAssets(rawTarget,episode);
     }
-    let seg = targetSeg ? rawTarget : readSegmentDraft(rawTarget);
+    const seg = targetSeg ? rawTarget : readSegmentDraft(rawTarget);
     const segIndex = episode.segments.findIndex(item=>item.id === seg.id);
     if(videoWorkFor(seg,episode.id) || seg.task || seg.requestKey) throw new Error('请先处理本段原有生成任务。');
-    const initialPictures = videoReferences(seg,!allowWithoutImages);
-    if(initialPictures.length) checkVideoPictureCapacity(initialPictures,effectiveConfig('video'));
-    if(!allowWithoutImages || initialPictures.length) await verifySegmentReferenceImages(seg);
-    seg = targetSeg ? (project.episodes.find(item=>item.id === episode.id)?.segments.find(item=>item.id === seg.id) || seg)
-        : readSegmentDraft(selectedSegment());
-    const pictures = videoReferences(seg,!allowWithoutImages);
-    const references = segmentReferenceBindings(seg,pictures);
     const progressTag = segIndex >= 0 ? '第 '+(segIndex+1)+'/'+episode.segments.length+' 段' : '本段';
     promptWritingSegments.add(seg.id);
     if(stage === 'segments') renderSegments();
@@ -4316,37 +4400,12 @@ async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
         const videoPromptOverride = videoPromptModel && videoPromptModel !== value('planner') ? videoPromptModel : undefined;
         const llmOptions = {allowThinking:true,planner:videoPromptOverride};
         const vpEng = requireCleanEngine('videoPrompt').videoPrompt;
-        // AIFISHER 3.0.9 `scenePhotoLayouts`: if a scene has an adopted photo & a vision planner is configured, analyze & cache layout once
-        const visionPlanner = visionPlannerCandidates(videoPromptOverride || '')[0] || '';
-        if(vpEng.analyzeScenePhotoLayout && visionPlanner){
-            for(const ref of references){
-                if(ref.kind !== '场景') continue;
-                const scAsset = project.assets.find(a=>a.id === ref.id);
-                const adoptedImg = scAsset ? activeVersion(scAsset) : null;
-                if(scAsset && adoptedImg?.url && scAsset.photoLayoutVersion !== adoptedImg.id){
-                    const layout = await vpEng.analyzeScenePhotoLayout({asset:scAsset,imageUrl:adoptedImg.url,llm,message,planner:visionPlanner});
-                    if(layout) withAsset({...scAsset,photoLayout:layout,photoLayoutVersion:adoptedImg.id});
-                }
-            }
-        }
+        const input = await preparePromptInputs(episode,seg,vpEng,videoPromptOverride,allowWithoutImages);
         // Pure 1-call AIFISHER `reboard` (with AIFISHER `bmt` ceil(sec/3) min-cuts guard active in live studio)
         const composed = await vpEng.composeSegmentVideoPrompt({
-            segment:seg,episode,references,project,llm,message,llmOptions,enforceMinCuts:true,
+            segment:input.segment,episode:input.episode,references:input.references,project,llm,message,llmOptions,enforceMinCuts:true,
         });
-        if(pauseBatch && autoWorking) throw new Error('全自动已暂停。');
-        const current = project.episodes.find(ep=>ep.id === episode.id)?.segments.find(item=>item.id === seg.id) || seg;
-        const nextAssets = Array.isArray(composed.syncedAssetIds) && composed.syncedAssetIds.length
-            ? composed.syncedAssetIds
-            : (Array.isArray(composed.prunedAssetIds) && composed.prunedAssetIds.length ? composed.prunedAssetIds : current.assets);
-        const nextSceneId = composed.syncedSceneId || current.sceneId;
-        const nextPictures = nextAssets !== current.assets
-            ? videoReferences({...current,assets:nextAssets,sceneId:nextSceneId},!allowWithoutImages)
-            : pictures;
-        withSegment({...current,assets:nextAssets,sceneId:nextSceneId,seconds:seg.seconds,holdFinalFrame:seg.holdFinalFrame,finalFrameDescription:seg.finalFrameDescription,
-            prompt:composed.prompt,endState:composed.endState || current.endState || '',storyboardData:composed.storyboard || current.storyboardData || null,
-            promptStyle:project.style,promptPictures:nextPictures,promptBindingVersion:1,
-            promptDialogueOverride:false,promptBasis:segmentBasis({...current,assets:nextAssets}),promptReferenceReview:referenceReviewKey(nextPictures),
-            promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},episode.id);
+        saveComposedPrompt(input,composed);
         const questions = (composed.questions || []).filter(q=>typeof q==='string' && q.trim());
         if(questions.length) commit({...project,questions:[...new Set([...(project.questions || []),...questions])]});
         if(!targetSeg) promptEditing = '';
@@ -5653,11 +5712,12 @@ function segmentReferenceBindings(segment,pictures = videoReferences(segment,fal
         const asset = project.assets.find(item=>item.id === id);
         if(!asset) return [];
         const image = inputs.get(id);
-        const definition = image && asset.storyEvidence ? (image.visualDescription || '剧情关键载体。沿用参考图构图、材质与文字版式，按原文呈现剧情需要的文字') :
-            image ? (image.visualDescription || (asset.kind === 'character' ? textDescription(asset) : asset.description || '')) : textDescription(asset);
+        const visualDescription = image?.visualDescription || '';
+        const definition = visualDescription || (image && asset.storyEvidence ? '剧情关键载体。沿用参考图构图、材质与文字版式，按原文呈现剧情需要的文字' :
+            textDescription({...asset,adopted:undefined,versions:[]}));
         return [{id,name:asset.name,kind:kindNames[asset.kind],subject:index+1,
             characterName:asset.characterName || (asset.kind === 'character' ? legacyCharacterName(asset) : undefined),
-            englishName:asset.englishName || '',voice:asset.voice || '',definition,
+            englishName:asset.englishName || '',voice:asset.voice || '',definition,visualDescription,
             textOnly:usesTextReference(segment,asset) || chenyuTextFallback(segment,id),
             mode:image ? 'image' : 'text',picture:image?.picture,version:image?.version,versionNumber:image?.versionNumber}];
     });
@@ -5706,8 +5766,7 @@ function referenceRewriteNeeded(segment,refs = videoReferences(segment,false)){
     if(segment.promptReferenceReview) return !referenceReviewKeyCompatible(segment.promptReferenceReview,refs,segment);
     return refs.some(ref=>ref.versionNumber > 1);
 }
-async function verifySegmentReferenceImages(segment){
-    const refs = videoReferences(segment);
+async function verifySegmentReferenceImages(segment,refs = videoReferences(segment)){
     const previous = lastPromptPictures(segment);
     let fallbackCount = 0;
     for(const ref of uncaptionedReferenceImages(segment,refs)){
@@ -6759,7 +6818,7 @@ function restoreVersionPrompt(){
         !confirm('用这个视频版本的提示词替换当前段的提示词？')) return;
     const basis = output.snapshot?.basis;
     const pictures = (output.snapshot?.references || output.refs)?.map(ref=>({...ref,asset:ref.asset ?? ref.mediaId}));
-    withSegment({...segment,prompt,promptStyle:previousStyle,
+    withSegment({...withoutContinuity(segment),prompt,promptStyle:previousStyle,
         promptPictures:pictures,promptReferenceReview:output.snapshot?.promptReferenceReview,promptPhoneBasis:output.snapshot?.promptPhoneBasis,
         promptSpeechBasis:output.snapshot?.promptSpeechBasis,
         promptBindingVersion:output.snapshot?.promptBindingVersion,promptBasis:basis || '',promptDialogueOverride:true,
@@ -6775,7 +6834,7 @@ function canChangeBoundary(segment){
     return Boolean(segment && !videoWorkFor(segment) && !segment.outputs.length && !segment.task && !segment.requestKey);
 }
 function rewriteSegmentStructure(segment,revised){
-    return {...segment,...revised,blocking:directorPath(revised.source,revised.blocking || segment.blocking),directorNarration:undefined,prompt:'',promptPictures:undefined,promptReferenceReview:undefined,promptPhoneBasis:undefined,promptBasis:'',promptDialogueOverride:false,legacyPromptChanged:false,storyboard:null,lastError:''};
+    return {...segment,...revised,blocking:directorPath(revised.source,revised.blocking || segment.blocking),directorNarration:undefined,prompt:'',promptPictures:undefined,promptReferenceReview:undefined,promptPhoneBasis:undefined,promptBasis:'',promptDialogueOverride:false,legacyPromptChanged:false,storyboard:null,storyboardData:null,endState:'',lastError:''};
 }
 function saveSegmentStructure(episode,segments){
     updateEpisode(episode,{segments,estimatedSeconds:segments.reduce((sum,item)=>sum+(item.naturalSeconds || item.seconds),0)});
@@ -7643,7 +7702,7 @@ function healWipedPromptsFromAdoptedOutput(episode){
         if(snap?.basis && !basisMatchesSegment(snap.basis,seg)) return seg;
         healedIds.add(seg.id);
         return {
-            ...seg,
+            ...withoutContinuity(seg),
             prompt:restored,
             promptStyle:snap?.style || seg.promptStyle || project.style,
             promptPictures:snap?.references || seg.promptPictures,
