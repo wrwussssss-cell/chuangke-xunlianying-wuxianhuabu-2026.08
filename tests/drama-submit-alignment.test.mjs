@@ -126,7 +126,7 @@ test('工作台提交的请求使用实际顺序和锁定版本，编辑态、�
     assert.equal(body.params.aspectRatio,'9:16');
     assert.equal(body.params.durationSec,11);
     assert.deepEqual(Array.from(body.referenceImages,i=>[i.mediaId,i.versionId,i.order]),[['p','v1',1],['s','v1',2],['c','v2',3]]);
-    assert.match(body.prompt,/<Subject1>Xiao Qi是<Picture 3>中的人物，保留其面部、发型、服装和关键配饰。/u);
+    assert.match(body.prompt,/<Subject1>Xiao Qi是<Picture 3>中的人物，采用图外观。/u);
     assert.match(body.prompt,/<Subject 3>是<Picture 2>中的河畔（夜）场景。/u);
     assert.match(body.prompt,/<Subject 4>是<Picture 1>中的钥匙道具。/u);
     assert.match(body.prompt,/不要真人实拍质感。\n\n【禁止项】/u);

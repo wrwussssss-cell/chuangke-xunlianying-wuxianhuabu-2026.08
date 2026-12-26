@@ -352,6 +352,32 @@
 
     const STYLE_3D = '【画风】\n\n全片为半写实动漫风高精度三维 CG 动画（semi-realistic anime-style 3D animation），人物和场景保持参考图的三维渲染质感、美型与配色，电影级光影；不要真人实拍质感。';
 
+    // The work package's prompt-contract is shared by editing, composing and submission.
+    const videoProhibitions = '画外字幕、叠加文字、非剧情界面、水印、Logo、角标';
+    const videoDeclaration = '无背景音乐，仅保留环境音、人声和音效。画面中的文字仅限剧情需要的实物或屏幕原文。';
+    const legacyVideoProhibitions = '文字/UI/水印/Logo/角标/可读文字/真实UI';
+    const legacyVideoDeclaration = '无背景音乐,仅保留环境音与人声和音效;画面禁字幕/文字/水印/Logo;禁止可读文字(指画面字幕文字,不含人声台词)';
+    const tail = (prohibitions,declaration)=>['【禁止项】',prohibitions,'【强制声明】',declaration].join('\n\n');
+    const videoPromptTail = tail(videoProhibitions,videoDeclaration);
+    const legacyTail = tail(legacyVideoProhibitions,legacyVideoDeclaration);
+
+    // Resolve exactly the uploaded version, including a pin that differs from
+    // the project default. Old asset definitions and sheet prompts cannot prove
+    // what is visible on a replacement picture.
+    function pictureAppearance(asset,ref) {
+        if (!ref || ref.mode==='text' || ref.voiceOnlyInSegment) return '';
+        const id = ref.version ?? ref.versionId;
+        const versions = asset?.versions ?? asset?.mediaVersions;
+        const version = id && versions?.find(v=>v.id===id);
+        if (id && versions?.length && !version) return '';
+        if (version && ((ref.url && version.url && ref.url!==version.url) ||
+            (version.visualDescriptionUrl && version.visualDescriptionUrl!==version.url))) return '';
+        const value = version?.visualDescription || version?.appearance?.description || ref.visualDescription;
+        // A visual note is plain prose, never another picture, audio or dialogue binding.
+        if (typeof value!=='string' || /<\s*\/?(?:Subject|Picture|Audio|Video|d)\s*\d*\s*>|\[Shot\s|【(?:禁止项|强制声明)】/iu.test(value)) return '';
+        return value.replace(/\s+/gu,' ').trim().slice(0,600);
+    }
+
     // The editor lists subjects in dramatic order (including voices without pictures).
     // A provider receives independently ordered uploads. Never infer one index from the other.
     function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], project, style = project?.style}) {
@@ -372,6 +398,7 @@
         const boundary = text.search(/^(?:人物站位[：:]|\[Shot\s+\d+\]|【禁止项】)/mu);
         const head = boundary < 0 ? '' : text.slice(0, boundary);
         let body = text.slice(head.length);
+        if (body.trimEnd().endsWith(legacyTail)) body = body.slice(0,body.lastIndexOf(legacyTail)) + videoPromptTail;
         const bound = new Set(), audioSubjects = new Map();
         const header = head.replace(/^<Subject\s*(\d+)>([^\n]*)/gmu, (line, number, description) => {
             const spoken = /^，S\d+ (?:永远是说话人|为画外声)。/u.test(description);
@@ -405,7 +432,9 @@
                 return '<Subject ' + number + '>是' + image + asset.name + (asset.kind === 'scene' ? '场景' : '道具') + detail + '。';
             }
             const tag = '<Subject' + number + '>';
-            const appearance = picture ? tag + (asset.englishName || suppliedName || asset.name) + '是' + image + '人物，保留其面部、发型、服装和关键配饰。' : line;
+            const visible = picture && pictureAppearance(asset,refs[picture-1]).replace(/[。，；,;\s]+$/u,'');
+            const appearance = picture ? tag + (asset.englishName || suppliedName || asset.name) + '是' + image + '人物，' +
+                (visible || '保留其面部、发型、服装和关键配饰') + '。' : line;
             if (audio) audioSubjects.set(number, audio);
             if (!audio && !SYSTEM_SOURCE.test(asset.name)) return appearance;
             const ref = '<Audio ' + audio + '>';
@@ -439,6 +468,8 @@
     }
 
     engine.core = {
+        videoProhibitions,videoDeclaration,legacyVideoProhibitions,legacyVideoDeclaration,videoPromptTail,
+        pictureAppearance,
         soundSource,
         compileSubmissionPrompt,
         TRUNCATED_REASONS,

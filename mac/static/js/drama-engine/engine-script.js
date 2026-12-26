@@ -829,14 +829,17 @@
         const scenes=[];
         for (const line of parseScriptLines(script)) {
             if (line.kind==='heading') {
-                scenes.push({...line.headingInfo,turns:[],opening:'',cast:[]});
+                scenes.push({...line.headingInfo,turns:[],opening:'',actions:[],cast:[]});
                 continue;
             }
             const scene=scenes.at(-1);
             if (!scene) continue;
             if (line.kind==='cast') scene.cast=line.text.slice(3).split(/[、，,]/u);
-            if (line.kind==='action' && !scene.opening && !scene.turns.length) scene.opening=line.text;
-            if (line.speaker) scene.turns.push({speaker:line.speaker,mode:line.mode});
+            if (line.kind==='action') {
+                scene.actions.push(line.text);
+                if (!scene.opening && !scene.turns.length) scene.opening=line.text;
+            }
+            if (line.speaker) scene.turns.push({speaker:line.speaker,mode:line.mode,text:line.dialogueText});
         }
         return scenes;
     }
@@ -862,16 +865,49 @@
             second.some(b=>a.place===b.place && a.inside===b.inside));
     }
 
+    function sameScenePlace(a,b) {
+        return a.sceneName.endsWith(b.sceneName) || b.sceneName.endsWith(a.sceneName);
+    }
+
+    // A repeated heading can belong to the following scene. Require evidence from
+    // each silent beat in the new opening, distinct from the landing scene itself.
+    function keepsSilentBeats(scene,other,actions) {
+        return scene.actions.length && scene.actions.every(action=>action.split(/[^\p{L}\p{N}]+/u).some(part=>
+            part.length>1 && !scene.sceneName.includes(part) && !scene.cast.includes(part) &&
+            !other.opening.includes(part) && actions.some(text=>text.includes(part))));
+    }
+
+    // A cast list also includes silent observers. Only allow a change of mode in
+    // an existing monologue when the speaker's lines are still present in order.
+    function preservedMonologue(scene,next) {
+        const spoken=scene.turns.filter(t=>t.mode==='spoken');
+        if (!spoken.length || spoken.length===scene.turns.length || next.turns.length<=spoken.length) return false;
+        const speaker=spoken[0].speaker;
+        if (!scene.turns.every(t=>t.speaker===speaker && (t.mode==='spoken' || t.mode==='inner')) ||
+            !next.turns.every(t=>t.speaker===speaker && t.mode==='inner')) return false;
+        let i=0;
+        for (const turn of next.turns) if (turn.text===spoken[i]?.text) i++;
+        return i===spoken.length;
+    }
+
     function pacingIssue(before,after,questions) {
         let j=0, pending=[];
         for (const [index,scene] of before.entries()) {
             const next=after[j];
             if (!next) return '缺少场次「'+scene.raw+'」或其行动。';
-            const solo=scene.cast.length===1 && scene.turns.every(t=>t.speaker===scene.cast[0]);
+            const samePlace=sameScenePlace(next,scene);
+            const fewerScenes=before.length-index>after.length-j;
+            const landing=before[index+1];
+            if (fewerScenes && !scene.turns.length && samePlace && scene.intExt===next.intExt &&
+                landing && sameScenePlace(landing,next) && landing.intExt===next.intExt && landing.timeOfDay===next.timeOfDay) {
+                if (keepsSilentBeats(scene,landing,[next.opening]) &&
+                    (landing.turns.length || keepsSilentBeats(landing,scene,next.actions))) continue;
+                if (scene.timeOfDay!==next.timeOfDay) return '核对独立场次「'+scene.raw+'」，请在并场首拍保留过渡动作和下一场落点。';
+            }
+            const solo=(scene.cast.length===1 && scene.turns.every(t=>t.speaker===scene.cast[0])) ||
+                (samePlace && scene.intExt===next.intExt && preservedMonologue(scene,next));
             const expected=scene.turns.map(t=>solo && t.mode==='spoken' ? {...t,mode:'solo'} : t);
-            const samePlace=next.sceneName.endsWith(scene.sceneName) || scene.sceneName.endsWith(next.sceneName);
             if (!samePlace || scene.intExt!==next.intExt) {
-                const fewerScenes=before.length-index>after.length-j;
                 if (fewerScenes && expected.every(t=>['solo','inner','voiceover'].includes(t.mode)) && openingKeepsTransit(scene,next)) {
                     pending.push(...expected.map(t=>t.mode==='solo' ? {...t,mode:'inner'} : t));
                     continue;
@@ -979,28 +1015,9 @@
         return baseContract;
     }
 
-    async function adaptEpisodeScript(ctx) {
-        const { episode, outlineEntry, settings = '', context = '', kind = '剧本', project, llm, message, isCancelled } = ctx;
-        const rawSource = String(outlineEntry?.originalSource || episode?.originalSource || outlineEntry?.source || '').trim();
-        if (!rawSource) return null;
-
-        const epNum = resolveEpisodeNumber(project, episode);
-        const hash = scriptHash(rawSource, kind, epNum);
-        if (episode?.adaptedScript && episode.adaptedSourceHash === hash &&
-            String(episode.originalSource || '').trim() === rawSource) {
-            return {
-                script: episode.adaptedScript,
-                summary: episode.synopsis || '',
-                droppedText: episode.droppedText || [],
-                adaptedVoiceovers: episode.adaptedVoiceovers || [],
-                originalSource: rawSource,
-                hash,
-                reused: true,
-            };
-        }
-
+    async function writeEpisodeDraft(ctx, epNum, crossBatch, preCleaned, effectiveSource) {
+        const { episode, outlineEntry, kind = '剧本', project, llm, message, isCancelled } = ctx;
         const skillDoc = await engine.skills.getScriptInstructions(kind);
-        const crossBatch = buildCrossBatchContext(project, episode);
         const activeReference = outlineEntry && (outlineEntry.summary || outlineEntry.payoff || outlineEntry.hook)
             ? {
                 outline: {
@@ -1014,10 +1031,6 @@
             }
             : crossBatch.reference;
         const contract = buildOutputContract(epNum, kind, Boolean(activeReference));
-
-        // Verbatim AIFISHER XG (`stripDramaStudioSourceNoise`) for novel episodes
-        const preCleaned = kind === '小说' ? stripDramaStudioSourceNoise(rawSource) : { text: rawSource, dropped: [] };
-        const effectiveSource = preCleaned.text.trim() || rawSource;
 
         const chunks = splitIntoChunks(effectiveSource, 12000);
         const scriptParts = [];
@@ -1092,10 +1105,51 @@
             }
         }
 
-        let finalScript = normalizeEpisodeHeadingNumbers(scriptParts.join('\n\n').trim(), epNum);
+        return {
+            script:normalizeEpisodeHeadingNumbers(scriptParts.join('\n\n').trim(), epNum),
+            summary, droppedText:droppedAll, adaptedVoiceovers:adaptedVoiceoversAll,
+            questions:[...new Set(questions)],
+        };
+    }
+
+    async function adaptEpisodeScript(ctx) {
+        const { episode, outlineEntry, settings = '', context = '', kind = '剧本', project, llm, message, isCancelled } = ctx;
+        const rawSource = String(outlineEntry?.originalSource || episode?.originalSource || outlineEntry?.source || '').trim();
+        if (!rawSource) return null;
+        const epNum = resolveEpisodeNumber(project, episode);
+        const hash = scriptHash(rawSource, kind, epNum);
+        if (episode?.adaptedScript && episode.adaptedSourceHash === hash &&
+            String(episode.originalSource || '').trim() === rawSource) {
+            return {
+                script: episode.adaptedScript,
+                initialScript: episode.initialScript,
+                paced: Boolean(episode.paced),
+                summary: episode.synopsis || '',
+                droppedText: episode.droppedText || [],
+                adaptedVoiceovers: episode.adaptedVoiceovers || [],
+                originalSource: rawSource,
+                hash,
+                reused: true,
+            };
+        }
+        const crossBatch = buildCrossBatchContext(project, episode);
+        const preCleaned = kind === '小说' ? stripDramaStudioSourceNoise(rawSource) : { text: rawSource, dropped: [] };
+        const effectiveSource = preCleaned.text.trim() || rawSource;
+        const shouldTighten = kind === '小说' && ctx.enableTighten === true;
+        let draft = episode?.adaptationDraft;
+        // A saved first pass may resume pacing, but must never count as the finished adaptation.
+        if (!shouldTighten || !draft?.script || draft.hash !== hash || draft.originalSource !== rawSource) {
+            draft = {...await writeEpisodeDraft(ctx, epNum, crossBatch, preCleaned, effectiveSource),
+                originalSource:rawSource, hash};
+            if (shouldTighten) await ctx.onDraft?.(draft);
+        } else {
+            message?.('已读取「' + episode.title + '」的改编初稿，继续精修。');
+        }
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        const questions = [...(draft.questions || [])];
+        let finalScript = draft.script;
         let paced = false;
-        // AIFISHER 2-pass novel adaptation: automatically run `tighten` when enabled for novel episodes
-        if (kind === '小说' && ctx.enableTighten === true && !isCancelled?.()) {
+        if (shouldTighten) {
             const tightened = await tightenEpisodeScript({
                 script: finalScript,
                 novelText: effectiveSource,
@@ -1116,14 +1170,11 @@
             }
         }
         return {
+            ...draft,
             script: finalScript,
+            initialScript: paced ? draft.script : undefined,
             paced,
-            summary,
-            droppedText: droppedAll,
-            adaptedVoiceovers: adaptedVoiceoversAll,
             questions:[...new Set(questions)],
-            originalSource: rawSource,
-            hash,
             reused: false,
         };
     }

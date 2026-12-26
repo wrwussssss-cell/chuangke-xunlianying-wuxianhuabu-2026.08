@@ -4,9 +4,19 @@
     const root = typeof window !== 'undefined' ? window : globalThis;
     const engine = root.DramaEngine = root.DramaEngine || {};
 
-    const VIDEO_PROHIBITIONS = '文字/UI/水印/Logo/角标/可读文字/真实UI';
-    const VIDEO_DECLARATION = '无背景音乐,仅保留环境音与人声和音效;画面禁字幕/文字/水印/Logo;禁止可读文字(指画面字幕文字,不含人声台词)';
-    const VIDEO_TAIL = ['【禁止项】', VIDEO_PROHIBITIONS, '【强制声明】', VIDEO_DECLARATION].join('\n\n');
+    const VIDEO_TAIL = engine.core?.videoPromptTail || [
+        '【禁止项】','画外字幕、叠加文字、非剧情界面、水印、Logo、角标',
+        '【强制声明】','无背景音乐，仅保留环境音、人声和音效。画面中的文字仅限剧情需要的实物或屏幕原文。'
+    ].join('\n\n');
+
+    // Older bundled examples carry a blanket text ban. Align the examples
+    // with the same fixed tail we actually compile, leaving source data alone.
+    function currentContract(skill) {
+        if (!engine.core?.legacyVideoDeclaration) return skill;
+        const {videoProhibitions, videoDeclaration, legacyVideoProhibitions, legacyVideoDeclaration} = engine.core;
+        return skill.replaceAll(legacyVideoProhibitions,videoProhibitions)
+            .replaceAll(legacyVideoDeclaration,videoDeclaration);
+    }
 
     function cleanText(value, limit = 6000) {
         return String(value ?? '').replace(/\r\n?/gu, '\n').trim().slice(0, limit);
@@ -72,10 +82,7 @@
         if (asset.kind !== 'character') {
             return stripSheetBoilerplate(asset.description || asset.prompt || '', 380);
         }
-        const adoptedVer = Array.isArray(asset.versions) && asset.adopted
-            ? asset.versions.find(v => v.id === asset.adopted)
-            : null;
-        const visionDesc = cleanText(adoptedVer?.visualDescription || adoptedVer?.appearance?.description || '', 420);
+        const visionDesc = asset.adopted && engine.core?.pictureAppearance?.(asset,{version:asset.adopted});
         if (visionDesc) return visionDesc;
         const dedicatedApp = cleanText(asset.appearance || '', 420);
         if (dedicatedApp) return dedicatedApp;
@@ -197,8 +204,8 @@
     }
 
     function extractEndState(prompt) {
-        const body = stripFixedTail(prompt);
-        const m = body.match(/末帧状态[：:]\s*([^\r\n]+)/u);
+        // stripFixedTail also removes legacy end-state metadata.
+        const m = String(prompt || '').match(/^[ \t]*末帧状态[：:][ \t]*([^\r\n]+)/mu);
         return m ? cleanText(m[1], 400) : '';
     }
 
@@ -213,7 +220,8 @@
     function withProjectIdentity(ref,assets) {
         const match=ref.id ? assets.find(a=>a.id===ref.id) :
             unique(assets.filter(a=>isCharacterRef(a) && fullNameKey(a.name)===fullNameKey(ref.name)));
-        return {...ref,id:ref.id || match?.id,aliases:ref.aliases || match?.aliases || []};
+        return {...ref,id:ref.id || match?.id,characterName:ref.characterName || match?.characterName,
+            aliases:ref.aliases || match?.aliases || []};
     }
     function characterPool(references,projectAssets) {
         const people=(references || []).filter(r=>isCharacterRef(r) && !r.archived);
@@ -236,18 +244,41 @@
         return unique(people.filter(r=>nameKey(r.name)===key || nameKey(r.characterName)===key));
     }
 
-    function mapDialogueToSubjects(rawDialogue, references, projectAssets = []) {
+    // The current character's thoughts can use a stage costume. A separate
+    // narrator, an explicit speaker ID and a role shared by multiple actors
+    // must not be inferred from the closest face in a shot.
+    function innerVoiceOwner(line,selected,all,{presence,visible}={}) {
+        if (line.mode!=='inner' || line.characterId || line.phoneOnly || line.remoteCutaway) return null;
+        const key=fullNameKey(line.speaker);
+        if (!key) return null;
+        const samePerson=p=>!p.voiceOnlyInSegment && fullNameKey(p.characterName || p.name)===key;
+        const family=selected.filter(samePerson);
+        const onScreen=visible && all.filter(p=>samePerson(p) && visible.has(p.id));
+        const actor=unique(onScreen?.length ? onScreen : family);
+        if (!family.includes(actor)) return null;
+        if (!actor || fullNameKey(actor.name)===key) return null;
+        const base=all.filter(p=>fullNameKey(p.name)===key);
+        if (base.length>1 || (base[0]?.characterName && fullNameKey(base[0].characterName)!==key)) return null;
+        const explicit=(actor.aliases || []).some(alias=>fullNameKey(alias)===key);
+        const present=presence?.presentCharacterIds?.includes(actor.id);
+        if (!explicit && !present) return null;
+        return {actor,templateId:base[0]?.id};
+    }
+
+    function mapDialogueToSubjects(rawDialogue, references, projectAssets = [], context) {
         const {selected,all}=characterPool(references,projectAssets);
         return (rawDialogue || []).map((line, index) => {
             const mode = line.mode || (line.remoteCutaway ? 'message' : line.phoneOnly ? 'phone' : line.voiceover ? 'inner' : 'spoken');
             const voiceover=Boolean(line.voiceover || ['inner','voiceover','message','phone'].includes(mode));
-            const person=all.find(p=>p.id && p.id===line.characterId) ||
+            const owner=innerVoiceOwner(line,selected,all,context);
+            const person=owner?.actor || all.find(p=>p.id && p.id===line.characterId) ||
                 (!voiceover && namedPerson(line.speaker,selected)) ||
                 namedPerson(line.speaker,all,!voiceover);
             return {
                 cue: index + 1,
                 speaker: line.speaker,
                 characterId: person ? (person.id || ('char_' + person.subject)) : '',
+                ...(owner?.templateId && {templateId:owner.templateId}),
                 subject: person?.subject ?? null,
                 text: line.text,
                 mode,
@@ -933,7 +964,7 @@
             })),
         };
 
-        const system = skillDoc +
+        const system = currentContract(skillDoc) +
             '\n\n## 工作台输出格式要求\n' +
             `- 当前路线为【${modeName}】，总时长严格等于 ${payload.seconds} 秒，所有节拍时间连续且总和等于 ${payload.seconds} 秒。\n` +
             '- 只输出合法 JSON：`{"prompt":"完整视频提示词正文（按 Skill 模板结构书写，不重复写顶部的 <Subject> 映射与末尾【禁止项】）","endState":"末帧人物位置、视线、动作/道具状态与空间锚点"}`。';
@@ -1094,7 +1125,7 @@
     }
 
     function studioSystem(skill, contract) {
-        return engine.skills.RUNTIME_RULES.VIDEO_STORYBOARD_RUNTIME + '\n' + skill +
+        return engine.skills.RUNTIME_RULES.VIDEO_STORYBOARD_RUNTIME + '\n' + currentContract(skill) +
             '\n\n再次确认本次唯一输出合同：\n' + contract + '\n任何旧版 Skill 的 JSON、时长、路由和执行步骤均不得覆盖本合同。';
     }
 
@@ -1118,16 +1149,19 @@
         const lines = s=>String(s?.source || '').split(/\r?\n/u).map(l=>l.trim()).filter(Boolean);
         const state = s=>{
             const board = s.storyboardData || s.storyboard;
-            const lastShot = cleanText(board?.shots?.at(-1)?.action,2200);
-            const endState = cleanText(board?.endState || s.endState || extractEndState(s.prompt),600);
+            const last = board?.shots?.at(-1);
+            const lastShot = cleanText(last?.action,2200);
+            const sceneId = last?.sceneId || board?.sceneId || s.sceneId;
+            const held = s.holdFinalFrame && s.prompt && s.finalFrameDescription;
+            const endState = cleanText(held || board?.endState || s.endState || extractEndState(s.prompt),600);
             // End summaries often say just "side by side". Carry the most recent
             // shared frame with direction, never the cast's positions from the opening.
             const frames = (board?.shots || []).slice(0,-1).reverse().filter(shot=>
-                shot?.visibleCharacterIds?.length >= 2 && (!shot.sceneId || shot.sceneId===s.sceneId));
+                shot?.visibleCharacterIds?.length >= 2 && (shot.sceneId || board.sceneId || s.sceneId)===sceneId);
             const shared = frames.find(shot=>/(?:站|坐|靠|挨|蹲|停|立)在[^，。；]{0,14}[左右]|并肩/u.test(shot.action)) ||
                 frames.find(shot=>/[左右](?:侧|方|后|前|边)/u.test(shot.action));
             const lastTogether = cleanText(shared?.action,1100).split(/音效[：:]/u)[0];
-            return {lastShot,endState,...(lastTogether && {lastTogether})};
+            return {sceneId,lastShot,endState,...(lastTogether && {lastTogether})};
         };
         const tail = prev && state(prev);
         const previous = prev ? {
@@ -1137,6 +1171,7 @@
         } : null;
         const opening=next?.storyboardData || next?.storyboard;
         const pair = {previous,next:next ? {title:next.title || '',sourceHead:lines(next).slice(0,3).join('\n').slice(0,200),
+            sceneId:opening?.shots?.[0]?.sceneId || opening?.sceneId || next.sceneId,
             ...(opening?.shots?.[0]?.action && {blocking:opening.blocking,firstShot:opening.shots[0].action})} : null};
         const scene = references.find(r=>r.id===segment.sceneId && isSceneRef(r));
         const compatible = s=>{
@@ -1156,14 +1191,57 @@
             }
         }
         // A flashback or an insert may separate two shots of the same set.
-        if (index>1 && segment.sceneId && segment.sceneId!==prev.sceneId) {
-            const last = ordered.slice(0,index-1).reverse().find(compatible);
-            if (last) {
-                const saved=state(last);
-                if (saved.endState || saved.lastShot) pair.lastInScene={sceneId:last.sceneId,blocking:last.storyboardData?.blocking,...saved};
+        if (prev && segment.sceneId && segment.sceneId!==tail.sceneId) {
+            for (const last of ordered.slice(0,index).reverse()) {
+                if (!compatible(last)) continue;
+                const board = last.storyboardData || last.storyboard;
+                const saved = state(last);
+                // An insert can end a segment whose main scene has not changed.
+                // Never pass the insert's end state as the return location.
+                if (saved.sceneId!==segment.sceneId) {
+                    const local = board?.shots?.findLast(shot=>(shot.sceneId || board.sceneId || last.sceneId)===segment.sceneId);
+                    if (!local?.action) continue;
+                    pair.lastInScene={sceneId:segment.sceneId,lastShot:cleanText(local.action,2200)};
+                } else {
+                    if (!saved.endState && !saved.lastShot) continue;
+                    pair.lastInScene={blocking:board?.blocking,...saved};
+                }
+                break;
             }
         }
         return pair;
+    }
+
+    function selectedAppearance(asset,ref) {
+        if (ref?.mode!=='image') return '';
+        return engine.core?.pictureAppearance?.(asset,ref) ?? cleanText(ref.visualDescription,600);
+    }
+
+    // Supply the same current evidence to planning, writing and review. Keep a
+    // picture's baseline separate from the actions that change it on screen.
+    function performanceContext(segment,references,project,{includePictures=true}={}) {
+        const assets=new Map((project.assets || []).filter(a=>!a.archived).map(a=>[a.id,a]));
+        const appearances={}, readableText={};
+        for (const ref of references) {
+            const asset=assets.get(ref.id);
+            if (!asset || ref.voiceOnlyInSegment) continue;
+            const visible=includePictures && selectedAppearance(asset,ref);
+            if (visible) appearances[ref.id]=visible;
+            const text=asset.storyEvidence?.text;
+            if (!Array.isArray(text)) continue;
+            const present=text.filter(t=>typeof t==='string' && t.trim() && segment.source?.includes(t));
+            if (present.length) readableText[ref.id]=present;
+        }
+        const lines=engine.script?.parseScriptLines?.(segment.source || '') || [];
+        const timing=engine.plan?.segmentSeconds && lines.flatMap(line=>{
+            const seconds=engine.plan.segmentSeconds([line]);
+            return seconds>0 ? [{line:line.line,kind:line.kind,seconds:Math.round(seconds*10)/10}] : [];
+        });
+        return {
+            ...(Object.keys(appearances).length && {pictureAppearance:appearances}),
+            ...(Object.keys(readableText).length && {readableText}),
+            ...(timing?.length && {lineTiming:timing}),
+        };
     }
 
     function storyboardContext(episode,segment,references,project) {
@@ -1187,8 +1265,7 @@
         const assets = active.map(a => {
             const ref = references.find(r => r.id === a.id);
             const entry = engine.bible?.findBibleEntry?.(project,a);
-            const selected = ref?.mode === 'image' ?
-                (ref.visualDescription ?? a.versions?.find(v=>v.id===ref.version)?.appearance?.description)?.trim() : '';
+            const selected = selectedAppearance(a,ref);
             const look = ref && 'definition' in ref ? (ref.definition || '') : resolveCharacterSubjectAppearance(a);
             return {
                 ...(entry?.baseCharacter && {baseCharacter:entry.baseCharacter}),
@@ -1215,9 +1292,9 @@
             ...engine.plan?.bindingPresence?.(seg.presence,activeById),storyboard:asBoard(seg.storyboardData),
         }));
         return {
-            sourceScript:{name:project.title || '', text:project.sourceScript?.text || episode?.originalSource || episode?.adaptedScript || ''},
+            sourceScript:{name:project.title || '', text:(!revise && episode?.originalSource) || project.sourceScript?.text || episode?.originalSource || episode?.adaptedScript || ''},
             ratio:project.ratio || '9:16', assets,
-            episodes:episodes.map(ep=>({id:ep.id, title:ep.title, script:ep.adaptedScript || ep.originalSource || ''})),
+            episodes:episodes.map(ep=>({id:ep.id, title:ep.title, script:ep.adaptedScript || ep.source || ep.originalSource || ''})),
             segments:rows,
             reservedIds:[...new Set([...active,...(project.episodes || episodes),...all,...rows].map(a=>a.id).filter(Boolean))],
         };
@@ -1390,9 +1467,11 @@
         return {...cue,voice:speaker+'（声源在画面中或画外，'+previous.description+'）',previous};
     }
 
-    function segmentLines(ctx) {
+    function segmentLines(ctx,shots) {
         const {segment,references,project} = ctx;
-        const lines = mapDialogueToSubjects(segment.dialogue || [],references,project.assets);
+        const visible=Array.isArray(shots) && shots.length && shots.every(s=>Array.isArray(s?.visibleCharacterIds))
+            ? new Set(shots.flatMap(s=>s.visibleCharacterIds)) : undefined;
+        const lines = mapDialogueToSubjects(segment.dialogue || [],references,project.assets,{presence:segment.presence,visible});
         const bound = lines.filter(line=>!line.inlineExtra);
         const saved = (segment.storyboardData?.shots || []).flatMap(shot=>shot.dialogue || []);
         if (saved.length && !dialogueError(bound,saved)) {
@@ -1457,7 +1536,7 @@
 
     function finishStoryboard(ctx, raw, characters = []) {
         const {segment,project} = ctx;
-        const {lines,bound,sounds} = segmentLines(ctx);
+        const {lines,bound,sounds} = segmentLines(ctx,raw?.shots);
         const projectAssets = (project.assets || []).filter(a=>!a.archived);
         const references = (ctx.references || []).map(r=>isCharacterRef(r) ? withProjectIdentity(r,projectAssets) : {...r});
         const pool = [...references,...projectAssets.filter(a=>!references.some(r=>r.id===a.id))
@@ -1472,6 +1551,14 @@
         }
         const storyboard = normalizeStructuredStoryboard(raw,pool,lines);
         if (!storyboard) invalid('未返回有效的结构化分镜 JSON，需要 blocking、shots 数组与 endState。');
+        // Existing boards may still use the base ID for a split thought. Only
+        // remap an unclaimed template, leaving all voice/text validation intact.
+        for (const cue of bound) {
+            if (!cue.templateId || bound.some(d=>d.characterId===cue.templateId)) continue;
+            for (const shot of storyboard.shots) for (const d of shot.dialogue) {
+                if (d.characterId===cue.templateId && d.voiceover) d.characterId=cue.characterId;
+            }
+        }
         const errors = reconcileSoundLines(storyboard.shots,sounds,bound);
         restoreDialogue(storyboard,bound,storyboard.characterIds,pool);
         unquoteSpokenWords(storyboard.shots);
@@ -1507,19 +1594,22 @@
         const {segment,references=[]} = ctx;
         const {bound,sounds}=segmentLines({...ctx,references});
         const id=segment.id || 'seg_current';
+        const performance=performanceContext(segment,references,ctx.project,{includePictures:false});
         return {
+            // studioDocument already binds selected appearances to its asset rows.
+            ...(Object.keys(performance).length && {performance:{[id]:performance}}),
             requiredDialogue:{[id]:bound.map(({characterId,text,voiceover})=>({characterId,text:sanitizeSpokenText(text),voiceover}))},
             requiredSoundLines:sounds.length ? {[id]:sounds.map(({voice,text})=>({voice,text}))} : {},
             pictureAssetIds:{[id]:references.filter(r=>r.mode==='image' && !r.voiceOnlyInSegment).map(r=>r.id)},
         };
     }
 
-    function directorInput(ctx) {
+    function directorInput(ctx,shots) {
         const {episode,segment,project,instruction}=ctx;
         const active=(project.assets || []).filter(a=>!a.archived);
         const references=ctx.references || active.filter(a=>segment.assets?.includes(a.id));
         const names=Object.fromEntries(references.map(a=>[a.id,a.name]));
-        const {bound,sounds}=segmentLines({...ctx,references});
+        const {bound,sounds}=segmentLines({...ctx,references},shots);
         const {neighbours,scenePhotoLayouts,precedingSceneText,plannedBeats}=storyboardContext(episode,segment,references,project);
         const person=id=>active.find(a=>a.kind==='character' && a.id===id)?.name;
         const messages=Array.isArray(segment.messages) && segment.messages.length ? segment.messages.filter(Boolean).map(m=>
@@ -1538,6 +1628,7 @@
             ...engine.plan?.bindingPresence?.(segment.presence,new Map(active.map(a=>[a.id,a]))),
             neighbours:neighbours[segment.id],precedingSceneText:precedingSceneText?.[segment.id],
             plannedBeats:plannedBeats?.[segment.id],scenePhotoLayouts,
+            ...performanceContext(segment,references,project),
             pictureAssetIds:references.filter(r=>r.mode==='image' && !r.voiceOnlyInSegment).map(r=>r.id),
             dialogue:bound.map(({characterId,speaker,text,mode,voiceover})=>({characterId,
                 speakerName:person(characterId) || speaker,text:sanitizeSpokenText(text),mode,voiceover})),
@@ -1663,7 +1754,7 @@
                 {...llmOptions,maxRepairs:0});
         };
         async function prepare(ctx) {
-            const script=episode.adaptedScript || episode.originalSource || episode.segments.map(s=>s.source).join('\n');
+            const script=episode.adaptedScript || episode.source || episode.originalSource || episode.segments.map(s=>s.source).join('\n');
             const data={segments:targets.map(segment=>directorInput(segment.id===ctx.segment.id ? ctx :
                 {episode,segment,project})),...(script.length<30000 && {episodeScript:script})};
             const response=await task('CAMERA_PLAN',data,'规划画外音与群聊镜头 · '+items.length+' 段');
@@ -1707,7 +1798,7 @@
                 entries.clear();
                 if (!reviewing.length) return;
                 const segments=reviewing.map(({info,plan,result,ctx})=>({
-                    ...directorInput(ctx),originalSourceText:info.sourceText,plan:plan.plan,storyboard:result.storyboard,
+                    ...directorInput(ctx,result.storyboard.shots),originalSourceText:info.sourceText,plan:plan.plan,storyboard:result.storyboard,
                     checks:result.checks || [],
                     characters:Object.fromEntries(result.compiledRefs.filter(isCharacterRef).map(r=>[r.id,r.name])),
                 }));
@@ -1742,13 +1833,18 @@
         if (['fight-wild','fight-stable','drama-30s'].includes(genreMode)) return composeFightSegmentPrompt(ctx,genreMode);
         const skillDoc = await engine.skills.getVideoPromptInstructions('drama');
         const segIndex = (episode?.segments || []).findIndex(s=>s.id===segment.id);
-        const prevSeg = segIndex > 0 ? episode.segments.slice(0,segIndex).reverse().find(s=>!s.archived && !s.deletedAt) : null;
+        const previous = segIndex>0 && episode.segments.slice(0,segIndex).reverse().find(s=>!s.archived && !s.deletedAt);
+        const legacy = previous?.prompt && !previous.storyboardData && !previous.storyboard && !previous.endState;
         const batch=ctx.cameraBatch || (ctx.cameraDirection && needsCameraPlan(segment) &&
             createCameraBatch({...ctx,segments:[segment]}));
         const plan=batch ? await batch.plan(ctx) : null;
         const segId = segment.id || 'seg_current';
         const payload = {
-            ...studioDocument(project,episode,[prevSeg,{...segment,id:segId,prompt:'',storyboardData:null}].filter(Boolean),references),
+            // Do not repeat the previous opening, costumes and reference
+            // numbers when neighbours has the saved board. A manual prompt
+            // without a board is the only record of the earlier staging.
+            ...studioDocument(project,episode,[...(legacy ? [previous] : []),
+                {...segment,id:segId,prompt:'',storyboardData:null}],references),
             requestedSegmentIds:[segId],
             ...boardCues(ctx),
             ...(plan?.plan && {cameraPlan:[plan.plan]}),
