@@ -422,7 +422,7 @@
         };
         const available = (target, origin) => target && !target.dialogue?.length &&
             (target.sceneId || '')===(origin.sceneId || '') &&
-            !/（(?:声源|画外|画面中)[^）]*）[：:]/u.test(target.action || '');
+            !inlineVoices(target.action).length;
         shots.forEach((shot, i) => {
             if (!Array.isArray(shot.dialogue) || shot.dialogue.length !== 1) return;
             const line = shot.dialogue[0];
@@ -640,7 +640,7 @@
         // A bystander can mention an existing cast member, prop or location in speech
         // without bringing them on screen. Keep that quote in the final sound track only.
         const visualAction = shot=>String(shot.action || '').split(/音效[：:]/u)[0]
-            .replace(/（(?:声源|画外|画面中)[^）\n]*）[：:]\s*“[^”\n]+”/gu,'');
+            .replace(inlineCue,'$1');
         const explicitProps = Array.isArray(storyboard.propIds) ? new Set(storyboard.propIds) : null;
         const propTerms = p => {
             const name = String(p.name || '').replace(/[（(][^）)]*[）)]/gu,'').replace(/[《》「」『』]/gu,'').trim();
@@ -901,7 +901,7 @@
         (storyboard?.shots || []).forEach((shot, i) => {
             if (shot?.rawTextMode) return;
             const act = String(shot?.action || '');
-            for (const inlineMatch of act.matchAll(/([^\s，,。！？；：\n]{1,16})（(?:声源在)?(?:画面中|画外)[^）\n]*）[：:]\s*“[^”\n]+”/gu)) {
+            for (const inlineMatch of act.matchAll(inlineCue)) {
                 const spLabel = String(inlineMatch[1] || '').trim();
                 if (/^说话人$/u.test(spLabel)) {
                     errors.push(`Shot ${i + 1} 的 action 禁止使用占位词「说话人（…）」，请改用具体称呼（如「围观村民甲（声源在画面中，…）：“…”」）`);
@@ -910,10 +910,10 @@
                 }
             }
             const sfxIdx = act.search(/音效[：:]/u);
-            if (sfxIdx >= 0 && /（(?:声源在)?(?:画面中|画外)[^）\n]*）[：:]\s*“[^”\n]+”/u.test(act.slice(sfxIdx))) {
+            if (sfxIdx >= 0 && inlineVoices(act.slice(sfxIdx)).length) {
                 errors.push(`Shot ${i + 1} 的路人行内台词被缀在了「音效：」之后，请将其独立成句移到「音效：…」之前`);
             }
-            const actWithoutExtra = act.replace(/[^\s，,。！？；：\n]{1,16}（(?:声源在)?(?:画面中|画外)[^）\n]*）[：:]\s*“[^”\n]+”/gu, '');
+            const actWithoutExtra = act.replace(inlineCue, '');
             if (/<\/?(?:Subject|Picture|Audio|Video|d)(?:\s|\d|>)|<[^>\n]{1,12}>\s*\(S\d+\)\s*says/iu.test(actWithoutExtra)) {
                 errors.push(`Shot ${i + 1} 的 action 禁止手写 <Subject>/(SN) says/<d> 标签，请仅通过 dialogue 数组交付台词`);
             } else if (/(?:说|开口|问|答|喊|叫|念|嘀咕|补完最后一句|接了一句|says?)[：:]\s*(?:[^。！？\n]{2,}|$)|(?:说|问|答|喊|叫|念|嘀咕)[^。！？\n]{0,16}[“"「『][^”"」』]+[”"」』]/iu.test(actWithoutExtra)) {
@@ -1129,7 +1129,7 @@
                         const directed=conflict ? cue.voice.replace('画面中或画外',
                             direction.match(/画面中或画外|画面中|画外/u)?.[0] || '画面中或画外') :
                             cue.fixed || !direction ? cue.voice : label+direction;
-                        const voice=cue.offscreen ? directed.replace(/（(?:声源在)?(?:画面中或画外|画面中|画外)/u,'（画外') : directed;
+                        const voice=cue.offscreen ? directed.replace(/（([^（）\n]*?)(?:声源在)?(?:画面中或画外|画面中|画外)/u,'（$1画外') : directed;
                         // Preserve the cue's original position relative to the reactions in this shot.
                         const inline=effectsAt<0 || offset<effectsAt;
                         const line={voice,text:sanitizeSpokenText(text),conflict:conflict && cue,inline};
