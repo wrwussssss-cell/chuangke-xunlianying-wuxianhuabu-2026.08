@@ -142,7 +142,8 @@
             const matches = compatible.filter(item => (item.assetId || item.id) === id);
             if (matches.length) return unique(matches);
         }
-        const keyFor = (value,kind) => kind === 'character' ? ageBaseKey(value) : nameKey(value);
+        const keyFor = (value,kind) => kind === 'character' ? ageBaseKey(value)
+            : kind === 'scene' ? sceneLabel(value).place : nameKey(value);
         const primary = compatible.filter(item => {
             const kind = options.kind || item.kind;
             return item.name === target || (keyFor(target,kind) && keyFor(target,kind) === keyFor(item.name,kind));
@@ -182,26 +183,80 @@
         });
     }
 
-    const night = /(?:^|[（(·\s])(?:夜|晚|深夜|晚上|夜晚|凌晨|前夜|雨夜|雪夜)(?:$|[（()）·\s])/u;
-    const daylight = /(?:^|[（(·\s])(?:日|白天|早晨|清晨|上午|中午|正午|午后|下午)(?:$|[（()）·\s])/u;
+    const night = /(?:^|[（(·\s])(?:次日|翌日|当日)?(?:夜|晚|深夜|晚上|夜晚|凌晨|前夜|雨夜|雪夜)(?:$|[（()）·\s])/u;
+    const daylight = /(?:^|[（(·\s])(?:次日|翌日|当日)?(?:日|白天|早晨|清晨|上午|中午|正午|午后|下午)(?:$|[（()）·\s])/u;
+    // A relative date can change the story time without changing the light.
+    const sceneOffset = /^(?:(?:次|翌|隔)(?:日|天|年|月|周)|[0-9零〇一二两三四五六七八九十百千万半几数多]+个?(?:年|月|周|星期|天|日|小时|时辰|分钟|秒钟?)[之以]?[前后])/u;
+    // Read explicit light and interior/exterior tokens, not fragments of place
+    // names. Descriptive qualifiers (weather, furnishings) can coexist with them.
+    function scenePeriod(label) {
+        const words = String(label || '').split(/[（）()·\s]+/u);
+        const time = words.map(w=>w.replace(sceneOffset,'').replace(/^(?:当日(?=.)|当(?=夜|晚|日))/u,'')).find(w=>
+            daylight.test(w) || night.test(w) || /^(?:晨|傍晚|黄昏)$/u.test(w));
+        return ({晨:'清晨',早晨:'清晨',白天:'日',正午:'中午',午后:'下午',黄昏:'傍晚',
+            晚:'夜',晚上:'夜',夜晚:'夜',雨夜:'夜',雪夜:'夜'})[time] || time || '';
+    }
+    function sceneSide(label) {
+        return String(label || '').match(/(?:^|[（(·\s])(?:室)?([内外])(?:$|[）)·\s])/u)?.[1] || '';
+    }
+    // The same heading can arrive as a title, a title with a separate time
+    // field, or a title with a delimited suffix. Keep location details intact.
+    function sceneLabel(value) {
+        const text = String(value || '').normalize('NFKC').trim();
+        const suffix = text.match(/^(.+?)[·\s]+([^\s·()]+)$/u);
+        if (suffix && scenePeriod(suffix[2])) {
+            return {place:nameKey(suffix[1]), qualifier:suffix[2]};
+        }
+        return {place:nameKey(text), qualifier:text.includes('(') ? qualifierKey(text) : ''};
+    }
     function compatibleScenes(a,b) {
         const left = [a.name,a.timeOfDay].join(' '), right = [b.name,b.timeOfDay].join(' ');
         if ((daylight.test(left) && night.test(right)) || (night.test(left) && daylight.test(right))) return false;
         if (/回忆|闪回|前夜/u.test(left) !== /回忆|闪回|前夜/u.test(right)) return false;
-        const sceneQualifier = row=>String(row.name || '').normalize('NFKC').includes('(') ? qualifierKey(row.name) : '';
-        const qa = sceneQualifier(a), qb = sceneQualifier(b);
+        const qa = sceneLabel(a.name).qualifier || a.timeOfDay || '';
+        const qb = sceneLabel(b.name).qualifier || b.timeOfDay || '';
         if (qa === qb) return true;
-        // A time may be supplied as a field or as the name's qualifier.
-        return (!qa || qa === b.timeOfDay) && (!qb || qb === a.timeOfDay);
+        // Untimed lookups can use a unique explicit alias. Never substitute
+        // another edition of the same location merely because the base matches.
+        return (!qa && !sceneLabel(b.name).qualifier) || (!qb && !sceneLabel(a.name).qualifier);
+    }
+
+    function sceneContext(headingInfo) {
+        const hTime = String(headingInfo.timeOfDay || sceneLabel(headingInfo.sceneName).qualifier);
+        const period = scenePeriod(hTime);
+        const side = sceneSide(headingInfo.intExt || hTime);
+        const matchesContext = label => {
+            const time = scenePeriod(label), view = sceneSide(label);
+            return !(time && period && time !== period) && !(view && side && view !== side);
+        };
+        const matchesCard = a => matchesContext(a.name) && matchesContext(a.timeOfDay) && matchesContext(a.intExt);
+        return {hTime,matchesContext,matchesCard};
+    }
+
+    // An explicit ID cannot override an unambiguous time or interior/exterior
+    // mismatch at this same place. Never infer a restriction from a heading
+    // carried forward from another segment or from an inline memory sequence.
+    function singleSceneCheck(source) {
+        const rows = engine.script?.parseScriptLines?.(source) || [];
+        const headings = rows.filter(row=>row.kind === 'heading');
+        if (headings.length !== 1 || flashbackCue(rows) || rows.some(row=>row.kind === 'action' &&
+            /^(?:△\s*)?[（(【\[]?(?:插叙|回忆|蒙太奇)/u.test(row.text))) return null;
+        const heading = headings[0].headingInfo;
+        if (!heading?.sceneName || /回忆|闪回/u.test(heading.raw)) return null;
+        const place = sceneLabel(heading.sceneName).place;
+        const {matchesCard} = sceneContext(heading);
+        const samePlace = a=>a?.kind === 'scene' && [a.name,...(a.aliases || [])].some(n=>sceneLabel(n).place === place);
+        return {heading,samePlace,conflicts:a=>samePlace(a) && !matchesCard(a)};
     }
 
     function sceneHeadingCandidates(assets, headingInfo) {
         if (!headingInfo?.sceneName) return [];
-        const hTime = String(headingInfo.timeOfDay || qualifierKey(headingInfo.sceneName));
+        const {hTime,matchesContext,matchesCard} = sceneContext(headingInfo);
         const hIsFlashback = /回忆|闪回|前夜/u.test(hTime + headingInfo.sceneName);
         const scenes = (assets || []).filter(a => {
             if (!activeVisualAsset(a) || a.kind !== 'scene') return false;
             const label = [a.name,a.timeOfDay].join(' ');
+            if (!matchesCard(a)) return false;
             if (hIsFlashback !== /回忆|闪回|前夜/u.test(label)) return false;
             if (/雨/u.test(hTime) && !/雨/u.test(label) && /晴|日/u.test(label)) return false;
             return !(daylight.test(hTime) && night.test(label)) && !(night.test(hTime) && daylight.test(label));
@@ -211,20 +266,22 @@
         const direct = scenes.filter(s => s.name === headingInfo.fullLabel);
         if (direct.length) return direct;
         // 2) Core location overlap with compatible time-of-day
-        const hBase = nameKey(headingInfo.sceneName);
+        const hBase = sceneLabel(headingInfo.sceneName).place;
         const hIsNight = /夜|晚|深夜|凌晨|前夜/u.test(hTime);
         const scored = scenes.map(s => {
             const names = [s.name, ...(s.aliases || [])].filter(Boolean);
             const full = [s.name,s.timeOfDay].join(' ');
             let score = 0;
             for (const sn of names) {
+                if (!matchesContext(sn)) continue;
                 const sb = nameKey(sn);
                 if (!sb) continue;
-                if (sb === hBase) score = Math.max(score, 100);
+                if (sceneLabel(sn).place === hBase) score = Math.max(score, 100);
                 else if (sb.length >= 3 && hBase.includes(sb)) score = Math.max(score, 70 + sb.length);
                 else if (hBase.length >= 3 && sb.includes(hBase)) score = Math.max(score, 65 + hBase.length);
             }
             if (score > 0 && hTime && (hIsNight ? night.test(full) : daylight.test(full))) score += 20;
+            if (score > 0 && hTime && (hTime===s.timeOfDay || hTime===sceneLabel(s.name).qualifier)) score += 25;
             return { s, score };
         }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
         return scored.filter(x=>x.score===scored[0].score).map(x=>x.s);
@@ -458,6 +515,8 @@
     }
 
     function bindSegmentAssets(rawSeg, dialogue, assets, segSource = '', activeHeading = null, codeMap = null) {
+        const check = singleSceneCheck(segSource);
+        if (check) assets = assets.filter(a=>!check.conflicts(a));
         const ids = [];
         const add = asset => { if (asset && !ids.includes(asset.id)) ids.push(asset.id); };
 
@@ -481,7 +540,7 @@
         // 0) Resolve AIFISHER `assetIds` (supports both A01 short codes and direct asset IDs / names)
         for (const token of (Array.isArray(rawSeg?.assetIds) ? rawSeg.assetIds : [])) {
             const resolved = codeMap?.get(token) || findAssetByName(assets, '', token);
-            if (!resolved) continue;
+            if (!resolved || check?.conflicts(resolved)) continue;
             if (resolved.kind === 'scene') {
                 if (isPureFlashback && resolved.id !== rawSeg.flashbackSceneId) {
                     const bare = resolved.name.replace(/[（(][^）)]*[）)]/gu, '').trim();
@@ -684,8 +743,60 @@
         return createStudioTimingClock()(lines);
     }
 
+    // The scene-wide clock is an optimistic floor. Check whether the work can
+    // still fit in order, without giving the same line to several later beats.
+    // An action can cover a reply and its lead-in, or speech can bridge two
+    // adjoining actions. For each prefix choose its shortest such schedule.
+    function performanceClock() {
+        const runs = [];
+        let elapsed = 0, speechSeconds = 0, actionSeconds = 0, holdSeconds = 0;
+        const cost = () => runs.at(-1)?.cost || 0;
+        return lines => {
+            for (const line of lines || []) {
+                const {speech, over, action, hold = 0} = lineLoad(line);
+                if (line?.kind === 'heading' || hold) {
+                    elapsed += cost() + hold;
+                    holdSeconds += hold;
+                    runs.length = 0;
+                    continue;
+                }
+                speechSeconds += speech + over;
+                actionSeconds += action * ACTION_WEIGHT;
+                const seconds = speech + over + action * ACTION_WEIGHT;
+                if (!seconds) continue;
+                const visual = action > 0;
+                if (runs.at(-1)?.visual !== visual) {
+                    if (runs.length === 4) runs.shift();
+                    runs.push({visual, seconds:0});
+                }
+                const run = runs.at(-1), prev = runs.at(-2), prior = runs.at(-3);
+                run.seconds += seconds;
+                run.cost = (prev?.cost || 0) + run.seconds;
+                if (prev) run.cost = Math.min(run.cost,
+                    (prior?.cost || 0) + Math.max(prev.seconds, run.seconds));
+                if (prior) run.cost = Math.min(run.cost,
+                    (runs.at(-4)?.cost || 0) + Math.max(prev.seconds, prior.seconds + run.seconds));
+            }
+            return {requiredSeconds:Number((elapsed + cost()).toFixed(2)), speechSeconds, actionSeconds, holdSeconds};
+        };
+    }
+
+    function performanceTiming(lines) {
+        const timing = performanceClock()(lines);
+        for (const k of ['speechSeconds','actionSeconds','holdSeconds']) timing[k] = Number(timing[k].toFixed(2));
+        return timing;
+    }
+
+    function performanceSeconds(lines) {
+        return performanceClock()(lines).requiredSeconds;
+    }
+
     function durationFor(lines, maxSec = BR_MAX) {
-        return Math.max(5, Math.min(maxSec, Math.ceil(segmentSeconds(lines) + 1)));
+        // Preserve the normal one-second allowance, using it for the
+        // performance before extending a short proposal.
+        const natural = segmentSeconds(lines) + 1;
+        const required = maxSec === BR_MAX ? Math.max(natural, performanceSeconds(lines)) : natural;
+        return Math.max(5, Math.min(maxSec, Math.ceil(required)));
     }
 
     function estimateDramaStudioSegmentCount(lines, maxSec = BR_MAX) {
@@ -742,16 +853,15 @@
     }
 
     /**
-     * Verbatim port of AIFISHER `axt` (`fitSegment`):
-     * Splits a proposed [start, end) line slice whenever its deterministic `segmentSeconds` exceeds `maxSec`,
+     * Splits a proposed [start, end) line slice whenever its ordered timing exceeds `maxSec`,
      * keeping `heading`+`cast` attached to the opening body line of a scene.
      */
     function fitSegment(lines, start, end, maxSec = BR_MAX) {
-        if (segmentSeconds(lines.slice(start, end)) <= maxSec) return [[start, end]];
+        if (performanceSeconds(lines.slice(start, end)) <= maxSec) return [[start, end]];
         const out = [];
         let r = start;
         for (let i = start + 1; i < end; i += 1) {
-            if (segmentSeconds(lines.slice(r, i + 1)) <= maxSec) continue;
+            if (performanceSeconds(lines.slice(r, i + 1)) <= maxSec) continue;
             let a = i;
             while (a - 1 > r && opensScene(lines[a - 1])) a -= 1;
             if (a > r && !opensScene(lines[a - 1])) {
@@ -764,7 +874,7 @@
     }
 
     /**
-     * Verbatim port of AIFISHER `FSe` (`fitStudioProposals`) + `VSe` (`planStudioBeatGroups`):
+     * Proposal fitting and packing with ordered timing:
      * 1) `fitSegment` splits any single proposal > maxSec.
      * 2) Within each continuous non-break run, tests greedy fill on beat ends vs dialogue-turn boundaries (`spoken`),
      *    picking the dialogue-turn split whenever it reduces total packed segment count (eliminating 5s leftovers!).
@@ -808,25 +918,86 @@
         return '';
     }
 
+    // Split at actual headings before timing. A proposal may span a transition
+    // even when its first line still belongs to the preceding scene. Inline
+    // cutaways have no heading and a ritual is already an isolated shot group.
+    function headingPieces(lines, item, start, end, eligible, byId) {
+        const cuts = [start];
+        if (!item.ritual) {
+            for (let i=start+1; i<end; i++) if (lines[i].kind === 'heading') cuts.push(i);
+        }
+        if (cuts.length === 1) return [{item,start,end}];
+        const parts = cuts.map((pos,i) => {
+            const stop = cuts[i+1] ?? end;
+            const heading = lines[pos].headingInfo;
+            const source = segmentSourceText(lines.slice(pos,stop));
+            const scenes = sceneHeadingCandidates(eligible,heading);
+            const local = new Set(scenes.map(s=>s.id));
+            for (const id of item.assetIds) {
+                const asset = byId.get(id);
+                if (asset.kind !== 'scene' && [asset.name,...(asset.aliases || [])].some(n=>n && source.includes(n))) local.add(id);
+            }
+            return {start:pos,end:stop,local,scenes};
+        });
+        const assigned = new Set(parts.flatMap(p=>[...p.local]));
+        return parts.map((part,i) => {
+            // Do not copy a neighbour's cast and location to both halves.
+            // Preserve unassigned references (e.g. an explicit screen insert).
+            const assetIds = item.assetIds.filter(id=>part.local.has(id) || !assigned.has(id));
+            const scene = part.scenes.length === 1 ? part.scenes[0] : null;
+            if (scene && !assetIds.includes(scene.id)) assetIds.push(scene.id);
+            return {
+                start:part.start,end:part.end,internal:i > 0,
+                item:{...item,assetIds,
+                    ...(i ? {start:'',boundary:'continue'} : {}),
+                    ...(i+1<parts.length ? {end:'',boundaryAfter:'scene'} : {})},
+            };
+        });
+    }
+
+    function continuousHeadings(before,after) {
+        if (!before || !after) return false;
+        // Some headings keep a separate date or light suffix in the place
+        // field ("… 两年后 清晨"). Do not discard it just because a light exists.
+        const timing = h => {
+            const suffix = String(h.sceneName || '').split(/[（）()·\s]+/u).slice(1)
+                .filter(w=>sceneOffset.test(w) || scenePeriod(w));
+            return [...suffix,h.timeOfDay].filter(Boolean).join('·');
+        };
+        const a = timing(before), b = timing(after);
+        if (a === b) return true;
+        // A relative date on the opening scene can be followed by the first
+        // actual light label. A new date or a jump into memory is a hard cut.
+        if (/回忆|闪回|前夜/u.test(a+b) || b.split(/[·\s]+/u).some(w=>sceneOffset.test(w))) return false;
+        if (!a || !b) return true;
+        const left = scenePeriod(a), right = scenePeriod(b);
+        if (left && right) return left === right;
+        return Boolean(right && !a.replace(sceneOffset,''));
+    }
+
     function fitStudioProposals(lines, rawSegments, maxSec = BR_MAX, assets = [], codeMap = null) {
         const eligible = assets.filter(activeVisualAsset);
-        const activeIds = new Set(eligible.map(a => a.id));
+        const activeIds = new Map(eligible.map(a => [a.id,a]));
         const resolveTokenToId = (token) => {
             if (!token) return '';
             const mapped = codeMap?.get(token) || (!codeMap && /^A\d+$/u.test(token) ? assets[Number(token.slice(1))-1] : null);
             if (mapped) return activeIds.has(mapped.id) ? mapped.id : '';
             return findAssetByName(eligible, '', token)?.id || '';
         };
+        const sections = (rawSegments || []).flatMap(raw => {
+            // Only FSe/VSe's final pieces can describe the packed beat boundaries.
+            const { plannedBeats: _ignored, presence: _unbound, ...item } = raw;
+            const start = Math.max(0, Number(item.startLine) - 1);
+            const end = Math.min(lines.length, Number(item.endLine));
+            if (end <= start) return [];
+            item.assetIds = [...new Set((Array.isArray(item.assetIds) ? item.assetIds : []).map(resolveTokenToId).filter(Boolean))];
+            return headingPieces(lines,item,start,end,eligible,activeIds);
+        });
         const proposals = [];
         const sceneIds = new Set(eligible.filter(a => a.kind === 'scene').map(a => a.id));
         let flashbackScene = null; // null = outside, '' = inside but the scene hasn't been bound yet
-        for (let idx = 0; idx < (rawSegments || []).length; idx += 1) {
-            // Only FSe/VSe's final pieces can describe the packed beat boundaries.
-            const { plannedBeats: _ignored, presence: _unbound, ...item } = rawSegments[idx];
-            const start = Math.max(0, Number(item.startLine) - 1);
-            const end = Math.min(lines.length, Number(item.endLine));
-            if (end <= start) continue;
-            const resolvedAssetIds = [...new Set((Array.isArray(item.assetIds) ? item.assetIds : []).map(resolveTokenToId).filter(Boolean))];
+        for (const {item,start,end,internal} of sections) {
+            const resolvedAssetIds = item.assetIds;
             const slice = lines.slice(start, end);
             const startsHeading = slice[0]?.kind === 'heading';
             const cue = flashbackCue(slice);
@@ -840,7 +1011,12 @@
             const changedScene = Boolean(flashbackScene && primary && flashbackScene !== primary);
             const entering = cue === 'enter' && (flashbackScene === null || changedScene);
             const leaving = cue === 'return' && flashbackScene !== null;
-            const inferredBreak = idx === 0 || startsHeading || entering || leaving || changedScene || item.boundary === 'break' || item.ritual;
+            const before = lines[start-1]?.headingInfo, after = slice[0]?.headingInfo;
+            // Keep the director's separate location cut when it was already
+            // proposed. A short two-location beat is optional, never compulsory.
+            const headingCut = startsHeading && (flashbackScene !== null || !continuousHeadings(before,after)
+                || (!internal && (before.sceneName !== after.sceneName || before.intExt !== after.intExt)));
+            const inferredBreak = start === 0 || headingCut || entering || leaving || changedScene || item.boundary === 'break' || item.ritual;
             if (startsHeading || changedScene || cue === 'return') flashbackScene = null;
             if (cue === 'enter' || flashbackScene === '') flashbackScene = primary;
             proposals.push({
@@ -851,23 +1027,23 @@
             });
         }
 
-        // Exact AIFISHER `FSe`: split oversized chunks, then test dialogue-turn re-cut across each continuous run
+        // Split oversized chunks, then test dialogue-turn re-cut across each continuous run.
         const n = proposals.flatMap(p =>
             (p.item.ritual ? [[p.start, p.end]] : fitSegment(lines, p.start, p.end, maxSec))
                 .map(([a, c]) => ({ item: p.item, start: a, end: c, isProposalStart: a === p.start }))
         );
 
         const fillCuts = (run, splitOnSpoken) => {
-            let clock = createStudioTimingClock();
+            let clock = performanceClock();
             const cuts = [];
             for (const d of run) {
                 let u = d.start;
                 for (let f = u + 1; f <= d.end; f += 1) {
                     if (f !== d.end && !(splitOnSpoken && lines[f - 1]?.spoken && !lines[f]?.part)) continue;
                     const p = lines.slice(u, f);
-                    if (clock(p) > maxSec && u > (cuts[cuts.length - 1] ?? run[0].start)) {
+                    if (clock(p).requiredSeconds > maxSec && u > (cuts[cuts.length - 1] ?? run[0].start)) {
                         cuts.push(u);
-                        clock = createStudioTimingClock();
+                        clock = performanceClock();
                         clock(p);
                     }
                     u = f;
@@ -908,7 +1084,7 @@
             i = a;
         }
 
-        // Exact AIFISHER `VSe` (`planStudioBeatGroups`) DP packing over the pieces
+        // Pack the pieces after checking scene, references and ordered timing.
         const beats = pieces.map(pc => {
             const rawIds = Array.isArray(pc.item.assetIds) ? pc.item.assetIds : [];
             return {
@@ -951,7 +1127,7 @@
                 return {
                     sourceText: segmentSourceText(beatLines),
                     assetIds: [...pc.item.assetIds],
-                    duration: Number(segmentSeconds(beatLines).toFixed(2)),
+                    duration: performanceSeconds(beatLines),
                 };
             }) : undefined;
             return {
@@ -971,14 +1147,14 @@
     }
 
     /**
-     * Verbatim port of AIFISHER `VSe` (`planStudioBeatGroups`):
      * Dynamic-programming beat packer minimizing (segment count, flow cuts, slack = (15 - s)^2).
      */
     function planStudioBeatGroups(beats, assets) {
         const kindById = new Map((assets || []).map(a => [a.id, a.kind]));
         function* ranges(a) {
-            const clock = createStudioTimingClock();
+            const clock = performanceClock();
             const assetSet = new Set();
+            let elapsed = 0, switchedAt = null;
             for (let d = a; d < beats.length; d += 1) {
                 const u = beats[d];
                 let reason;
@@ -988,8 +1164,19 @@
                     else if (!u.assetIds.some(id => kindById.get(id) === 'scene') || !beats[a].assetIds.some(id => kindById.get(id) === 'scene')) {
                         reason = '仍有镜头缺少主场景绑定';
                     }
+                    // iht §2 allows two short same-time locations. Count the
+                    // complete performance on each side, including adjacent beats.
+                    if (!reason && u.lines[0]?.kind === 'heading') {
+                        const prev = beats[d-1].lines.at(-1)?.headingInfo, next = u.lines[0].headingInfo;
+                        if (prev && next && (prev.sceneName !== next.sceneName || prev.intExt !== next.intExt)) {
+                            if (switchedAt !== null || elapsed >= 8) reason = '跨地点只合并同时段的两处短场';
+                            switchedAt = elapsed;
+                        }
+                    }
                 }
-                const sec = clock(u.lines);
+                const sec = clock(u.lines).requiredSeconds;
+                elapsed = sec;
+                if (switchedAt !== null && sec-switchedAt >= 8) reason ??= '跨地点的单场表演已达到 8 秒';
                 for (const id of (u.assetIds || [])) assetSet.add(id);
                 if (d > a && sec > BR_MAX) reason ??= '合并后原文估时超过 15 秒';
                 if (d > a && assetSet.size > 6) reason ??= `合并需要 ${assetSet.size} 张参考图，最多 6 张`;
@@ -1154,10 +1341,10 @@
         }
 
         const spokenChars = dialogue.reduce((n, l) => n + countSpokenChars(l.text), 0);
-        const exactSec = segmentSeconds(slice);
+        const exactSec = isFightMode ? segmentSeconds(slice) : performanceSeconds(slice);
         const rawSec = Number(rawSeg?.duration ?? rawSeg?.seconds);
         const maxSec = isFightMode ? 30 : BR_MAX;
-        // Exact AIFISHER duration rule: ritual -> clamp 7..10, normal drama -> deterministic SS(slice), fight/30s -> respect rawSec or clamp
+        // Ritual -> clamp 7..10, drama -> ordered timing, fight/30s -> rawSec or clamp.
         const seconds = rawSeg?.ritual
             ? Math.max(7, Math.min(10, Math.round(Number.isFinite(rawSec) ? rawSec : 8)))
             : (isFightMode
@@ -1315,7 +1502,7 @@
 
         let segments = [];
         if (useLineMode) {
-            // Exact AIFISHER `FSe` + `VSe`: resolve A01->UUID first, split oversized >15s segments & DP-pack continuous beats into natural 5-15s segments
+            // Resolve local asset ids before fitting and packing the proposal.
             const fittedRawSegments = (isExtendedCap || shotList)
                 ? raw.segments
                 : fitStudioProposals(parsedLines, raw.segments, BR_MAX, visualAssets, codeMap);
@@ -1418,6 +1605,41 @@
         return rest;
     }
 
+    // A thought can be spoken by one stage of a person over another stage's image.
+    // Ask only when the script's speaker has several real identities to choose from.
+    function innerVoiceChoices(people,seg,minimum=2) {
+        return (seg.dialogue || []).flatMap((line,index)=>{
+            if (line.mode!=='inner' || line.characterId || line.phoneOnly || line.remoteCutaway || !line.speaker || !line.text) return [];
+            const cast=speakerLooks(people,line);
+            if (cast.length<minimum || new Set(cast.map(personKey)).size!==1) return [];
+            return [{cue:index+1,speaker:line.speaker,text:line.text,characterIds:cast.map(a=>a.id)}];
+        });
+    }
+
+    function checkedVoiceSources(choices,rows,saved=false) {
+        if (!Array.isArray(rows)) return [];
+        return choices.flatMap(({cue,speaker,text,characterIds})=>{
+            const hits=rows.filter(row=>row?.cue===cue && (!saved || (row.speaker===speaker && row.text===text)));
+            if (hits.length!==1 || !characterIds.includes(hits[0].characterId)) return [];
+            return [{cue,characterId:hits[0].characterId,speaker,text}];
+        });
+    }
+
+    function matchingScene(assets,check) {
+        return findSceneForHeading(assets.filter(check.samePlace),check.heading)?.id || '';
+    }
+
+    function checkedSceneFallback(seg,check,assets,byId) {
+        if (!check) return seg;
+        const candidates = seg.assets || [];
+        const kept = candidates.filter(id=>!check.conflicts(byId.get(id)));
+        const wrong = check.conflicts(byId.get(seg.sceneId));
+        if (!wrong && kept.length === candidates.length) return seg;
+        const sceneId = wrong ? matchingScene(assets,check) : seg.sceneId;
+        if (sceneId && !kept.includes(sceneId)) kept.push(sceneId);
+        return {...seg,sceneId,assets:kept};
+    }
+
     // The existing binding request also carries 3.0.9 scene continuity, with no extra model call.
     async function bindEpisodeSegmentsPass({ episode, segments, assets, llm, message, context = '', referenceLimit = 6, onQuestions }) {
         const activeAssets = (assets || []).filter(activeVisualAsset);
@@ -1429,6 +1651,9 @@
         const system = engine.skills?.RUNTIME_RULES?.BIND_SEGMENT_ASSETS ||
             '按最终段落绑定资产。可附段末在场记录，独立于挂图。只返回 {"bindings":[{"segmentId":"","primarySceneId":null,"sceneIds":[],"characterIds":[],"propIds":[],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}。';
         const byId = new Map(activeAssets.map(a => [a.id, a]));
+        const checks = segments.map(seg=>singleSceneCheck(seg.source));
+        segments = segments.map((seg,i)=>checkedSceneFallback(seg,checks[i],activeAssets,byId));
+        const people=activeAssets.filter(a=>a.kind==='character');
         const payload = {
             operation: 'bind-segment-assets',
             episodeId: episode?.id || '',
@@ -1437,11 +1662,13 @@
             referenceLimit: limit,
             segments: segments.map(seg => {
                 const requiredCharIds = requiredSpeakerIds(activeAssets,seg.dialogue,seg.assets || []);
+                const voiceChoices=innerVoiceChoices(people,seg);
                 return {
                     id: seg.id,
                     title: seg.title,
                     sourceText: seg.source,
                     requiredCharacterIds: requiredCharIds,
+                    ...(voiceChoices.length && {voiceChoices}),
                     candidateAssetIds: (seg.assets || []).filter(id => byId.has(id)),
                 };
             }),
@@ -1474,6 +1701,11 @@
                     return seg;
                 }
                 const state = bindingPresence(b.presence, byId);
+                const choices=payload.segments[index].voiceChoices;
+                if (choices && Array.isArray(b.voiceSources)) {
+                    const sources=checkedVoiceSources(choices,b.voiceSources);
+                    if (sources.length) state.presence={...state.presence,voiceSources:sources};
+                }
                 if (!['primarySceneId','sceneIds','characterIds','propIds'].some(key => Object.hasOwn(b, key))) {
                     return {...seg, ...state};
                 }
@@ -1484,7 +1716,9 @@
                 if (invalid || (b.primarySceneId && byId.get(b.primarySceneId)?.kind !== 'scene')) {
                     warn('已忽略不存在、已移除或类型不匹配的绑定，请复核本段参考。');
                 }
-                const scenes = missingPrimary ? [] : validOfKind(b.sceneIds, 'scene');
+                const check = checks[index];
+                const usable = id=>!check?.conflicts(byId.get(id));
+                const scenes = missingPrimary ? [] : validOfKind(b.sceneIds, 'scene').filter(usable);
                 const visible = actionCharacterIds(activeAssets,String(seg.source || '').split(/\r?\n/u)
                     .filter(row=>/^\s*△/u.test(row)).join('\n'));
                 const selectedChars = reconcileLooks(validOfKind(b.characterIds, 'character'),seg.assets || [],byId,visible);
@@ -1493,10 +1727,12 @@
                 const props = validOfKind(b.propIds, 'prop');
                 // null explicitly reports a missing location. Only legacy replies omitting
                 // the field altogether may inherit a previously verified scene.
-                let finalSceneId = validOfKind([b.primarySceneId], 'scene')[0] || scenes[0] || '';
+                let finalSceneId = validOfKind([b.primarySceneId], 'scene').filter(usable)[0] || '';
+                if (!usable(b.primarySceneId)) finalSceneId = matchingScene(activeAssets,check);
+                finalSceneId ||= scenes[0] || '';
                 if (!finalSceneId && !Object.hasOwn(b,'primarySceneId')) {
                     const heading = engine.script?.extractScriptHeadings?.(seg.source)?.[0];
-                    finalSceneId = findSceneForHeading(activeAssets,heading)?.id || validOfKind([seg.sceneId],'scene')[0] || '';
+                    finalSceneId = findSceneForHeading(activeAssets,heading)?.id || validOfKind([seg.sceneId],'scene').filter(usable)[0] || '';
                 }
                 if (!finalSceneId) warn('没有合适的主场景，请核对本段实际地点。');
                 if (chars.length > 5) warn('人物超过 5 个，请核对说话人与出镜角色。');
@@ -1563,13 +1799,20 @@
         const groups = engine.bible?.extractionGroups?.(input,project,episode,source,questions) || input || {};
         let mergedAssets = mergeExtractedAssets(project?.assets || [], groups, newAsset);
 
-        // AIFISHER `drop` cleanup: safely remove dropped mis-extracted assets NOT used by any other episode!
+        // Rescans replace end-of-scene presence, but do not reassign dialogue.
+        // A valid off-camera voice can be the only reference to this card.
+        const people = mergedAssets.filter(a=>activeVisualAsset(a) && a.kind==='character');
+        const savedVoices = seg=>seg.presence?.voiceSources?.length && Array.isArray(seg.dialogue)
+            ? checkedVoiceSources(innerVoiceChoices(people,seg,1),seg.presence.voiceSources,true) : [];
+        const voices = episode.segments.map(savedVoices);
         const otherEpUsedIds = new Set(
             (project?.episodes || [])
                 .filter(ep => ep.id !== episode.id)
-                .flatMap(ep => (ep.segments || []).flatMap(s => [...(s.assets || []), ...(s.sceneId ? [s.sceneId] : [])]))
+                .flatMap(ep => (ep.segments || []).flatMap(s => [...(s.assets || []),s.sceneId,
+                    ...savedVoices(s).map(v=>v.characterId)]))
         );
         const retained = new Set(segments.filter(locked).flatMap(s=>[...(s.assets || []),s.sceneId]));
+        for (const sources of voices) for (const v of sources) retained.add(v.characterId);
         for (const a of mergedAssets) {
             if (a.castLink?.sourceId) retained.add(a.castLink.sourceId);
             if (a.imageTask || a.imageRequest || a.adopted || a.versions?.length || a.voiceAudio?.url ||
@@ -1592,22 +1835,28 @@
         const byId = new Map((Array.isArray(raw?.bindings) ? raw.bindings : []).map(b => [b?.segmentId, b]));
         const assetsById = new Map(mergedAssets.map(a => [a.id, a]));
         const bindingAssets = forBinding(mergedAssets,episode.id);
-        const updatedSegments = segments.map(seg => {
+        const updatedSegments = segments.map((seg,index) => {
             if (locked(seg)) return seg;
             const binding = byId.get(seg.id);
-            const fallbackAssets = (seg.assets || []).filter(id => !dropSet.has(id));
-            const fallbackSceneId = dropSet.has(seg.sceneId) ? '' : seg.sceneId;
+            const fallback = checkedSceneFallback({
+                assets:(seg.assets || []).filter(id=>!dropSet.has(id)),
+                sceneId:dropSet.has(seg.sceneId) ? '' : seg.sceneId,
+            },singleSceneCheck(seg.source),bindingAssets,assetsById);
             const state = bindingPresence(binding?.presence, assetsById);
+            if (voices[index].length) state.presence={...state.presence,voiceSources:voices[index]};
             if (!binding || !['scene','scenes','characters','props','assetIds'].some(key => Object.hasOwn(binding,key))) {
-                return { ...seg, ...state, sceneId: fallbackSceneId, assets: fallbackAssets, assetPlanPending: false };
+                return { ...seg, ...state, ...fallback, assetPlanPending: false };
             }
             const headings = engine.script?.extractScriptHeadings ? engine.script.extractScriptHeadings(seg.source) : [];
             const bound = bindSegmentAssets(binding, seg.dialogue || [], bindingAssets, seg.source, headings[0] || null);
+            const sceneId = bound.sceneId || fallback.sceneId;
+            const assets = bound.assets.length ? bound.assets : fallback.assets;
+            if (sceneId && !assets.includes(sceneId)) assets.push(sceneId);
             return {
                 ...seg,
                 ...state,
-                sceneId: bound.sceneId || fallbackSceneId,
-                assets: bound.assets.length ? bound.assets : fallbackAssets,
+                sceneId,
+                assets,
                 assetPlanPending: false,
             };
         });
@@ -1641,6 +1890,7 @@
         lineLoad,
         createStudioTimingClock,
         segmentSeconds,
+        performanceTiming,
         durationFor,
         estimateDramaStudioSegmentCount,
         fitSegment,

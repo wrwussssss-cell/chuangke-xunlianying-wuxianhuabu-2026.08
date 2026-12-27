@@ -143,6 +143,18 @@ const memoryOnlyDrafts = new Set();
 function isQuotaError(err){
     return Boolean(err && (err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014 || /quota/i.test(String(err.message || ''))));
 }
+function continuityFrames(board,sceneId){
+    const shots = board.shots;
+    // 旧分镜缺少出镜名单时，不能把未知的镜头当成空镜。
+    if(!Array.isArray(shots) || !shots.length || !shots.every(s=>Array.isArray(s?.visibleCharacterIds))) return [];
+    const setOf = s=>s.sceneId || board.sceneId || sceneId;
+    const last = shots.at(-1);
+    const local = shots.filter(s=>setOf(s) === sceneId);
+    const keep = new Set([last,local.at(-1),local.findLast(s=>s.visibleCharacterIds.length)]);
+    // 上段末镜、回场表演和同框站位供实际编排器选择，不缓存对白、审镜记录或素材。
+    return shots.filter(s=>keep.has(s) || (setOf(s) === setOf(last) && s.visibleCharacterIds.length >= 2))
+        .map(s=>({sceneId:setOf(s),visibleCharacterIds:s.visibleCharacterIds,action:String(s.action || '').slice(0,2200)}));
+}
 function slimProjectForLocalCache(proj){
     if(!proj || typeof proj !== 'object') return proj;
     return {
@@ -155,10 +167,12 @@ function slimProjectForLocalCache(proj){
                 if(!storyboardData) return rest;
                 // 精简副本仅保留已审的交接信息。完整待审首稿由上方分支原样保留。
                 delete rest.cameraHandoff;
-                if(storyboardData.handoff && !seg.archived && !seg.deletedAt){
+                if(!seg.archived && !seg.deletedAt){
                     const {handoff,sceneId,sceneAxis,blocking,endState} = storyboardData;
+                    const shots = continuityFrames(storyboardData,seg.sceneId);
+                    if(!handoff && !shots.length) return rest;
                     rest.cameraHandoff = {handoff,sceneId:storyboardData.shots?.at?.(-1)?.sceneId || sceneId || seg.sceneId,
-                        sceneAxis,blocking,endState:endState || seg.endState};
+                        sceneAxis,blocking,endState:endState || seg.endState,...(shots.length && {shots})};
                 }
                 return rest;
             }) : ep?.segments,
@@ -2658,7 +2672,8 @@ function withAsset(revised){
     const assets = project.assets.map(asset=>asset.id === revised.id ? revised : asset);
     const replacement = revised.adopted !== before.adopted && activeVersion(revised);
     const episodes = project.episodes.map(episode=>({...episode,segments:episode.segments.map(segment=>{
-        if(!segment.assets.includes(revised.id)) return segment;
+        if(!segment.assets.includes(revised.id)) return hasVoiceSource(segment,revised.id)
+            ? trackLegacyInputs(segment,segment,assets) : segment;
         const pinned = before.versions.find(item=>item.id === segment.versions?.[revised.id]);
         const update = replacement && !characterVersionIssue(revised,replacement) && characterVersionIssue(before,pinned)
             ? {...segment,versions:{...segment.versions,[revised.id]:replacement.id}} : segment;
@@ -3403,9 +3418,11 @@ function removeProjectAsset(){
     if(!confirm('从项目移除「'+asset.name+'」？将解除 '+use.used+' 段的引用，已生成的视频仍可查看。')) return;
     const assets = project.assets.filter(item=>item.id !== asset.id);
     const episodes = project.episodes.map(episode=>{
-        if(!episode.segments.some(segment=>segment.assets.includes(asset.id))) return episode;
-        return {...episode,assetsConfirmed:false,segments:episode.segments.map(segment=>{
-            if(!segment.assets.includes(asset.id)) return segment;
+        const visual = episode.segments.some(segment=>segment.assets.includes(asset.id));
+        if(!visual && !episode.segments.some(segment=>hasVoiceSource(segment,asset.id))) return episode;
+        return {...episode,...(visual && {assetsConfirmed:false}),segments:episode.segments.map(segment=>{
+            if(!segment.assets.includes(asset.id)) return hasVoiceSource(segment,asset.id)
+                ? trackLegacyInputs(segment,segment,assets) : segment;
             const versions = {...segment.versions};
             delete versions[asset.id];
             return trackLegacyInputs(segment,{...segment,versions,assets:segment.assets.filter(id=>id !== asset.id)},assets);
@@ -3910,6 +3927,24 @@ function refVersion(segment,asset){
     const pinned = segment.versions?.[asset.id];
     return pinned === undefined ? activeVersion(asset) : asset.versions?.find(version => version.id === pinned);
 }
+function hasVoiceSource(segment,id){
+    return Array.isArray(segment.presence?.voiceSources) && segment.presence.voiceSources.some(s=>s?.characterId === id);
+}
+function segmentVoiceBasis(segment,assets){
+    const sources = segment.presence?.voiceSources;
+    if(!Array.isArray(sources) || !sources.length || !Array.isArray(segment.dialogue)) return [];
+    // 与编排器共用同一说话人解析。独立声源只跟随身份和声线，不绑定该角色的图或造型版本。
+    const cast = assets.filter(a=>a.kind === 'character' && segment.assets.includes(a.id));
+    const lines = window.DramaEngine?.videoPrompt?.mapDialogueToSubjects?.(segment.dialogue,cast,assets,{presence:segment.presence}) || [];
+    return lines.flatMap(line=>{
+        const original = segment.dialogue[line.cue-1];
+        if(original?.mode !== 'inner' || original.characterId || original.phoneOnly || original.remoteCutaway) return [];
+        const matches = sources.filter(s=>s?.cue === line.cue && s.speaker === line.speaker && s.text === line.text);
+        if(matches.length !== 1 || !line.characterId || matches[0].characterId !== line.characterId) return [];
+        const actor = assets.find(a=>a.id === line.characterId && a.kind === 'character' && !a.archived);
+        return actor ? [[line.cue,actor.id,actor.name,actor.voice || '']] : [];
+    });
+}
 function segmentBasis(segment,assets = project.assets){
     const phone = phoneOnlyAssetIds(segment,assets);
     const refs = segment.assets.map(id=>{
@@ -3923,6 +3958,8 @@ function segmentBasis(segment,assets = project.assets){
     const basis = [segment.source,segment.seconds,project.ratio,project.style,refs];
     if(segment.ambient?.length) basis.push(segment.ambient);
     if(Array.isArray(segment.chenyuRefs)) basis.push(segment.chenyuRefs);
+    const voices = segmentVoiceBasis(segment,assets);
+    if(voices.length) basis.push({voiceSources:voices});
     return JSON.stringify(basis);
 }
 function phonePromptNeedsRewrite(){ return false; }

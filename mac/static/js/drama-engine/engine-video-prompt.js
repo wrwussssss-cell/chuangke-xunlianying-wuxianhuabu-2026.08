@@ -247,10 +247,21 @@
     // The current character's thoughts can use a stage costume. A separate
     // narrator, an explicit speaker ID and a role shared by multiple actors
     // must not be inferred from the closest face in a shot.
-    function innerVoiceOwner(line,selected,all,{presence,visible}={}) {
+    function innerVoiceOwner(line,selected,all,cue,{presence,visible}={}) {
         if (line.mode!=='inner' || line.characterId || line.phoneOnly || line.remoteCutaway) return null;
         const key=fullNameKey(line.speaker);
         if (!key) return null;
+        // The validated binding belongs to this exact utterance. A changed script,
+        // removed role or ambiguous legacy record cannot redirect the voice.
+        const sources=Array.isArray(presence?.voiceSources) ? presence.voiceSources : [];
+        const source=unique(sources.filter(s=>s?.cue===cue && s.speaker===line.speaker && s.text===line.text));
+        const choice=source && all.find(p=>p.id===source.characterId);
+        const exact=namedPerson(line.speaker,all,false);
+        const personKey=engine.plan?.nameKey || nameKey;
+        const identity=p=>personKey(p?.characterName || p?.name);
+        if (choice && identity(choice) && identity(choice)===(identity(exact) || personKey(line.speaker))) {
+            return {actor:choice};
+        }
         const samePerson=p=>!p.voiceOnlyInSegment && fullNameKey(p.characterName || p.name)===key;
         const family=selected.filter(samePerson);
         const onScreen=visible && all.filter(p=>samePerson(p) && visible.has(p.id));
@@ -261,7 +272,9 @@
         if (base.length>1 || (base[0]?.characterName && fullNameKey(base[0].characterName)!==key)) return null;
         const explicit=(actor.aliases || []).some(alias=>fullNameKey(alias)===key);
         const present=presence?.presentCharacterIds?.includes(actor.id);
-        if (!explicit && !present) return null;
+        // Presence alone is visual evidence. On old projects, keep a distinct
+        // named voice unless the selected variant is explicitly the same speaker.
+        if (!explicit && (!present || (base[0]?.voice && base[0].voice!==actor.voice))) return null;
         return {actor,templateId:base[0]?.id};
     }
 
@@ -270,7 +283,7 @@
         return (rawDialogue || []).map((line, index) => {
             const mode = line.mode || (line.remoteCutaway ? 'message' : line.phoneOnly ? 'phone' : line.voiceover ? 'inner' : 'spoken');
             const voiceover=Boolean(line.voiceover || ['inner','voiceover','message','phone'].includes(mode));
-            const owner=innerVoiceOwner(line,selected,all,context);
+            const owner=innerVoiceOwner(line,selected,all,index+1,context);
             const person=owner?.actor || all.find(p=>p.id && p.id===line.characterId) ||
                 (!voiceover && namedPerson(line.speaker,selected)) ||
                 namedPerson(line.speaker,all,!voiceover);
@@ -870,8 +883,7 @@
         }
         const sec = Number(seconds);
         // Verbatim AIFISHER `bmt` + `Omt` multi-camera cut range: [ceil(sec/3) .. floor(sec/2)]
-        const minShots = sec >= 6 ? Math.ceil(sec / 3) : 1;
-        const maxShots = Math.max(2, Math.floor(sec / 2) + (sceneCount >= 2 ? 1 : 0));
+        const {min:minShots,max:maxShots}=shotRange(sec,sceneCount);
         if (enforceMinCuts && sec >= 6 && sec <= 15 && shotCount < minShots) {
             errors.push(`${sec} 秒的段落至少需要 ${minShots} 个镜头（当前仅 ${shotCount} 镜），请按多机位约 2–3 秒一切组织镜头`);
         } else if (sec >= 5 && sec <= 15 && shotCount > maxShots) {
@@ -1214,17 +1226,29 @@
             }
         }
         // A flashback or an insert may separate two shots of the same set.
-        if (prev && segment.sceneId && segment.sceneId!==tail.sceneId) {
+        const boardOf=s=>s?.storyboardData || s?.cameraHandoff || s?.storyboard;
+        const cast=new Set(references.filter(r=>isCharacterRef(r) && !r.voiceOnlyInSegment).map(r=>r.id));
+        const empty=shot=>Array.isArray(shot?.visibleCharacterIds) && !shot.visibleCharacterIds.length;
+        if (prev && segment.sceneId && (segment.sceneId!==tail.sceneId ||
+                (cast.size && empty(boardOf(prev)?.shots?.at(-1))))) {
+            // Keep the real adjacent shot in previous. Search separately for the
+            // most recent performance on the returning set, past empty cutaways.
             for (const last of ordered.slice(0,index).reverse()) {
-                if (!compatible(last)) continue;
-                const board = last.storyboardData || last.cameraHandoff || last.storyboard;
-                const saved = state(last);
-                // An insert can end a segment whose main scene has not changed.
-                // Never pass the insert's end state as the return location.
-                if (saved.sceneId!==segment.sceneId) {
-                    const local = board?.shots?.findLast(shot=>(shot.sceneId || board.sceneId || last.sceneId)===segment.sceneId);
-                    if (!local?.action) continue;
-                    pair.lastInScene={sceneId:segment.sceneId,lastShot:cleanText(local.action,2200)};
+                if (last.sceneId!==segment.sceneId) continue;
+                if (!compatible(last)) break;
+                const board=boardOf(last);
+                const saved=state(last);
+                const shots=board?.shots || [];
+                const local=shots.filter(shot=>(shot.sceneId || board.sceneId || last.sceneId)===segment.sceneId);
+                const actorFrame=local.findLast(shot=>!empty(shot));
+                // An exit also invalidates a pose recorded before an empty tail
+                // within that same segment. The actual previous shot stays intact.
+                if (last.presence?.departedCharacterIds?.some(id=>cast.has(id))) break;
+                if (cast.size && local.length && !actorFrame) continue;
+                if (saved.sceneId!==segment.sceneId || (cast.size && empty(shots.at(-1)))) {
+                    const frame=cast.size ? actorFrame : local.at(-1);
+                    if (!frame?.action) continue;
+                    pair.lastInScene={sceneId:segment.sceneId,lastShot:cleanText(frame.action,2200)};
                 } else {
                     if (!saved.endState && !saved.lastShot) continue;
                     pair.lastInScene={blocking:board?.blocking,...saved};
@@ -1273,7 +1297,7 @@
         const index=(episode?.segments || []).findIndex(s=>s.id===segment.id);
         const preceding=extractPrecedingSceneText(episode,index,segment);
         return {
-            direction:{[segment.id]:directionEvidence(episode,segment,project)},
+            direction:{[segment.id]:directionEvidence(episode,segment,project,references)},
             neighbours:{[segment.id]:neighboursOf(episode,segment,references)},
             ...(beats && {plannedBeats:{[segment.id]:beats}}),
             ...(layouts && {scenePhotoLayouts:layouts}),
@@ -1616,29 +1640,34 @@
         return engine.script.performanceOrder?.(segment.source,trace.originalSourceText) || segment.source;
     }
 
-    function directionEvidence(episode,segment,project) {
+    function shotRange(seconds,sceneCount) {
+        return {min:seconds>=6 ? Math.ceil(seconds/3) : 1,
+            max:Math.max(2,Math.floor(seconds/2)+(sceneCount>=2 ? 1 : 0))};
+    }
+
+    function directionEvidence(episode,segment,project,references=[]) {
         const trace=engine.script?.traceOriginalSource?.(episode,segment);
         const assetQuestions=engine.bible?.segmentAssetQuestions?.(project,episode,segment) || [];
         const lines=engine.script?.parseScriptLines?.(shootingText(episode,segment,trace) || '') || [];
-        const load=lines.map(line=>engine.plan?.lineLoad?.(line)).filter(Boolean);
-        const round=v=>Math.round(v*10)/10;
-        const speech=round(load.reduce((n,l)=>n+l.speech+l.over,0));
-        const holds=round(load.reduce((n,l)=>n+(l.hold || 0),0));
+        const timing=engine.plan?.performanceTiming?.(lines);
+        const speech=timing?.speechSeconds || 0,holds=timing?.holdSeconds || 0;
         const capacity={seconds:segment.seconds,spokenSeconds:speech,holdSeconds:holds,
-            actionSeconds:round(load.reduce((n,l)=>n+l.action,0)),
-            unoccupiedSeconds:round(Math.max(0,(segment.seconds || 0)-speech-holds))};
+            shotRange:shotRange(segment.seconds,references.filter(isSceneRef).length),
+            ...(timing && {performanceSeconds:timing.requiredSeconds}),
+            actionSeconds:timing?.actionSeconds || 0,
+            unoccupiedSeconds:Number(Math.max(0,(segment.seconds || 0)-speech-holds).toFixed(2))};
         return {...trace,...(assetQuestions.length && {assetQuestions}),capacity};
     }
 
-    function timedPlan(row,seconds) {
-        const costs=row.beatSeconds;
-        if (!Array.isArray(costs) || costs.length!==row.plan.length ||
-            !costs.every(t=>Number.isFinite(t) && t>0)) {
-            const {beatSeconds,...withoutEstimates}=row;
-            return withoutEstimates;
-        }
-        const requiredSeconds=Math.round(costs.reduce((n,t)=>n+t,0)*100)/100;
-        return {...row,requiredSeconds,overBudget:requiredSeconds>seconds};
+    function timedPlan(row,capacity) {
+        const {beatSeconds,...proposal}=row;
+        const valid=Array.isArray(beatSeconds) && beatSeconds.length===row.plan.length &&
+            beatSeconds.every(t=>Number.isFinite(t) && t>0);
+        const modelSeconds=valid ? Math.round(beatSeconds.reduce((n,t)=>n+t,0)*100)/100 : 0;
+        const requiredSeconds=Math.max(modelSeconds,capacity.performanceSeconds || 0);
+        return {...proposal,...(valid && {beatSeconds,modelSeconds}),
+            ...(requiredSeconds>0 && {requiredSeconds,overBudget:requiredSeconds>capacity.seconds}),
+            ...(row.plan.length>capacity.shotRange.max && {overShotLimit:true})};
     }
 
     function boardCues(ctx) {
@@ -1676,7 +1705,7 @@
         return {id:segment.id,sourceText:shootingText(episode,segment),duration:segment.seconds,
             instruction:instruction || undefined,referencePrompt:instruction ? segment.prompt : undefined,
             scene:names[segment.sceneId],sceneId:segment.sceneId,assets:names,
-            ...directionEvidence(episode,segment,project),
+            ...directionEvidence(episode,segment,project,references),
             ...engine.plan?.bindingPresence?.(segment.presence,new Map(active.map(a=>[a.id,a]))),
             neighbours:neighbours[segment.id],precedingSceneText:precedingSceneText?.[segment.id],
             plannedBeats:plannedBeats?.[segment.id],scenePhotoLayouts,
@@ -1719,11 +1748,28 @@
         }
     }
 
-    function approvedHandoff(result,review) {
+    function reviewedState(review) {
         const handoff={};
         for (const k of ['time','inProgress','positions','appearance','objects']) {
             const text=review.handoff?.[k];
             if (typeof text==='string' && text.trim()) handoff[k]=cleanText(text,400);
+        }
+        return handoff;
+    }
+
+    function approvedHandoff(result,review) {
+        const handoff=reviewedState(review);
+        const last=result.storyboard.shots.at(-1)?.action;
+        // Check the accepted board, even if the review supplied only a handoff.
+        // Discard a contradictory annotation without undoing a sound edit.
+        try {
+            for (const state of [handoff.objects,handoff.inProgress]) {
+                if (!state) continue;
+                checkLastFrame(last,'',state);
+                checkLastFrame(result.storyboard.endState,'',state);
+            }
+        } catch (error) {
+            return {...result,questions:[...(result.questions || []),'未采用交接说明。'+error.message]};
         }
         // Only checked final state crosses cuts. Proposals and rejected edits never do.
         return Object.keys(handoff).length ? {...result,storyboard:{...result.storyboard,handoff}} : result;
@@ -1774,7 +1820,15 @@
             if (Object.keys(patch).some(k=>!['shot','action','sceneId'].includes(k))) throw new Error('审片试图修改未授权字段');
             if (patch.sceneId!==undefined) shot.sceneId=patch.sceneId===null ?
                 (updates.sceneId || board.sceneId) : checkedId(patch.sceneId,'scene');
-            if (n===shots.length) checkLastFrame(action,shot.action,updates.endState || board.endState);
+            if (n===shots.length) {
+                checkLastFrame(action,shot.action,updates.endState || board.endState);
+                if (!updates.endState && action!==shot.action && !ctx.segment.holdFinalFrame) {
+                    // The old snapshot describes the superseded shot. Prefer the
+                    // approved closing state. Never pair a new ending with stale facts.
+                    const image=action.split(/音效[：:]/u)[0].trim();
+                    updates.endState=image.slice(-600) || board.endState;
+                }
+            }
             shot.action=action;
         }
         if (recut) {
@@ -1790,6 +1844,7 @@
                 if (shot.sceneId) checkedId(shot.sceneId,'scene');
                 for (const id of shot.visibleCharacterIds) checkedId(id,'character');
             }
+            checkLastFrame(recut.at(-1).action,'',updates.endState);
             shots=recut;
         }
         if (!recut && updates.endState && updates.endState!==board.endState && !seen.has(shots.length)) {
@@ -1858,7 +1913,8 @@
                 });
                 const plans=await pendingPlans;
                 // A missing proposal must not bypass review of a usable first draft.
-                const plan=planWarning ? {id:info.id,unplanned:true,plan:[]} : timedPlan(plans.get(info.id),info.duration);
+                const {capacity}=directionEvidence(episode,ctx.segment,project,ctx.references);
+                const plan=planWarning ? {id:info.id,unplanned:true,plan:[]} : timedPlan(plans.get(info.id),capacity);
                 entries.set(info.id,{ctx,info,plan});
                 return {plan,warning:planWarning};
             },
@@ -1900,9 +1956,27 @@
                 }
                 for (const entry of reviewing) {
                     let revised;
-                    try { revised=applyCameraReview(entry,reviewed.get(entry.info.id)); }
-                    catch (error) { report(entry,error.message); continue; }
-                    const final=approvedHandoff(revised || entry.result,reviewed.get(entry.info.id));
+                    let review=reviewed.get(entry.info.id);
+                    try {
+                        const input=segments.find(s=>s.id===entry.info.id);
+                        const original=entry.result.compiledRefs.filter(isSceneRef).length;
+                        const range=shotRange(entry.info.duration,original);
+                        const count=review.recut?.length;
+                        if (Array.isArray(review.recut) && count && entry.info.duration>=5 && entry.info.duration<=15 &&
+                            (count>range.max || (entry.ctx.enforceMinCuts && count<range.min))) {
+                            // A bad proposal is never the new draft. Revisit only that
+                            // entry, against the same inputs and the actual cast limit.
+                            const retry={...input,capacity:{...input.capacity,shotRange:range},
+                                checks:[...input.checks,'上次重排为 '+count+' 镜，超出本段镜数范围。请从首稿重新审核。']};
+                            const fixed=await task('CAMERA_REVIEW',{segments:[retry],scenes},'校正本段镜头数量');
+                            review=matchingSegments(fixed,[retry]).get(entry.info.id);
+                        }
+                        revised=applyCameraReview(entry,review);
+                    } catch (error) {
+                        if (error.name==='AbortError') throw error;
+                        report(entry,error.message); continue;
+                    }
+                    const final=approvedHandoff(revised || entry.result,review);
                     entry.save({...final,cameraPending:false});
                 }
             },

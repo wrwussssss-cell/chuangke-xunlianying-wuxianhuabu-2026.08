@@ -64,6 +64,7 @@ function session(count = 1){
             first,
             episode:ep,
             slim:()=>slimProjectForLocalCache(project).episodes[0].segments[0],
+            segmentBasis,basisMatchesSegment,withAsset,outputChanged,promptWorkPending,
             reset:withoutContinuity,
             rewrite:segment=>rewriteSegmentStructure(segment,{source:'更新后的正文'}),
             project:()=>project,
@@ -208,4 +209,66 @@ test('浏览器精简缓存保留已审交接信息和最后场景，待审首�
     assert.equal(h.first().cameraHandoff,undefined);
     assert.equal(h.slim(),h.first());
     assert.equal(h.slim().storyboardData.shots.length,1);
+});
+
+test('精简回读仍能区分同框站位、最近表演、空镜和不同场的末镜，不把缺少出镜信息的旧稿改为空镜',()=>{
+    const h=session();
+    const shot=(action,visibleCharacterIds,sceneId)=>({action,visibleCharacterIds,sceneId,dialogue:['不保存对白']});
+    const shots=[shot('甲站左乙站右',['a','b']),shot('甲挥手',['a']),shot('无人背景',[]),shot('外景',[],'out')];
+    const slim=()=>JSON.parse(JSON.stringify(h.slim())).cameraHandoff;
+    h.change({storyboardData:{sceneId:'ref',shots:shots.slice(0,-1)}});
+    assert.deepEqual(slim().shots,shots.slice(0,-1).map(({action,visibleCharacterIds})=>({action,visibleCharacterIds,sceneId:'ref'})));
+    h.change({storyboardData:{sceneId:'ref',shots}});
+    assert.equal(slim().sceneId,'out');
+    assert.equal(slim().shots[0].action,'甲挥手');
+    assert.equal(slim().shots[0].sceneId,'ref');
+    assert.deepEqual(slim().shots.at(-1).visibleCharacterIds,[]);
+    h.change({storyboardData:{sceneId:'ref',shots:[shot('空景',[])]}});
+    assert.deepEqual(slim().shots,[{sceneId:'ref',action:'空景',visibleCharacterIds:[]}]);
+    h.change({archived:true});
+    assert.equal(slim(),undefined);
+    h.change({archived:false,storyboardData:{shots:[{action:'未知'}]}});
+    assert.equal(slim(),undefined);
+});
+
+test('独立声源换图不影响已审稿，改声线、移除或改绑才触发重编，保留原提示词与视频',()=>{
+    const h=session();
+    const actor={kind:'character',id:'adult',name:'方明',voice:'平和',versions:[]};
+    const child={...actor,id:'child',name:'方明（幼年）',characterName:'方明',voice:'稚嫩'};
+    h.project().assets.push(actor,child);
+    const line={mode:'inner',speaker:'方明',text:'那是我离开村子的第一天。'};
+    const bind=characterId=>({voiceSources:[{cue:1,speaker:line.speaker,text:line.text,characterId}]});
+    h.change({source:'方明内心声：'+line.text,assets:[],dialogue:[line],prompt:'已保存的首稿',presence:bind('adult')});
+    const basis=h.segmentBasis(h.first());
+    const saved={id:'v',url:'/output/movie.mp4',snapshot:{basis}};
+    h.change({promptBasis:basis,outputs:[saved],cameraHandoff:{endState:'走到村口'}});
+    assert.equal(h.basisMatchesSegment(basis,h.first(),[child]),false);
+    assert.equal(h.basisMatchesSegment(basis,{...h.first(),presence:bind('child')}),false);
+    const newPicture={...actor,versions:[{id:'v2',url:'/output/new.png'}],adopted:'v2',prompt:'成年造型'};
+    h.withAsset(newPicture);
+    assert.equal(h.promptWorkPending(h.first()),false);
+    assert.equal(h.outputChanged(h.first()),false);
+    assert.equal(h.first().cameraHandoff.endState,'走到村口');
+    h.withAsset({...newPicture,voice:'浑厚'});
+    assert.equal(h.promptWorkPending(h.first()),true);
+    assert.equal(h.outputChanged(h.first()),true);
+    assert.equal(h.first().cameraHandoff,undefined);
+    assert.equal(h.first().prompt,'已保存的首稿');
+    assert.equal(h.first().outputs[0],saved);
+    assert.deepEqual(h.first().assets,[]);
+});
+
+test('没有当句有效声源约定的老项目不新增依赖，歧义或错句绑定不触发重编',()=>{
+    const h=session();
+    const actor={kind:'character',id:'s',name:'旁白甲',voice:'平和',versions:[]};
+    h.project().assets.push(actor);
+    const line={mode:'inner',speaker:'旁白甲',text:'原句'};
+    const source={...line,characterId:'s',cue:1};
+    const old=JSON.stringify([h.first().source,h.first().seconds,'9:16','真人写实',[]]);
+    h.change({dialogue:[line],assets:[],prompt:'旧稿',promptBasis:old});
+    for(const voiceSources of [undefined,[],[source,source],[{...source,text:'过期'}],[{...source,characterId:'unknown'}]]){
+        h.change({presence:{voiceSources}});
+        assert.equal(h.segmentBasis(h.first()),old);
+        assert.equal(h.promptWorkPending(h.first()),false);
+    }
 });

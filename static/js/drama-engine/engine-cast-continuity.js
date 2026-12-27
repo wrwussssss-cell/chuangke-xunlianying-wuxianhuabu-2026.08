@@ -141,8 +141,14 @@
             const assignments = new Map();
             const candidates = new Map();
             const unlisted = new Map();
-            const roles = kind==='character' ? pool.filter(a=>temporary(a.name)) : [];
-            const people = kind==='character' ? pool.filter(a=>!temporary(a.name)) : [];
+            // Full-catalogue replies often repeat a known card alongside its
+            // newly revealed name. The echo is not a second identity candidate.
+            // Preserve both inputs for the normal non-destructive metadata merge.
+            const cast = kind==='character' ? pool.filter(a=>existing.includes(a) ||
+                !existing.some(old=>old.name===a.name && sameLook(old,a) &&
+                    !a.castDistinct?.length && !a.resolvedName)) : [];
+            const roles = cast.filter(a=>temporary(a.name));
+            const people = cast.filter(a=>!temporary(a.name));
             const verified = (role,person)=>{
                 if (roles.filter(a=>a.name===role.name).length>1 || people.filter(a=>a.name===person.name).length>1) return false;
                 if (role.id && existing.some(a=>a.castLink?.sourceId===role.id)) return false;

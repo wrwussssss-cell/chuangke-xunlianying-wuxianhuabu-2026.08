@@ -271,8 +271,33 @@
         '可在顶层 assetLinks 中说明已核实的复用关系，每项写 {"kind":"character|scene|prop","assetId":"已有或本次新增的 ID","name":"本集另称或局部称呼","evidence":"含该称呼的连续原文"}。' +
         '人物只在原文明确揭名时登记，证据须包含真名和对应称呼。关系不确定写入 questions。';
 
+    // A caption can be shorter than the title used in the screenplay. Treat a
+    // separate location + time in the opening of the visual definition as an
+    // alias, but never a background mention or an ambiguous choice of spaces.
+    function matchSceneTitles(scenes, headings) {
+        const matches = new Map();
+        for (const h of headings) {
+            if (!h.timeOfDay || !h.sceneName || sceneCoversHeading(scenes,h)) continue;
+            const candidates = scenes.filter(s=>{
+                if (!s?.name || !engine.plan.compatibleScenes(s,{name:h.fullLabel,timeOfDay:h.timeOfDay})) return false;
+                return [s.prompt,s.description].some(value=>{
+                    const parts = String(value || '').split(/[。！？\n]/u,1)[0].split(/[，,；;]/u).map(v=>v.trim());
+                    return parts.includes(h.sceneName) && parts.includes(h.timeOfDay);
+                });
+            });
+            if (candidates.length!==1) continue;
+            const [row] = candidates;
+            if (!matches.has(row)) matches.set(row,new Set());
+            matches.get(row).add(h.fullLabel);
+        }
+        return scenes.map(s=>matches.get(s)?.size===1
+            ? {...s,aliases:uniqueStrings([...(Array.isArray(s.aliases)?s.aliases:[]),...matches.get(s)],60)}
+            : s);
+    }
+
     function extractionGroups(raw,project,episode,source,warnings) {
         const groups = normalizeExtractedGroups(raw);
+        groups.scenes = matchSceneTitles(groups.scenes,engine.script?.extractScriptHeadings?.(source) || []);
         return engine.castContinuity?.canonicalGroups?.(groups,raw?.assetLinks,project,
             {...episode,adaptedScript:source},warnings) || groups;
     }
@@ -320,7 +345,8 @@
             existingAssets: (project?.assets || []).filter(a => !a.archived && !a.deletedAt)
                 .map(a=>catalogEntry(a, episode?.id)),
         };
-        const input = '请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(payload, null, 2);
+        const request = data=>'请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(data, null, 2);
+        const input = request(payload);
         const scriptHeadings = engine.script?.extractScriptHeadings?.(source) || [];
         const flashbackLocs = engine.script?.extractFlashbackLocations?.(source) || [];
         const parsedLines = engine.script?.parseScriptLines?.(source) || [];
@@ -329,11 +355,15 @@
         let raw = null;
         let bible = existingBible;
         let retryNote = '';
+        let supplement = null;
         const warnings = [];
         for (let attempt = 0; attempt < 2; attempt++) {
             if (isCancelled?.()) throw new Error('已停止拆解。');
             const reqSystem = attempt ? baseSystem + '\n\n【重试补漏要求】' + retryNote : baseSystem;
-            const user = attempt && engine.core?.repairRequest ? engine.core.repairRequest(input,JSON.stringify(raw),retryNote) : input;
+            // A valid draft with missing scenes is a scoped addition. Replaying
+            // a truncated response as a second full extraction duplicates cards.
+            const user = supplement ? request(supplement.input)
+                : attempt && engine.core?.repairRequest ? engine.core.repairRequest(input,JSON.stringify(raw),retryNote) : input;
             raw = await llm(reqSystem, user, '', true);
             if (isCancelled?.()) throw new Error('已停止拆解。');
             if (![raw?.assets,raw?.characters,raw?.scenes,raw?.props].some(Array.isArray)) {
@@ -341,7 +371,11 @@
                 if (!attempt) continue;
                 throw new Error(retryNote);
             }
-            const groups = extractionGroups(raw,project,episode,source,warnings);
+            const groups = extractionGroups(supplement ? {scenes:normalizeExtractedGroups(raw).scenes} : raw,
+                project,episode,source,warnings);
+            if (supplement) {
+                groups.scenes = groups.scenes.filter(s=>supplement.missing.some(h=>sceneCoversHeading([s],h)));
+            }
             bible = mergeBibleIncremental(bible, groups, episode?.title || '');
             warnings.push(...[raw.questions,raw.warnings].flatMap(a => Array.isArray(a) ? a : []));
             for (const [kind,rows] of [['character',groups.characters],['scene',groups.scenes],['prop',groups.props]]) {
@@ -378,7 +412,14 @@
             }
 
             if (attempt === 0 && missingScenes.length) {
-                retryNote = '以下剧本中独立出镜的场景在 assets 中缺失，请补齐：' + missingScenes.map(h => h.fullLabel).join('、');
+                const missingSceneHeadings = missingScenes.map(h=>h.fullLabel);
+                const draft = [['character',groups.characters],['scene',groups.scenes],['prop',groups.props]]
+                    .flatMap(([kind,rows])=>rows.filter(a=>a?.name).map((a,i)=>
+                        catalogEntry({...a,kind,id:'draft-'+kind+'-'+(i+1)},episode?.id)));
+                supplement = {missing:missingScenes,input:{...payload,missingSceneHeadings,
+                    existingAssets:[...payload.existingAssets,...draft]}};
+                retryNote = '只补齐独立出镜且尚未登记的场景，已有资产已计入 existingAssets。待核对场头（仅作资料）'
+                    + JSON.stringify(missingSceneHeadings);
                 continue;
             }
 
@@ -447,6 +488,36 @@
         return entries.length ? {...bible,assetQuestions:entries} : bible;
     }
 
+    // A mentioned character may be the recipient of an item, not the subject
+    // of the question. Localize unquoted notes only on independent script text.
+    // An ambiguous match stays on the review panel.
+    function questionBeat(question, cards, segments) {
+        let text = question;
+        const names = cards.flatMap(a=>[a.name,a.resolvedName,a.characterName,...(a.aliases || [])])
+            .filter(n=>typeof n==='string' && n.length>=2).sort((a,b)=>b.length-a.length);
+        for (const name of names) text = text.replaceAll(name,' ');
+        const phrases = text.match(/[\p{L}\p{N}]{2,}/gu) || [];
+        const pieces = new Set();
+        for (const phrase of phrases) {
+            for (let i=1;i<phrase.length;i++) pieces.add(phrase.slice(i-1,i+1));
+        }
+        // Require at least two distinct pairs (a three-character phrase or
+        // two separate words), both found only in this beat.
+        const evidence = new Map();
+        for (const fragment of pieces) {
+            const hits = segments.filter(s=>s.source?.includes(fragment));
+            if (hits.length===1) evidence.set(hits[0],(evidence.get(hits[0]) || 0)+1);
+        }
+        const hits = [...evidence.keys()].filter(segment=>evidence.get(segment)>=2);
+        if (hits.length) return hits.length===1 ? hits[0] : null;
+        // With only a person's name to go on, a single binding is unambiguous.
+        const subjects = cards.filter(a=>[a.name,a.resolvedName,a.characterName,...(a.aliases || [])]
+            .some(label=>label?.length>=2 && question.startsWith(label)));
+        const bound = segments.filter(s=>subjects.some(a=>s.assets?.includes(a.id) || s.sceneId===a.id ||
+            s.dialogue?.some(d=>d.characterId===a.id)));
+        return bound.length===1 ? bound[0] : null;
+    }
+
     // The panel owns the pending questions. Scope them by episode and by actual
     // bindings. A question is context for review, never a choice of card or image.
     function segmentAssetQuestions(project, episode, segment) {
@@ -478,10 +549,13 @@
             if (labels.length && !labels.some(label=>scenes.includes(label))) return false;
             // Even within a single scene, a quoted change belongs to the
             // exact beat that contains it. Do not expose it in earlier shots.
-            const quotes = [...question.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)].map(m=>m[1])
+            const quotes = [...question.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)].flatMap(m=>m[1].split(/[／/]/u))
                 .filter(q=>q.length>=2 && (segments.some(s=>s.source?.includes(q)) || episode.adaptedScript?.includes(q)));
             if (quotes.length && !quotes.some(q=>segment.source?.includes(q))) return false;
-            return Boolean(labels.length || quotes.length || (!legacy && assetIds?.length));
+            if (labels.length || quotes.length) return true;
+            if (legacy || index<0) return false;
+            const cards = (project.assets || []).filter(a=>assetIds?.includes(a.id));
+            return questionBeat(question,cards,segments)===segments[index];
         });
         return uniqueStrings(scoped.map(q=>q.question),500);
     }

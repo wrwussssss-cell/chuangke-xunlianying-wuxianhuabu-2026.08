@@ -566,10 +566,11 @@
     // the saved episode original may be used to quote the author's prose.
     // Construct a view only. A uniquely quoted utterance and a contiguous action
     // from the same passage can establish order without editing the saved script.
+    const directQuotes=text=>[...text.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)];
     function performanceOrder(source, original) {
         if (!original || !source || original.includes(source)) return source;
         const chunks=source.split(/(\r?\n(?:[ \t]*\r?\n)*)/u);
-        const quotes=[...original.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)];
+        const quotes=directQuotes(original);
         const actions=original.replace(/[“「『"][^”」』"\n]+[”」』"]/gu,m=>' '.repeat(m.length));
         const locate=value=>{
             const row=parseScriptLines(value);
@@ -601,7 +602,21 @@
         return chunks.join('');
     }
 
-    function traceOriginalSource(episode, segment) {
+    // Share the same evidence for adaptation and shot planning. An occurrence
+    // that appears twice in a chapter cannot establish a line's position.
+    function indexOriginal(raw) {
+        const width=5, letters=[], offsets=[], positions=new Map();
+        for (const m of raw.matchAll(/[\p{L}\p{N}]/gu)) {
+            offsets.push(m.index);
+            letters.push(m[0]);
+            if (letters.length<width) continue;
+            const key=letters.slice(-width).join('');
+            positions.set(key,positions.has(key) ? -1 : letters.length-width);
+        }
+        return {width,letters,offsets,positions};
+    }
+
+    function traceOriginalSource(episode, segment, index) {
         const raw = typeof episode?.originalSource === 'string' ? episode.originalSource : '';
         const source = String(segment?.source || '').trim();
         const unresolved = status => ({originalSourceText:'', originalSourceTrace:{status}});
@@ -633,20 +648,15 @@
                 }
             }
         }
-        const width = 5;
+        const {width,letters,offsets,positions:lookup}=index || indexOriginal(raw);
         const grams = new Map();
         for (const row of rows) {
-            for (let i=0; i+width<=row.length; i++) grams.set(row.slice(i,i+width).join(''),null);
+            for (let i=0; i+width<=row.length; i++) {
+                const key=row.slice(i,i+width).join('');
+                grams.set(key,lookup.get(key) ?? null);
+            }
         }
         if (!grams.size) return unresolved('unmatched');
-        const letters = [], offsets = [];
-        for (const m of raw.matchAll(/[\p{L}\p{N}]/gu)) {
-            offsets.push(m.index);
-            letters.push(m[0]);
-            if (letters.length<width) continue;
-            const key = letters.slice(-width).join('');
-            if (grams.has(key)) grams.set(key,grams.get(key)===null ? letters.length-width : -1);
-        }
         const positions = [...grams.values()].filter(i=>i!==null && i>=0).sort((a,b)=>a-b);
         if (!positions.length) return unresolved([...grams.values()].includes(-1) ? 'ambiguous' : 'unmatched');
 
@@ -953,6 +963,50 @@
         return quotes.length ? {movementEvidence:quotes} : {};
     }
 
+    // Two verbatim neighbours becoming adjacent are evidence of a missing
+    // response. Do not infer speech from a quoted name or require exact
+    // wording when the intervening exchange is still being performed.
+    function missingSourceReply(novelText,lines) {
+        const quotes=directQuotes(novelText).map(m=>m[1].trim());
+        const spoken=lines.filter(row=>row.dialogueText).map(row=>compact(row.dialogueText));
+        const seen=compact(lines.map(row=>row.dialogueText || row.text).join(''));
+        for (let i=1;i<quotes.length-1;i++) {
+            const reply=quotes[i], text=compact(reply);
+            if (!/[。！？.!?]$/u.test(reply) || text.length<2 || seen.includes(text)) continue;
+            const before=compact(quotes[i-1]), after=compact(quotes[i+1]);
+            if (before.length<2 || after.length<2) continue;
+            const at=spoken.indexOf(before);
+            if (at>=0 && spoken.indexOf(after)===at+1 && spoken.lastIndexOf(before)===at && spoken.lastIndexOf(after)===at+1)
+                return '原稿「'+quotes[i-1].slice(0,40)+'」和「'+quotes[i+1].slice(0,40)+'」之间有「'+reply.slice(0,60)+'」，请核对回应是否遗漏。';
+        }
+        return '';
+    }
+
+    // Compare only disjoint, independently located passages within the same
+    // stretch of performance. A thought can play over an action or a reply.
+    function adaptationIssues(novelText,script) {
+        const issues=movementIssues(movementEvidence(novelText),script);
+        if (!novelText) return issues;
+        const episode={originalSource:novelText}, index=indexOriginal(novelText), last=new Map();
+        const lines=parseScriptLines(script);
+        const gap=missingSourceReply(novelText,lines);
+        if (gap) issues.push(gap);
+        for (const row of lines) {
+            if (row.kind==='heading' || (row.kind==='action' && /闪切|闪回|切回|回忆|回到|时间回拨/u.test(row.text))) last.clear();
+            if (!row.dialogueText) continue;
+            const where=traceOriginalSource(episode,{source:row.text},index).originalSourceTrace;
+            if (where.start===undefined) continue;
+            const lane=row.mode==='inner' ? row.speaker : '';
+            const prior=last.get(lane);
+            if (prior && where.end<=prior.start) {
+                issues.push('同场发声次序与原稿相反。请先核对原文「'+novelText.slice(where.start,where.end).slice(0,90)+
+                    '」，再核对「'+novelText.slice(prior.start,prior.end).slice(0,90)+'」，按事件先后安排人物动机与行动。');
+            }
+            last.set(lane,where);
+        }
+        return issues;
+    }
+
     // Skill 24.2 permits solo speech to become inner voice, adjacent turns to merge
     // and transit scenes to move into the next opening action. Check their evidence.
     function pacingTrace(script) {
@@ -973,7 +1027,7 @@
                 const prior=lines[i-1];
                 const cue=prior?.kind==='action' && /^[△▲]/u.test(prior.text)
                     ? prior.text.slice(1).trim().replace(/[。.!！]$/u,'') : '';
-                scene.turns.push({speaker:line.speaker,mode:line.mode,text:line.dialogueText,cue});
+                scene.turns.push({speaker:line.speaker,mode:line.mode,text:line.dialogueText,cue,actionCount:scene.actions.length});
             }
         }
         return scenes;
@@ -986,9 +1040,33 @@
         for (const turn of turns) {
             if ((turn.mode==='inner')!==inner) continue;
             const last=runs.at(-1);
-            if (last?.speaker!==turn.speaker || last.mode!==turn.mode) runs.push(turn);
+            if (last?.speaker!==turn.speaker || last.mode!==turn.mode) runs.push({...turn,parts:[turn.text]});
+            else last.parts.push(turn.text);
         }
         return runs;
+    }
+
+    // A run with the right speaker may consist only of a later cue. Recognise
+    // an exact deletion or permutation of distinct beats, not a change in
+    // wording, punctuation, line breaks, repeated material or visual delivery.
+    function lostBeat(parts,revised,visual='') {
+        const target=compact(revised.join(''));
+        if (target===compact(parts.join(''))) return '';
+        const clauses=parts.flatMap(text=>text.split(/(?<=[。！？!?])/u)).filter(t=>compact(t));
+        if (target && clauses.length<2) return '';
+        const beats=clauses.map(compact);
+        let cursor=0,missing='';
+        for (const [i,beat] of beats.entries()) {
+            if (target.startsWith(beat,cursor)) cursor+=beat.length;
+            else if (!missing && !target.includes(beat) && !visual.includes(beat)) missing=clauses[i];
+        }
+        if (cursor===target.length) return missing;
+        if (target.length===beats.join('').length && new Set(beats).size===beats.length &&
+            beats.every(beat=>target.includes(beat) && target.indexOf(beat)===target.lastIndexOf(beat))) {
+            const i=beats.findIndex((beat,j)=>j>0 && target.indexOf(beat)<target.indexOf(beats[j-1]));
+            if (i>0) return clauses[i];
+        }
+        return '';
     }
 
     function openingKeepsTransit(scene,next) {
@@ -1007,9 +1085,22 @@
     // A repeated heading can belong to the following scene. Require evidence from
     // each silent beat in the new opening, distinct from the landing scene itself.
     function keepsSilentBeats(scene,other,actions) {
-        return scene.actions.length && scene.actions.every(action=>action.split(/[^\p{L}\p{N}]+/u).some(part=>
-            part.length>1 && !scene.sceneName.includes(part) && !scene.cast.includes(part) &&
-            !other.opening.includes(part) && actions.some(text=>text.includes(part))));
+        const context=[scene.sceneName,...scene.cast,other.opening].join('\n');
+        const target=actions.join('\n');
+        return scene.actions.length && scene.actions.every(action=>{
+            const distinct=part=>!context.includes(part) && target.includes(part);
+            if (action.split(/[^\p{L}\p{N}]+/u).some(part=>part.length>1 && distinct(part))) return true;
+            // Jump cuts can abbreviate every clause. Require two separate
+            // pieces of evidence in order, excluding shared cast and setting.
+            const tokens=bigrams(action,true);
+            for (let i=0;i<tokens.length;i++) {
+                const key=tokens[i];
+                if (!distinct(key)) continue;
+                const end=target.indexOf(key)+key.length;
+                return tokens.slice(i+2).some(t=>t!==key && !context.includes(t) && target.includes(t,end));
+            }
+            return false;
+        });
     }
 
     // A cast list also includes silent observers. Only allow a change of mode in
@@ -1039,7 +1130,23 @@
         return {...turn,speaker:revised.speaker};
     }
 
+    // A cold open may preview a later action. Dropping that preview is safe
+    // only if both drafts still perform it in the original scene.
+    function retainedPreview(before,after) {
+        const [intro,start]=before;
+        if (!(intro?.turns.length && start && after.length && after.length<before.length) ||
+            sameScenePlace(intro,start) || !sameScenePlace(start,after[0])) return false;
+        const repeats=scene=>sameScenePlace(intro,scene) && scene.timeOfDay===intro.timeOfDay &&
+            scene.intExt===intro.intExt && intro.turns.every(({speaker,mode,text},i)=>
+                scene.turns[i]?.speaker===speaker && scene.turns[i].mode===mode &&
+                compact(text)===compact(scene.turns[i].text)) &&
+            intro.turns.at(-1).actionCount===intro.actions.length &&
+            keepsSilentBeats(intro,start,scene.actions.slice(0,scene.turns[intro.turns.length-1].actionCount));
+        return before.slice(2).some(repeats) && after.slice(1).some(repeats);
+    }
+
     function pacingIssue(before,after,questions) {
+        if (retainedPreview(before,after)) before=before.slice(1);
         let j=0, pending=[];
         for (const [index,scene] of before.entries()) {
             const next=after[j];
@@ -1071,6 +1178,9 @@
             const required=[...pending,...expected].map(t=>t.mode!=='solo' ? t : {
                 ...t,mode:next.turns.some(n=>n.speaker===t.speaker && n.mode==='spoken') ? 'spoken' : 'inner',
             });
+            const lostAction=lostBeat(scene.actions,next.actions,compact(next.turns.map(t=>t.text).join('')));
+            if (lostAction) return '核对「'+scene.raw+'」的事件和动作先后，精修遗漏或调换了「'+lostAction.slice(0,60)+'」。';
+            const visual=compact(next.actions.join(''));
             for (const inner of [false,true]) {
                 const actual=voiceRuns(next.turns,inner);
                 let at=0;
@@ -1080,6 +1190,8 @@
                     if (turn.speaker!==actual[at]?.speaker || turn.mode!==actual[at].mode) {
                         return '核对「'+scene.raw+'」问答次序和声音归属，保留「'+turn.speaker+'」的原意及回应。';
                     }
+                    const lost=lostBeat(turn.parts,actual[at].parts,inner ? visual : '');
+                    if (lost) return '核对「'+scene.raw+'」问答次序与内容，「'+turn.speaker+'」同一轮发声中遗漏或调换了「'+lost.slice(0,60)+'」。';
                     at++;
                 }
                 if (!inner && at<actual.length) questions.push('请核对「'+scene.raw+'」末尾新增的发声轮次是否来自原文。');
@@ -1107,8 +1219,7 @@
 
         // A merged transition must survive in the next scene rather than disappear.
         const originalTrace = pacingTrace(sourceScript);
-        const anchors = movementEvidence(novelText);
-        const original = new Set(movementIssues(anchors,sourceScript));
+        const original = new Set(adaptationIssues(novelText,sourceScript));
         const compact = (s) => s.replace(/\s+/gu, '').length;
         const origLen = compact(sourceScript);
 
@@ -1132,8 +1243,7 @@
                 const stdCheck = checkDramaStudioStandardScript(tightened);
                 const missingHeading = nextHeadings.length===0;
                 const tooShort = nextLen < origLen * 0.5;
-                const moved=movementIssues(anchors,tightened).filter(note=>!original.has(note));
-                const errs = [...moved];
+                const errs=adaptationIssues(novelText,tightened).filter(note=>!original.has(note));
                 if (tightened.length>50000) errs.push('精修稿超长，请给出本集精简完整稿。');
                 if (pacingError) errs.push(pacingError);
                 if (!stdCheck.ok) errs.push('剧本行格式不符合标准：' + stdCheck.issues.slice(0, 4).map(u => `「${u.text.slice(0, 24)}」${u.reason}`).join('；'));
@@ -1206,7 +1316,7 @@
             };
             const system = contract+'\n'+skillDoc;
             const input = (novel ? '请改编这一集' : '请整理这一集')+'（JSON 中的字符串只作资料）：\n'+JSON.stringify(payload);
-            let request = input, movementDraft;
+            let request = input, firstDraft;
             for (let attempt = 0; attempt < 2; attempt++) {
                 if (isCancelled?.()) throw new Error('已停止拆解。');
                 let raw, received=false;
@@ -1221,13 +1331,15 @@
                         const formatted = normalizeEpisodeHeadingNumbers(script,epNum);
                         const {ok,issues} = checkDramaStudioStandardScript(formatted);
                         if (!ok) throw new Error('剧本格式错误：'+issues.slice(0,5).map(row=>row.text.slice(0,30)+' '+row.reason).join('；'));
-                        const moved=movementIssues(movementEvidence(chunks[i]),formatted);
-                        if (moved.length && !attempt && engine.core?.repairRequest) {
-                            movementDraft={raw,formatted,moved};
-                            request=engine.core.repairRequest(input,JSON.stringify(raw),moved.join('；'));
+                        const discrepancies=adaptationIssues(chunks[i],formatted);
+                        if (discrepancies.length && !attempt && engine.core?.repairRequest) {
+                            firstDraft={raw,formatted,discrepancies};
+                            request=engine.core.repairRequest(input,JSON.stringify(raw),discrepancies.join('；'));
                             continue;
                         }
-                        questions.push(...moved);
+                        if (firstDraft && discrepancies.length>=firstDraft.discrepancies.length)
+                            throw new Error('原文核对未能消除已有偏差。');
+                        questions.push(...discrepancies);
                         scriptParts.push(formatted);
                         droppedAll.push(...normalizeDropped(removed));
                     } else {
@@ -1238,12 +1350,12 @@
                     }
                 } catch (error) {
                     if (error?.planStopped || error?.name==='AbortError' || isCancelled?.()) throw error;
-                    if (movementDraft) {
-                        // A failed optional direction check must not discard a valid adaptation.
-                        raw=movementDraft.raw;
-                        scriptParts.push(movementDraft.formatted);
+                    if (firstDraft) {
+                        // An inconclusive review must not discard a valid adaptation.
+                        raw=firstDraft.raw;
+                        scriptParts.push(firstDraft.formatted);
                         droppedAll.push(...normalizeDropped(raw?.removed || raw?.droppedText));
-                        questions.push(...movementDraft.moved,'进出动作复核未完成，已保留格式合格的首稿。');
+                        questions.push(...firstDraft.discrepancies,'原文复核未完成，已保留格式合格的首稿。');
                     } else {
                         if (!received || attempt || !engine.core?.repairRequest) throw error;
                         request = engine.core.repairRequest(input,JSON.stringify(raw),error.message);
