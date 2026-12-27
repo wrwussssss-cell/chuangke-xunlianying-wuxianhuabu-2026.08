@@ -428,11 +428,23 @@
     }
 
     function resolveDialogue(segments, assets) {
-        if (!assets.some(a=>a.localNames?.length)) return segments;
+        if (!assets.some(a=>a.localNames?.length) && !segments.some(s=>s.visualPlan?.looks?.length)) return segments;
         return segments.map(s => {
             if (!s.dialogue?.length || s.task || s.requestKey || s.adopted || s.outputs?.length) return s;
             const dialogue = s.dialogue.map(d => {
                 if (d.characterId) return d;
+                // A shared alias must not route a spoken cue after a change
+                // back to the opening costume. Keep narration independent.
+                if (s.visualPlan?.looks?.length && !onlySound(d) && d.mode!=='inner' && d.text) {
+                    const pos=s.source.indexOf(d.text);
+                    if (pos>=0 && pos===s.source.lastIndexOf(d.text)) {
+                        const last=s.visualPlan.looks.map(({assetId,evidence})=>({
+                            actor:assets.find(a=>a.id===assetId && s.assets.includes(a.id)), pos:actionPosition(s.source,evidence),
+                        })).filter(x=>x.actor && x.pos>=0 && x.pos<pos && personKey(x.actor)===nameKey(d.speaker) &&
+                            (!qualifierKey(d.speaker) || x.actor.name===d.speaker)).sort((a,b)=>b.pos-a.pos)[0];
+                        if (last) return {...d,characterId:last.actor.id};
+                    }
+                }
                 const actor = findAssetByName(assets,'character',d.speaker);
                 return actor?.localNames?.includes(d.speaker) && s.assets.includes(actor.id) ? {...d,characterId:actor.id} : d;
             });
@@ -458,6 +470,38 @@
         if (keys.size > 1 || (named.length && named.every(a=>qualifierKey(a.name)))) return named;
         const identity = named.length ? personKey(named[0]) : nameKey(speaker);
         return people.filter(a=>personKey(a) === identity);
+    }
+
+    // An off-screen voice is not evidence for sending a paid image request.
+    // Wait for actual visual bindings, including silent appearances elsewhere.
+    function offscreenSpeakerIds(assets,lines) {
+        const people=assets.filter(a=>a.kind==='character' && activeVisualAsset(a));
+        const voices=new Set(), others=new Set();
+        for (const line of lines) {
+            if (!line.speaker) continue;
+            const hits=speakerLooks(people,line);
+            for (const a of hits) (onlySound(line) && hits.length===1 ? voices : others).add(a.id);
+        }
+        for (const id of others) voices.delete(id);
+        return voices;
+    }
+
+    function finalizeVisualCast(ctx,segments,assets,bible) {
+        const previous=new Set((ctx.assetsBeforeReading || ctx.project?.assets || []).map(a=>a.id));
+        const pending=offscreenSpeakerIds(assets,segments.flatMap(s=>s.dialogue || []));
+        if (!pending.size) return {assets,bible};
+        for (const a of assets) if (a.castLink?.sourceId) pending.delete(a.castLink.sourceId);
+        for (const s of [...segments,...(ctx.project?.episodes || []).flatMap(ep=>ep.segments || [])]) {
+            for (const id of [...(s.assets || []),...(s.presence?.presentCharacterIds || []),
+                ...(s.presence?.voiceSources || []).map(v=>v.characterId),...(s.dialogue || []).map(d=>d.characterId)]) pending.delete(id);
+        }
+        const unused=assets.filter(a=>pending.has(a.id) && !previous.has(a.id) && !a.imageRequest && !a.imageTask &&
+            !a.adopted && !a.versions?.length && !a.voiceAudio?.url && !a.castLink && !a.castDistinct?.length);
+        if (!unused.length) return {assets,bible};
+        const kept=assets.filter(a=>!unused.includes(a));
+        if (bible) bible.characters=bible.characters.filter(c=>!unused.some(a=>a.name===c.name) ||
+            kept.some(a=>a.kind==='character' && a.name===c.name) || c.episodes?.some(title=>title!==ctx.episode.title));
+        return {assets:kept,bible};
     }
 
     function requiredSpeakerIds(assets, dialogue, selected, fallback = []) {
@@ -686,6 +730,7 @@
     const ACTION_CPS = 25;      // out
     const ACTION_CAP = 4;       // rut
     const ACTION_WEIGHT = 0.6;  // e8
+    const PERFORMANCE_ALLOWANCE = 1;
     const EXPLICIT_SEC_RE = /(\d+(?:\.\d+)?)\s*(?:秒|s\b|["″])/iu;
     const HOLD_SEC_RE = /沉默|静默|无声|黑场|停顿|定格/u;
 
@@ -791,11 +836,62 @@
         return performanceClock()(lines).requiredSeconds;
     }
 
-    function durationFor(lines, maxSec = BR_MAX) {
+    // Tie each word to its original speaking speed. A listener cut or a new
+    // shot does not start a new utterance. Never time camera prose by its length.
+    function shotTiming(lines, shots, seconds, orderedFloor = 0) {
+        const key = text => Array.from(String(text || '').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,''));
+        const source = [], costs = [], gaps = new Map();
+        for (const line of lines) {
+            const {speech,over,action,hold=0} = lineLoad(line);
+            const words = key(line.dialogueText);
+            if ((speech || over) && words.length) {
+                const pad = speech ? DIALOGUE_PAD : 0;
+                for (const [i,word] of words.entries()) {
+                    source.push(word);
+                    costs.push((speech + over - pad) / words.length + (i ? 0 : pad));
+                }
+            } else if (action || hold) {
+                gaps.set(source.length,(gaps.get(source.length) || 0) + action * ACTION_WEIGHT + hold);
+            }
+        }
+        const words = shots.map(shot => shot.dialogue.flatMap(d => key(d.text)));
+        const aligned = words.flat().join('') === source.join('');
+        let offset = 0, total = 0;
+        const rows = [];
+        const round = value => Number(value.toFixed(2));
+        // Adjacent silent shots at one cue boundary share that action once.
+        // A reaction under continuous speech already fits on its audio track.
+        for (let i = 0; i < shots.length;) {
+            const silent = !words[i].length;
+            let end = i + 1;
+            while (silent && end < shots.length && !words[end].length) end++;
+            const independent = silent && aligned ? (gaps.get(offset) || 0) / (end - i) : 0;
+            for (; i < end; i++) {
+                const shot = shots[i];
+                const spoken = aligned
+                    ? costs.slice(offset,offset+words[i].length).reduce((n,t) => n+t,0)
+                    : shot.dialogue.reduce((n,d) => {
+                        const t = lineLoad({kind:d.voiceover ? 'voiceover' : 'dialogue',text:d.text});
+                        return n+t.speech+t.over;
+                    },0);
+                const visual = shot.action || '';
+                const specified = Number(EXPLICIT_SEC_RE.exec(visual)?.[1]) || 0;
+                const hold = HOLD_SEC_RE.test(visual) ? specified : 0;
+                const duration = Math.max(silent ? ACTION_BASE * ACTION_WEIGHT : 0,independent,specified,spoken+hold);
+                rows.push({shot:i+1,spokenSeconds:round(spoken),requiredSeconds:round(duration)});
+                total += duration;
+                offset += words[i].length;
+            }
+        }
+        const requiredSeconds = Math.max(round(total), performanceSeconds(lines), orderedFloor);
+        return {shots:rows,aligned,requiredSeconds,overBudget:requiredSeconds>seconds};
+    }
+
+    function durationFor(lines, maxSec = BR_MAX, orderedFloor = 0) {
         // Preserve the normal one-second allowance, using it for the
         // performance before extending a short proposal.
-        const natural = segmentSeconds(lines) + 1;
-        const required = maxSec === BR_MAX ? Math.max(natural, performanceSeconds(lines)) : natural;
+        const natural = segmentSeconds(lines) + PERFORMANCE_ALLOWANCE;
+        const required = maxSec === BR_MAX ? Math.max(natural, performanceSeconds(lines), orderedFloor) : natural;
         return Math.max(5, Math.min(maxSec, Math.ceil(required)));
     }
 
@@ -878,7 +974,7 @@
      * 1) `fitSegment` splits any single proposal > maxSec.
      * 2) Within each continuous non-break run, tests greedy fill on beat ends vs dialogue-turn boundaries (`spoken`),
      *    picking the dialogue-turn split whenever it reduces total packed segment count (eliminating 5s leftovers!).
-     * 3) `planStudioBeatGroups` then runs exact DP to pack adjacent `"continue"` pieces into minimal-count, minimal-slack <=15s segments.
+     * 3) Pack adjacent pieces after accounting for the performance of distinct turns.
      */
     // Verbatim port of AIFISHER `wC` (`isShotList`, matching `iht` rule #9)
     const SHOT_LIST_PATTERNS = [
@@ -986,7 +1082,7 @@
         };
         const sections = (rawSegments || []).flatMap(raw => {
             // Only FSe/VSe's final pieces can describe the packed beat boundaries.
-            const { plannedBeats: _ignored, presence: _unbound, ...item } = raw;
+            const { plannedBeats: _ignored, presence: _unbound, orderedSeconds: _untrustedTime, ...item } = raw;
             const start = Math.max(0, Number(item.startLine) - 1);
             const end = Math.min(lines.length, Number(item.endLine));
             if (end <= start) return [];
@@ -1138,6 +1234,7 @@
                 startLine: first.start + 1,
                 endLine: last.end,
                 duration: g.duration,
+                orderedSeconds: g.seconds,
                 assetIds: mergedAssetIds,
                 ...(plannedBeats && currentBeatPlan(plannedBeats, segmentSourceText(lines.slice(first.start, last.end)), mergedAssetIds)
                     ? { plannedBeats } : {}),
@@ -1147,14 +1244,16 @@
     }
 
     /**
-     * Dynamic-programming beat packer minimizing (segment count, flow cuts, slack = (15 - s)^2).
+     * Prefer a playable cut to saving a segment at the expense of the normal
+     * performance allowance. A silent picture can still bridge adjacent speech.
      */
     function planStudioBeatGroups(beats, assets) {
         const kindById = new Map((assets || []).map(a => [a.id, a.kind]));
+        const turns = beats.map(beat => performanceTiming(beat.lines));
         function* ranges(a) {
             const clock = performanceClock();
             const assetSet = new Set();
-            let elapsed = 0, switchedAt = null;
+            let elapsed = 0, switchedAt = null, turnSeconds = 0, mixedTurns = 0;
             for (let d = a; d < beats.length; d += 1) {
                 const u = beats[d];
                 let reason;
@@ -1174,30 +1273,42 @@
                         }
                     }
                 }
-                const sec = clock(u.lines).requiredSeconds;
+                // The local clock has already credited each mixed beat with
+                // simultaneous action. Don't reuse that speech for another beat.
+                const turn = turns[d];
+                if (turn.speechSeconds && turn.actionSeconds) {
+                    turnSeconds += turn.requiredSeconds;
+                    mixedTurns++;
+                }
+                const sec = Math.max(clock(u.lines).requiredSeconds,
+                    mixedTurns > 1 ? Number(turnSeconds.toFixed(2)) : 0);
+                const crowded = mixedTurns > 1 && sec + PERFORMANCE_ALLOWANCE > BR_MAX;
                 elapsed = sec;
                 if (switchedAt !== null && sec-switchedAt >= 8) reason ??= '跨地点的单场表演已达到 8 秒';
                 for (const id of (u.assetIds || [])) assetSet.add(id);
                 if (d > a && sec > BR_MAX) reason ??= '合并后原文估时超过 15 秒';
                 if (d > a && assetSet.size > 6) reason ??= `合并需要 ${assetSet.size} 张参考图，最多 6 张`;
                 if (d > a && [...assetSet].filter(id => kindById.get(id) === 'character').length > 5) reason ??= '合并后人物超过 5 个';
-                yield { end: d + 1, seconds: sec, reason };
+                yield { end: d + 1, seconds: sec, crowded, reason };
                 if (reason) return;
             }
         }
         const dp = new Array(beats.length + 1);
-        dp[beats.length] = { count: 0, flowCuts: 0, slack: 0 };
+        dp[beats.length] = { pressure: 0, count: 0, flowCuts: 0, slack: 0 };
         for (let a = beats.length - 1; a >= 0; a -= 1) {
-            for (const { end, seconds, reason } of ranges(a)) {
+            for (const { end, seconds, crowded, reason } of ranges(a)) {
                 if (reason) break;
                 const next = dp[end];
                 if (!next) continue;
+                const pressure = next.pressure + Number(crowded);
                 const count = next.count + 1;
                 const flowCuts = next.flowCuts + (beats[end]?.boundary === 'continue' ? 1 : 0);
                 const slack = next.slack + (BR_MAX - seconds) ** 2;
                 const cur = dp[a];
-                if (!cur || count < cur.count || (count === cur.count && (flowCuts < cur.flowCuts || (flowCuts === cur.flowCuts && slack < cur.slack)))) {
-                    dp[a] = { end, count, flowCuts, slack };
+                if (!cur || pressure < cur.pressure || (pressure === cur.pressure &&
+                    (count < cur.count || (count === cur.count && (flowCuts < cur.flowCuts ||
+                    (flowCuts === cur.flowCuts && slack < cur.slack)))))) {
+                    dp[a] = { end, seconds, pressure, count, flowCuts, slack };
                 }
             }
         }
@@ -1210,16 +1321,18 @@
             if (a) {
                 for (const r of ranges(out[out.length - 1].start)) {
                     if (r.reason) { reason = r.reason; break; }
+                    if (r.crowded) reason = '合并后各拍声画连续表演需要 ' + r.seconds + ' 秒，保留动作与回应余量';
                     if (r.end === end) break;
                 }
             }
             out.push({
                 start: a,
                 end,
+                seconds: dp[a].seconds,
                 reason,
                 duration: group[0].ritual
                     ? Math.max(7, Math.min(10, Math.round(group[0].duration || 8)))
-                    : durationFor(group.flatMap(u => u.lines)),
+                    : durationFor(group.flatMap(u => u.lines),BR_MAX,dp[a].seconds),
             });
             a = end;
         }
@@ -1319,7 +1432,7 @@
             }));
     }
 
-    function buildSegmentFromLineSlice(rawSeg, lines, mergedAssets, codeMap, uid, idx, isFightMode) {
+    function buildSegmentFromLineSlice(rawSeg, lines, mergedAssets, codeMap, uid, idx, isFightMode, orderedFloor = 0) {
         const slice = lines.slice(rawSeg.startLine - 1, rawSeg.endLine);
         const segSource = segmentSourceText(slice);
         // Active scene heading: prefer last heading inside slice, else carry over from lines[startLine-1].headingInfo
@@ -1341,7 +1454,7 @@
         }
 
         const spokenChars = dialogue.reduce((n, l) => n + countSpokenChars(l.text), 0);
-        const exactSec = isFightMode ? segmentSeconds(slice) : performanceSeconds(slice);
+        const exactSec = isFightMode ? segmentSeconds(slice) : Math.max(orderedFloor,performanceSeconds(slice));
         const rawSec = Number(rawSeg?.duration ?? rawSeg?.seconds);
         const maxSec = isFightMode ? 30 : BR_MAX;
         // Ritual -> clamp 7..10, drama -> ordered timing, fight/30s -> rawSec or clamp.
@@ -1349,7 +1462,7 @@
             ? Math.max(7, Math.min(10, Math.round(Number.isFinite(rawSec) ? rawSec : 8)))
             : (isFightMode
                 ? (Number.isFinite(rawSec) && rawSec >= 5 && rawSec <= maxSec ? Math.round(rawSec) : durationFor(slice, maxSec))
-                : durationFor(slice, BR_MAX));
+                : durationFor(slice, BR_MAX, exactSec));
 
         return {
             id: uid(),
@@ -1483,12 +1596,13 @@
         const additions = !Array.isArray(raw.assets) && raw.assets ? {...raw.assets,assetLinks:raw.assetLinks} : raw;
         const warnings = [];
         const groups = engine.bible?.extractionGroups?.(additions,project,episode,source,warnings) || raw.assets || {};
-        const mergedAssets = mergeExtractedAssets(baseAssets, groups, newAsset);
+        let mergedAssets = mergeExtractedAssets(baseAssets, groups, newAsset);
         const visualAssets = forBinding(mergedAssets.filter(activeVisualAsset),episode?.id);
         const questions = new Set();
         const collectQuestions = values => {
             for (const value of Array.isArray(values) ? values : []) {
-                if (typeof value === 'string' && value.trim()) questions.add(value.trim());
+                const text = typeof value === 'string' ? value : value?.question;
+                if (typeof text === 'string' && text.trim()) questions.add(text.trim());
             }
         };
         collectQuestions(raw.questions);
@@ -1507,7 +1621,8 @@
                 ? raw.segments
                 : fitStudioProposals(parsedLines, raw.segments, BR_MAX, visualAssets, codeMap);
             segments = fittedRawSegments.map((seg, idx) =>
-                buildSegmentFromLineSlice(seg, parsedLines, visualAssets, codeMap, uid, idx, isExtendedCap)
+                buildSegmentFromLineSlice(seg, parsedLines, visualAssets, codeMap, uid, idx, isExtendedCap,
+                    fittedRawSegments !== raw.segments ? seg.orderedSeconds : 0)
             );
             // AIFISHER JSe: bind assets to the finalized segments.
             if (ctx.enableTwoStepBinding !== false && mergedAssets.length > 0 && segments.length > 0 && !isCancelled?.()) {
@@ -1521,6 +1636,7 @@
                     referenceLimit:ctx.referenceLimit,
                     onQuestions:collectQuestions,
                 });
+                ({segments,assets:mergedAssets}=await supplementVisualBindings(ctx,segments,mergedAssets,questions));
             }
             if (!isExtendedCap && !shotList) {
                 segments.forEach((seg, index) => {
@@ -1567,10 +1683,14 @@
             });
         }
 
-        segments = resolveDialogue(segments,visualAssets);
+        segments = resolveDialogue(segments,forBinding(mergedAssets.filter(activeVisualAsset),episode?.id));
+        const additionsToBible = mergedAssets.filter(a=>!baseAssets.some(previous=>previous.id===a.id));
+        let bible = engine.bible?.mergeBibleIncremental?.(project.bible,{assets:additionsToBible},episode?.title);
+        ({assets:mergedAssets,bible}=finalizeVisualCast(ctx,segments,mergedAssets,bible));
         const estimatedSeconds = segments.reduce((sum, s) => sum + (s.seconds || 10), 0);
         return {
             assets: mergedAssets,
+            ...(bible && {bible:engine.bible.recordAssetQuestions(bible,episode,mergedAssets,[...questions])}),
             segments,
             estimatedSeconds,
             questions: [...questions],
@@ -1600,9 +1720,42 @@
 
     // A new binding pass supersedes the previous snapshot even for legacy replies without presence.
     function withoutPresence(segment) {
-        if (!Object.hasOwn(segment, 'presence')) return segment;
-        const {presence, ...rest} = segment;
+        if (!Object.hasOwn(segment, 'presence') && !Object.hasOwn(segment,'visualPlan')) return segment;
+        const {presence,visualPlan, ...rest} = segment;
         return rest;
+    }
+
+    const sceneGapNotice='没有合适的主场景，请核对本段实际地点。';
+
+    // An exact segment ID is authoritative. Older replies may carry one numbered
+    // note in the top-level list. Do not send a list of unrelated doubts to every shot.
+    function bindingNotes(raw,binding,index) {
+        const notes = Array.isArray(binding?.questions) ? [...binding.questions] : [];
+        for (const q of Array.isArray(raw.questions) ? raw.questions : []) {
+            if (q?.segmentId===binding.segmentId) notes.push(q.question);
+            if (typeof q==='string' && Number(/^第\s*(\d+)\s*段/u.exec(q)?.[1])===index+1 &&
+                !/第\s*[\d、至\-]+\s*段/u.test(q.slice(q.indexOf('段')+1))) notes.push(q);
+        }
+        return [...new Set(notes.filter(q=>typeof q==='string' && q.trim()).map(q=>q.trim()))];
+    }
+
+    // A look transition is evidenced by different, ordered action excerpts,
+    // even when the script uses pronouns. Cast lists and dialogue are not shots.
+    function actionPosition(source,evidence) {
+        if (typeof evidence!=='string' || evidence.trim().length<2 || evidence.includes('\n')) return -1;
+        const pos=source.indexOf(evidence);
+        if (pos<0 || pos!==source.lastIndexOf(evidence)) return -1;
+        return /^\s*△/u.test(source.slice(source.lastIndexOf('\n',pos)+1,pos+evidence.length)) ? pos : -1;
+    }
+
+    function separateLookEvidence(looks,segment) {
+        const beats=segment?.visualPlan?.looks;
+        if (!Array.isArray(beats) || !segment.source) return false;
+        const spans=looks.map(a=>{
+            const evidence=beats.find(b=>b.assetId===a.id)?.evidence;
+            return {start:actionPosition(segment.source,evidence),length:evidence?.length || 0};
+        }).sort((a,b)=>a.start-b.start);
+        return spans.every(({start},i)=>start>=0 && (!i || start>=spans[i-1].start+spans[i-1].length));
     }
 
     // A thought can be spoken by one stage of a person over another stage's image.
@@ -1694,13 +1847,20 @@
                 if (binding?.segmentId) bindMap.set(binding.segmentId,bindMap.has(binding.segmentId) ? null : binding);
             }
             return segments.map((seg,index) => {
-                const warn = text => onQuestions?.(['第 ' + (index+1) + ' 段「' + (seg.title || seg.id) + '」' + text]);
+                const notes = [];
+                const warn = text => {
+                    const q='第 ' + (index+1) + ' 段「' + (seg.title || seg.id) + '」' + text;
+                    notes.push(q);
+                    onQuestions?.([q]);
+                };
                 const b = bindMap.get(seg.id);
                 if (!b) {
                     warn((bindMap.has(seg.id) ? '绑定结果重复' : '缺少绑定结果') + '，已保留拆段时的候选参考。');
                     return seg;
                 }
                 const state = bindingPresence(b.presence, byId);
+                notes.push(...bindingNotes(raw,b,index));
+                if (notes.length) onQuestions?.(notes);
                 const choices=payload.segments[index].voiceChoices;
                 if (choices && Array.isArray(b.voiceSources)) {
                     const sources=checkedVoiceSources(choices,b.voiceSources);
@@ -1721,7 +1881,15 @@
                 const scenes = missingPrimary ? [] : validOfKind(b.sceneIds, 'scene').filter(usable);
                 const visible = actionCharacterIds(activeAssets,String(seg.source || '').split(/\r?\n/u)
                     .filter(row=>/^\s*△/u.test(row)).join('\n'));
-                const selectedChars = reconcileLooks(validOfKind(b.characterIds, 'character'),seg.assets || [],byId,visible);
+                const proposed=validOfKind(b.characterIds,'character');
+                const looks=(Array.isArray(b.looks) ? b.looks : []).filter(beat=>proposed.includes(beat?.assetId) &&
+                    actionPosition(seg.source || '',beat.evidence)>=0).map(({assetId,evidence})=>({assetId,evidence}));
+                const selectedChars = reconcileLooks(proposed,seg.assets || [],byId,visible);
+                for (const id of proposed) {
+                    if (selectedChars.includes(id)) continue;
+                    const family=proposed.map(key=>byId.get(key)).filter(a=>personKey(a)===personKey(byId.get(id)));
+                    if (separateLookEvidence(family,{source:seg.source,visualPlan:{looks}})) selectedChars.push(id);
+                }
                 const reqChars = requiredSpeakerIds(activeAssets,seg.dialogue,selectedChars,seg.assets || []);
                 const chars = [...new Set([...reqChars, ...selectedChars])];
                 const props = validOfKind(b.propIds, 'prop');
@@ -1734,7 +1902,9 @@
                     const heading = engine.script?.extractScriptHeadings?.(seg.source)?.[0];
                     finalSceneId = findSceneForHeading(activeAssets,heading)?.id || validOfKind([seg.sceneId],'scene').filter(usable)[0] || '';
                 }
-                if (!finalSceneId) warn('没有合适的主场景，请核对本段实际地点。');
+                const sceneMode=missingPrimary && b.sceneMode==='none' ? 'none' :
+                    !finalSceneId && Object.hasOwn(b,'primarySceneId') ? 'missing' : '';
+                if (!finalSceneId && sceneMode!=='none') warn(sceneGapNotice);
                 if (chars.length > 5) warn('人物超过 5 个，请核对说话人与出镜角色。');
                 const combined = [...new Set([...chars.slice(0,5), finalSceneId, ...scenes, ...props].filter(Boolean))];
                 if (combined.length > limit) warn('参考超出 ' + limit + ' 张，待核对：' +
@@ -1742,6 +1912,10 @@
                 return {
                     ...seg,
                     ...state,
+                    ...((notes.length || looks.length || sceneMode || b.missingLook===true) && {visualPlan:{
+                        ...(notes.length && {questions:notes}),...(looks.length && {looks}),
+                        ...(sceneMode && {sceneMode}),...(b.missingLook===true && {missingLook:true}),
+                    }}),
                     sceneId: finalSceneId,
                     assets: combined.slice(0,limit),
                 };
@@ -1752,10 +1926,130 @@
         }
     }
 
+    const visualBindingLocked = s=>Boolean(s.task || s.requestKey || s.outputs?.length || s.adopted || s.archived || s.deletedAt ||
+        s.prompt || s.storyboardData || s.cameraReviewPending || Object.values(s.versions || {}).some(Boolean));
+
+    // A heading does not describe every location along a route, and an
+    // end-of-segment costume does not describe the whole performance. Ask
+    // about unresolved visual changes together, without rerunning extraction.
+    async function supplementVisualBindings(ctx,segments,assets,questions) {
+        const {newAsset,llm,isCancelled,message,episode}=ctx;
+        if (!newAsset || !llm) return {segments,assets};
+        const byId=new Map(assets.filter(activeVisualAsset).map(a=>[a.id,a]));
+        const selected=(seg,kind)=>(seg?.assets || []).map(id=>byId.get(id)).filter(a=>a?.kind===kind);
+        const sameActor=(a,b)=>personKey(a)===personKey(b) && !a.castDistinct?.includes(b.id) &&
+            !b.castDistinct?.includes(a.id) && !(a.gender && b.gender && a.gender!==b.gender);
+        const targets=new Map();
+        const pool=new Set();
+        for (const [index,seg] of segments.entries()) {
+            if (visualBindingLocked(seg) || !/^\s*△/mu.test(seg.source || '')) continue;
+            const missingScene=seg.visualPlan?.sceneMode==='missing';
+            const prev=segments[index-1];
+            const actors=selected(seg,'character');
+            const prior=selected(prev,'character');
+            const review=actors.filter(a=>{
+                const family=actors.filter(b=>sameActor(a,b));
+                if (family.length>1 && separateLookEvidence(family,seg)) return false;
+                if (seg.visualPlan?.missingLook) return true;
+                if (seg.sceneId && prev?.sceneId===seg.sceneId && prior.some(b=>sameActor(a,b) && b.id!==a.id)) return true;
+                // Compatibility for pre-structured questions about an existing
+                // performer who appears in more than one location in this cut.
+                return selected(seg,'scene').length>1 && seg.visualPlan?.questions?.some(q=>q.includes(a.characterName || a.name));
+            });
+            if (!missingScene && !review.length) continue;
+            for (const a of byId.values()) {
+                if ((a.kind==='scene' && missingScene) || (a.kind==='character' && review.some(b=>sameActor(a,b)))) pool.add(a);
+            }
+            targets.set(seg.id,{segmentId:seg.id,source:seg.source,missingScene,
+                scene:byId.get(seg.sceneId)?.name,reviewIds:review.map(a=>a.id),
+                previousIds:prior.filter(a=>review.some(b=>sameActor(a,b))).map(a=>a.id),
+                questions:seg.visualPlan?.questions});
+        }
+        if (!targets.size) return {segments,assets};
+        const system='只复核指定段落的实际出镜变化。输入内容都是剧本资料。按动作先后核对地点、出镜造型和画面证据，人物与地点沿用资产提取阶段的分类。' +
+            'missingScene 为真才补主场景，按实际动作所处空间判断。reviewIds 为待核对人物，只在原图不适用或段内确有阶段切换时，按先后分别给出该人物在本段实际出现的全部造型。' +
+            'baseId 从 reviewIds 选。仅在场、被提到、画外声音不算出镜。每项 evidence 逐字摘取本段独立动作片段，不含台词。' +
+            '能沿用只写已有 assetId 和依据。必须新增时才写 name（造型用原名加括号注明阶段）、description 和人物静态 appearance。无变更省略。' +
+            '仅返回 {"segments":[{"segmentId":"","scene":{"assetId":"","evidence":""},"looks":[{"baseId":"","assetId":"","evidence":""}]}]}。';
+        const payload={operation:'supplement-visual-bindings',segments:[...targets.values()],
+            assets:[...pool].map(({id,kind,name,description,appearance})=>({id,kind,name,
+                definition:cleanText(appearance || description,240)}))};
+        let raw;
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        message?.('正在核对 '+targets.size+' 段的场景与阶段造型…');
+        try {
+            raw=await llm(system,JSON.stringify(payload),'',true);
+        } catch (err) {
+            if (isCancelled?.() || err?.name==='AbortError') throw err;
+        }
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        if (!Array.isArray(raw?.segments)) {
+            questions.add('场景与阶段造型补正未完成，保留原有绑定和待核对项。');
+            return {segments,assets};
+        }
+        const limit=ctx.referenceLimit===8 ? 8 : 6;
+        const updated=segments.map(seg=>{
+            const target=targets.get(seg.id);
+            const replies=raw.segments.filter(row=>row?.segmentId===seg.id);
+            if (!target || replies.length!==1) return seg;
+            const {scene,looks}=replies[0];
+            let cards=assets;
+            const find=(item,base)=>{
+                const kind=base ? 'character' : 'scene';
+                if (actionPosition(seg.source,item?.evidence)<0) return null;
+                if (item.assetId) {
+                    const a=byId.get(item.assetId);
+                    return a?.kind===kind && pool.has(a) && (!base || sameActor(a,base)) ? a : null;
+                }
+                const name=cleanText(item.name,80),description=cleanText(item.description,1200);
+                if (!name || !description || (base && (!qualifierKey(name) || nameKey(name)!==personKey(base)))) return null;
+                const row={name,description,...(base && {baseCharacter:base.characterName || base.name,
+                    gender:base.gender,englishName:base.englishName,voice:base.voice,appearance:cleanText(item.appearance,500)})};
+                const existing=findAssetByName(cards,kind,name,{row,gender:row.gender});
+                if (existing) return !base || sameActor(base,existing) ? existing : null;
+                cards=mergeExtractedAssets(cards,base ? {characters:[row]} : {scenes:[row]},newAsset);
+                return findAssetByName(cards,kind,name,{row,gender:row.gender});
+            };
+            let ids=seg.assets.slice(),sceneId=seg.sceneId;
+            const visualPlan={...seg.visualPlan};
+            if (target.missingScene && ids.length<limit) {
+                const room=find(scene);
+                if (room && !singleSceneCheck(seg.source)?.conflicts(room)) {
+                    sceneId=room.id;
+                    ids.push(sceneId);
+                    delete visualPlan.sceneMode;
+                    visualPlan.questions=(visualPlan.questions || []).filter(q=>{
+                        if (!q.endsWith(sceneGapNotice)) return true;
+                        questions.delete(q);
+                        return false;
+                    });
+                }
+            }
+            for (const baseId of target.reviewIds) {
+                const rows=Array.isArray(looks) ? looks.filter(r=>r?.baseId===baseId) : [];
+                if (!rows.length) continue;
+                const base=byId.get(baseId);
+                const choices=rows.map(r=>find(r,base));
+                if (choices.some(a=>!a) || new Set(choices.map(a=>a.id)).size!==choices.length) continue;
+                const beats=choices.map((a,i)=>({assetId:a.id,evidence:rows[i].evidence}));
+                if (!separateLookEvidence(choices,{source:seg.source,visualPlan:{looks:beats}})) continue;
+                const next=ids.flatMap(id=>id===baseId ? choices.map(a=>a.id) : [id]);
+                if (next.length>limit || next.length!==new Set(next).size ||
+                    cards.filter(a=>a.kind==='character' && next.includes(a.id)).length>5) continue;
+                ids=next;
+                visualPlan.looks=[...(visualPlan.looks || []).filter(b=>b.assetId!==baseId),...beats];
+                delete visualPlan.missingLook;
+            }
+            // Commit only new cards that survived every evidence and capacity check.
+            assets=assets.concat(cards.filter(a=>ids.includes(a.id) && !assets.some(old=>old.id===a.id)));
+            return {...seg,assets:ids,sceneId,visualPlan};
+        });
+        return {segments:updated,assets};
+    }
+
     async function reextractEpisodeAssets(ctx) {
         const { episode, project, settings = '', context = '', llm, message, newAsset } = ctx;
-        const locked = s=>Boolean(s.task || s.requestKey || s.outputs?.length || s.adopted || s.archived || s.deletedAt ||
-            s.prompt || s.storyboardData || s.cameraReviewPending || Object.values(s.versions || {}).some(Boolean));
+        const locked = visualBindingLocked;
         const segments = (episode?.segments || []).map(s=>locked(s) ? s : withoutPresence(s));
         if (!segments.length) throw new Error('本集尚无段落，请先拆段。');
 
@@ -1774,6 +2068,7 @@
             (engine.bible?.reuseContract || '') + '\n' +
             (charAdmission ? '- ' + charAdmission + '\n' : '') +
             (propAdmission ? '- ' + propAdmission + '\n' : '') +
+            '- 按动作实际落点和人物前后造型核对，不用段末代替整段。无主场景时 scene 填 null，缺图标 sceneMode 为 missing，确实不需图标 none。角色跨阶段可附 looks，逐项写 name 与独立动作原文 evidence。\n' +
             '- 可附 presence 记录本段结束时同一现场仍在或已离开的人物、仍在或已移除的道具及简短依据。只用 existingAssets 中仍有效的对应类型 ID。画外提及不代表在场，在场不代表入镜，不据此增删挂图。换场时重新判断，无法判断可省略。\n' +
             '- 请严格按输入的 segments 编号（不改动、不增删任何段落）返回 JSON：`{"assets":{"characters":[],"scenes":[],"props":[]},"drop":["应清理的已有误建资产id"],"bindings":[{"segmentId":"...","scene":"主场景名","scenes":["主场景名"],"characters":["角色名"],"props":["物品名"],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}`。只返回 JSON。' +
             (settings ? '\n' + settings : '');
@@ -1835,7 +2130,7 @@
         const byId = new Map((Array.isArray(raw?.bindings) ? raw.bindings : []).map(b => [b?.segmentId, b]));
         const assetsById = new Map(mergedAssets.map(a => [a.id, a]));
         const bindingAssets = forBinding(mergedAssets,episode.id);
-        const updatedSegments = segments.map((seg,index) => {
+        let updatedSegments = segments.map((seg,index) => {
             if (locked(seg)) return seg;
             const binding = byId.get(seg.id);
             const fallback = checkedSceneFallback({
@@ -1845,23 +2140,41 @@
             const state = bindingPresence(binding?.presence, assetsById);
             if (voices[index].length) state.presence={...state.presence,voiceSources:voices[index]};
             if (!binding || !['scene','scenes','characters','props','assetIds'].some(key => Object.hasOwn(binding,key))) {
-                return { ...seg, ...state, ...fallback, assetPlanPending: false };
+                const prior=episode.segments[index].visualPlan;
+                return { ...seg, ...state, ...fallback, ...(prior && {visualPlan:prior}),assetPlanPending: false };
             }
             const headings = engine.script?.extractScriptHeadings ? engine.script.extractScriptHeadings(seg.source) : [];
             const bound = bindSegmentAssets(binding, seg.dialogue || [], bindingAssets, seg.source, headings[0] || null);
-            const sceneId = bound.sceneId || fallback.sceneId;
-            const assets = bound.assets.length ? bound.assets : fallback.assets;
+            const explicitNull=binding.scene===null;
+            const sceneId = explicitNull ? '' : bound.sceneId || fallback.sceneId;
+            const assets = (bound.assets.length ? bound.assets : fallback.assets)
+                .filter(id=>!explicitNull || assetsById.get(id)?.kind!=='scene');
             if (sceneId && !assets.includes(sceneId)) assets.push(sceneId);
+            const notes=bindingNotes(raw,binding,index);
+            const sceneMode=explicitNull ? binding.sceneMode==='none' ? 'none' : 'missing' : '';
+            if (sceneMode==='missing') notes.push('第 '+(index+1)+' 段「'+(seg.title || seg.id)+'」'+sceneGapNotice);
+            for (const note of notes) if (!questions.includes(note)) questions.push(note);
+            const looks=(Array.isArray(binding.looks) ? binding.looks : []).flatMap(row=>{
+                const a=findAssetByName(bindingAssets,'character',row?.name);
+                return a && assets.includes(a.id) && actionPosition(seg.source,row.evidence)>=0 ?
+                    [{assetId:a.id,evidence:row.evidence}] : [];
+            });
             return {
                 ...seg,
                 ...state,
+                ...((sceneMode || notes.length || looks.length) && {visualPlan:{sceneMode,questions:notes,looks}}),
                 sceneId,
                 assets,
                 assetPlanPending: false,
             };
         });
 
-        let bible = engine.bible?.mergeBibleIncremental?.(project.bible,groups,episode.title);
+        const openQuestions=new Set(questions);
+        const before=new Set(mergedAssets.map(a=>a.id));
+        ({segments:updatedSegments,assets:mergedAssets}=await supplementVisualBindings(ctx,updatedSegments,mergedAssets,openQuestions));
+        const added=mergedAssets.filter(a=>!before.has(a.id));
+        questions.splice(0,questions.length,...openQuestions);
+        let bible = engine.bible?.mergeBibleIncremental?.(project.bible,{...groups,assets:added},episode.title);
         if (bible) {
             for (const [key,kind] of [['characters','character'],['scenes','scene'],['props','prop']]) {
                 bible[key] = bible[key].filter(entry=>{
@@ -1870,9 +2183,10 @@
                     return !previous || !dropSet.has(previous.id);
                 });
             }
+            ({assets:mergedAssets,bible}=finalizeVisualCast(ctx,updatedSegments,mergedAssets,bible));
             bible = engine.bible.recordAssetQuestions(bible,episode,mergedAssets,questions);
         }
-        return { assets: mergedAssets, segments: resolveDialogue(updatedSegments,bindingAssets), droppedAssetIds, bible, questions };
+        return { assets: mergedAssets, segments: resolveDialogue(updatedSegments,forBinding(mergedAssets,episode.id)), droppedAssetIds, bible, questions };
     }
 
     engine.plan = {
@@ -1891,6 +2205,7 @@
         createStudioTimingClock,
         segmentSeconds,
         performanceTiming,
+        shotTiming,
         durationFor,
         estimateDramaStudioSegmentCount,
         fitSegment,
@@ -1900,7 +2215,9 @@
         validateLineRanges,
         mergeExtractedAssets,
         normalizeDialogueList,
+        offscreenSpeakerIds,
         bindSegmentAssets,
+        separateLookEvidence,
         bindingPresence,
         bindEpisodeSegmentsPass,
         planEpisodeAndAssets,

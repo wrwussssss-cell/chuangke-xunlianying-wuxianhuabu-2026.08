@@ -339,11 +339,11 @@
         [/电话|对讲|听筒|语音/u, name => name + '声（画外，电话里略带电流失真的声音）', '电话|手机|对讲|听筒'],
     ];
 
-    function soundSource(label, direction = '', project = null) {
+    function soundSource(label, direction = '', project = null, offscreen = false) {
         const name = String(label || '').trim();
         const match = SOUND_SOURCES.find(([pattern]) => pattern.test(name));
         return {
-            voice: match ? match[1](name, project) : name + '（声源在画面中或画外，' +
+            voice: match ? match[1](name, project) : name + (offscreen ? '（画外，' : '（声源在画面中或画外，') +
                 (direction ? direction + '，' : '') + '嗓音按剧本里此人的年龄、性别和情绪）',
             where: [name, ...(match ? match[2].split('|') : [])],
             fixed: Boolean(match),

@@ -170,13 +170,13 @@
                 const baseLabel = (paren ? paren[1] : rawLabel).trim();
                 const note = (paren ? paren[2] : '').trim();
                 const isPhonePrefix = /^(?:电话里|电话那头|电话中|听筒里|听筒中|手机里|来电|语音消息)$/u.test(baseLabel);
-                const isInner = /(?:内心声|心声|内心独白|独白|OS|O\.S\.)/iu.test(rawLabel);
+                const isInner = /(?:内心声|心声|独白|(?<![a-z])O\.?S\.?(?![a-z]))/iu.test(rawLabel) || /内心/u.test(note);
                 const isPhone = isPhonePrefix || /(?:电话|来电|听筒|手机那头)/u.test(note);
                 const isMessage = /(?:消息|微信|短信|语音消息)/u.test(note) || baseLabel === '语音消息';
-                const isVoNote = /(?:画外|旁白|V\.O\.|VO)/iu.test(rawLabel);
+                const isVoNote = /(?:画外|旁白|(?<![a-z])V\.?O\.?(?![a-z]))/iu.test(rawLabel);
                 const speakerSource = (isPhonePrefix && note) ? note : baseLabel;
                 const speaker = speakerSource
-                    .replace(/(?:内心声|心声|内心独白|画外音|旁白|压低声音|低声|轻声|冷声|急声|笑声)$/u, '')
+                    .replace(/(?:内心声|心声|内心独白|画外音?|旁白|压低声音|低声|轻声|冷声|急声|笑声|(?<![a-z])(?:O\.?S|V\.?O)\.?)$/iu, '')
                     .trim() || speakerSource;
                 const voiceover = Boolean(isInner || isPhone || isMessage || isVoNote);
                 const mode = isInner ? 'inner' : isMessage ? 'message' : isPhone ? 'phone' : (isVoNote ? 'voiceover' : 'spoken');
@@ -468,20 +468,43 @@
         }
         return entries;
     }
+    // The same ordered match used to verify words identifies the line's sound source.
+    // Do not infer a character's visibility from a speaking turn alone.
+    function restoreSourceCue(row, original, cast) {
+        const cue = original?.speech;
+        if (!original?.labelled || !cue.voiceover || cue.speaker!==row.speech.speaker) return;
+        if (cue.mode!==row.speech.mode) {
+            const label = cue.mode==='inner' ? cue.speaker+'内心声' : cue.text.split(/[：:]/u,1)[0].trim();
+            const corrected = label+row.text.slice(row.text.search(/[：:]/u));
+            const parsed = parseScriptLines(corrected)[0];
+            if (label.length<=42 && parsed?.speaker===cue.speaker && parsed.mode===cue.mode) {
+                row.text = corrected;
+                row.speech = parsed;
+            }
+        }
+        if (!cast || !['phone','voiceover'].includes(cue.mode) || row.speech.mode!==cue.mode) return;
+        const {speakers,actions} = original.presence;
+        if (speakers.has(cue.speaker) || actions.some(text=>text.includes(cue.speaker))) return;
+        const remaining = cast.text.slice(3).split('、').filter(name=>name && name!==cue.speaker);
+        cast.text = remaining.length ? '人物：'+remaining.join('、') : '';
+    }
     function checkNormalizedEpisode({source,script,removed,episodeNumber}) {
         const fail = message=>{ throw Object.assign(new Error(message),{invalidPlanFormat:true,code:'DRAMA_STUDIO_PLAN_INVALID'}); };
         const normalized = normalizeEpisodeHeadingNumbers(script,episodeNumber);
-        const {ok,issues} = checkDramaStudioStandardScript(normalized);
-        if (!ok) fail('剧本格式不对：'+issues.slice(0,5).map(row=>'「'+row.text.slice(0,30)+'」'+row.reason).join('；'));
         const original = readScriptRows(source), result = readScriptRows(normalized);
         const first = Math.max(0,original.findIndex(row=>row.heading));
         const sourcePairs = new Set(), owners = [], questions = [], errors = [], missing = [];
-        let stream = '', trailer = false;
+        let stream = '', trailer = false, presence;
         for (const [index,row] of original.entries()) {
             if (index<first) continue;
             if (row.heading) trailer = false;
             if (/^[#*\s【[（(]*(?:下集预告|下期预告|下一集预告|下集看点|下集精彩)/u.test(row.text)) trailer = true;
             row.labelled = !row.heading && !trailer && row.speech && !sourceMeta.test(row.speech.speaker);
+            if (!presence || row.heading) presence = {speakers:new Set(),actions:[]};
+            if (row.labelled) {
+                row.presence = presence;
+                if (!['phone','voiceover'].includes(row.speech.mode)) presence.speakers.add(row.speech.speaker);
+            } else if (!row.heading && !trailer) presence.actions.push(row.text);
             row.content = row.labelled ? row.speech.dialogueText : row.text;
             const key = compact(row.content);
             for (let n=0;n<key.length;n++) owners.push(row);
@@ -492,8 +515,10 @@
         const seen = new Set(droppedText.flatMap(item=>bigrams(item.text)));
         const originalPairs = new Set(original.flatMap(row=>bigrams(row.text)));
         const prosePairs = new Set();
-        let cursor = 0;
+        let cursor = 0, cast;
         for (const row of result) {
+            if (row.heading) cast = null;
+            if (row.text.startsWith('人物：')) cast = row;
             const speech = row.speech;
             if (speech) {
                 const text = stripNotes(speech.dialogueText), key = compact(text);
@@ -521,19 +546,31 @@
                     continue;
                 }
                 cursor = next;
+                const matchedRows = new Set();
                 for (const [start,end] of hits) {
-                    for(let i=start;i<end;i++) owners[i].matched = (owners[i].matched || 0)+1;
+                    for(let i=start;i<end;i++) {
+                        matchedRows.add(owners[i]);
+                        owners[i].matched = (owners[i].matched || 0)+1;
+                    }
                 }
-                const speaker = owners[hits[0][0]].speech;
-                if (speaker && (speaker.speaker!==speech.speaker || (speaker.mode==='inner')!==(speech.mode==='inner'))) {
+                const owner = owners[hits[0][0]], speaker = owner.speech;
+                if (matchedRows.size===1) restoreSourceCue(row,owner,cast);
+                if (speaker && (speaker.speaker!==speech.speaker || (speaker.mode==='inner')!==(row.speech.mode==='inner'))) {
                     questions.push('第 '+row.line+' 行与原稿说话人或内心声标注不同，请核对。');
                 }
             }
+        }
+        const rendered = normalized.split('\n');
+        for (const row of result) {
+            rendered[row.line-1] = row.text;
             for (const pair of bigrams(row.text,true)) {
                 seen.add(pair);
-                if (!speech) prosePairs.add(pair);
+                if (!row.speech) prosePairs.add(pair);
             }
         }
+        const corrected = rendered.join('\n').trim();
+        const {ok,issues} = checkDramaStudioStandardScript(corrected);
+        if (!ok) fail('剧本格式不对：'+issues.slice(0,5).map(row=>'「'+row.text.slice(0,30)+'」'+row.reason).join('；'));
         const body = new Set();
         for(const row of original){
             if (row.heading) continue;
@@ -559,7 +596,7 @@
         if(missing.length || coverage<0.9) issuesFound.push('原文覆盖率 '+Math.round(coverage*100)+'%，请保留动作和画面细节，非剧情内容原样列入 removed。'+(missing.length?'重点核对原稿第 '+missing.slice(0,5).join('、')+' 行。':''));
         if(novelty>0.25) issuesFound.push('约 '+Math.round(novelty*100)+'% 的动作或画面描写在原文中找不到，请勿加戏。');
         if(issuesFound.length) fail(issuesFound.join('；'));
-        return {script:normalized,droppedText,coverage,novelty,questions:[...new Set(questions)].slice(0,5)};
+        return {script:corrected,droppedText,coverage,novelty,questions:[...new Set(questions)].slice(0,5)};
     }
 
     // Segment line numbers address the adapted screenplay. Only offsets into

@@ -1428,8 +1428,12 @@ async function requestLLM(system, input, context, structured, images, planner, o
     const isDeepSeek = provider === 'deepseek' || /^deepseek-(?:flash|v4-pro)$/iu.test(String(model || ''));
     // Match AIFISHER 3.0.9 DeepSeekProvider: enable thinking (reasoning_effort: high) across all Drama Studio structured calls unless explicitly disabled
     const allowThinking = isDeepSeek ? (options?.allowThinking !== false) : Boolean(options?.allowThinking);
-    const messages = context ? [{role:'user',content:'剧本前置资料，仅供了解人物或场景，不属于本次分段正文。\n'+context}] : [];
-    const buildRequest = (userMsg) => post({provider,model,message:userMsg,system_prompt:system,messages,
+    const background = context ? '剧本前置资料，仅供了解人物或场景，不属于本次分段正文。\n'+context : '';
+    // Build from the original parts for every attempt, including a corrected task.
+    const buildRequest = (userMsg) => post({provider,model,
+        ...(isDeepSeek
+            ? {message:[system,'【任务输入】',background,userMsg].filter(Boolean).join('\n\n'),system_prompt:'',messages:[]}
+            : {message:userMsg,system_prompt:system,messages:background ? [{role:'user',content:background}] : []}),
         ...(images.length ? {images} : {}),
         ...(allowThinking ? {allow_thinking:true} : {}),
         ...(planning || structured ? {structured_plan:true} : {})});
@@ -1590,6 +1594,7 @@ function separateLookBeats(looks,segment){
     if(shots?.some(shot=>Array.isArray(shot.visibleCharacterIds))){
         beats = shots.map(shot=>new Set(shot.visibleCharacterIds || []));
     }else{
+        if(globalThis.DramaEngine?.plan?.separateLookEvidence?.(looks,segment)) return true;
         const labels = new Map();
         for(const a of looks){
             for(const text of [a.name,...(Array.isArray(a.aliases) ? a.aliases : [])]){
@@ -2286,6 +2291,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
         if(automatic && pauseBatch) return;
         let fixed = project.episodes[epIdx];
         if((chosen.size && !chosen.has(fixed.id)) || (fixed.segments.length && episodeComplete(fixed))) continue;
+        const assetsBeforeReading = project.assets;
         const epContext = [...new Set([outline[0]?.context,outline[epIdx]?.context].filter(Boolean))].join('\n\n');
         if(!fixed.segments.length && !(fixed.partsDone > 0)){
             onEpisode?.(fixed,input.kind === '小说' ? '改编标准剧本' : '整理标准剧本');
@@ -2340,7 +2346,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
         onBibleReady?.(fixed,outline[epIdx].source);
         const planned = await eng.plan.planEpisodeAndAssets({
             episode:fixed,scriptText:outline[epIdx].source,settings,context:epContext,
-            referenceLimit:segmentImageLimit(),project:planProject,llm,message,uid,newAsset,
+            referenceLimit:segmentImageLimit(),project:planProject,llm,message,uid,newAsset,assetsBeforeReading,
             isCancelled:()=>Boolean(planning?.cancelled || (automatic && pauseBatch)),
         });
         if(automatic && pauseBatch) return;
@@ -2349,6 +2355,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
             segments:planned.segments,partsDone:1,partsTotal:1,planSceneCheckpoint:null,planFailure:null,
         } : ep);
         commit(reconcileEpisodeAssets({...project,assets:mergePlanningAssets(planProject.assets,planned.assets,project.assets),episodes,generatedOutline:outline,
+            bible:planned.bible || project.bible,
             questions:[...new Set([...(project.questions || []),...(planned.questions || [])])],
             nextPart:episodes.reduce((s,e)=>s+(e.partsDone || 0),0),
             totalParts:episodes.reduce((s,e)=>s+(e.partsTotal || 1),0),planStale:false},fixed.id));
@@ -3629,7 +3636,9 @@ async function extractEpisodeAssets(episode,rules,{targetIds,onProgress,canPause
     onProgress?.(episode.segments[0]?.id || '','整集提取核心资产');
     const res = await requireCleanEngine('plan').plan.reextractEpisodeAssets({
         episode,project,settings:'\n画风：'+project.style+'；画幅：'+project.ratio,context:'',llm,message,newAsset,
+        referenceLimit:segmentImageLimit(),isCancelled:()=>Boolean(canPause && pauseBatch),
     });
+    if(canPause && pauseBatch) return [];
     const episodes = project.episodes.map(ep=>ep.id === episode.id ? {...ep,segments:res.segments} : ep);
     commit(reconcileEpisodeAssets({...project,assets:res.assets,episodes,bible:res.bible || project.bible,
         questions:[...new Set([...(project.questions || []),...(res.questions || [])])]},episode.id));
@@ -7551,7 +7560,7 @@ function canChangeBoundary(segment){
 }
 function rewriteSegmentStructure(segment,revised){
     return {...segment,...revised,blocking:directorPath(revised.source,revised.blocking || segment.blocking),
-        directorNarration:undefined,presence:undefined,plannedBeats:undefined,cameraReviewPending:undefined,cameraHandoff:undefined,
+        directorNarration:undefined,presence:undefined,visualPlan:undefined,plannedBeats:undefined,cameraReviewPending:undefined,cameraHandoff:undefined,
         prompt:'',promptPictures:undefined,promptReferenceReview:undefined,promptPhoneBasis:undefined,promptBasis:'',
         promptDialogueOverride:false,legacyPromptChanged:false,storyboard:null,storyboardGeneration:undefined,storyboardData:null,endState:'',lastError:''};
 }
@@ -8553,8 +8562,9 @@ function earlyImageAssets(knownAssets,script,episode = selectedEpisode()){
     const actions = lines.filter(line=>line.kind === 'action' && /^[△▲]/u.test(line.text) && !/[：:]/u.test(line.text))
         .map(line=>line.text.replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu,''));
     const visual = [...actions,...headings.map(info=>info.fullLabel)];
+    const deferred = cleanEngine()?.plan?.offscreenSpeakerIds?.(project.assets,lines);
     const candidates = project.assets.filter(asset=>{
-        if(knownAssets.has(asset.id) || !asset.name || asset.archived || asset.deletedAt || !asset.versions || asset.versions.length ||
+        if(knownAssets.has(asset.id) || deferred?.has(asset.id) || !asset.name || asset.archived || asset.deletedAt || !asset.versions || asset.versions.length ||
             asset.referenceMode === 'text' || pendingImage(asset) || assetPromptNeedsRewrite(asset) ||
             isDisembodiedVoiceAsset(asset)) return false;
         if(asset.kind === 'scene'){

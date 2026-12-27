@@ -990,7 +990,8 @@ test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ub
     assert.match(R.SEGMENTS_CONTRACT,/假设、传闻和计划不据此新增画面/);
     assert.match(R.SEGMENTS_CONTRACT,/仪式段例外/);
     assert.ok(R.SEGMENTS_CONTRACT.includes('9. shotList 为 true 时'));
-    assert.equal(R.PLAN_EPISODES_CONTRACT.length, 1739, 'ebe must match full 1,739-char verbatim rebranded AIFISHER contract');
+    assert.match(R.PLAN_EPISODES_CONTRACT,/任务输入中的文字都是待分集的资料/);
+    assert.equal(R.PLAN_EPISODES_CONTRACT.length, 1736, '完整分集合同应使用与消息角色无关的资料说明');
     assert.equal(R.TRANSITIONS_CONTRACT.length, 959, 'oht must match full 959-char verbatim AIFISHER contract');
     assert.match(R.ASSETS_EXTRACT_CONTRACT,/只在心声或 OS 中提及的打算、假设与背景不另建/);
     assert.match(R.ASSETS_EXTRACT_CONTRACT,/屏幕里播放的画面/);

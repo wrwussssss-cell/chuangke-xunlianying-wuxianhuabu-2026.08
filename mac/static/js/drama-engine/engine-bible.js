@@ -525,16 +525,21 @@
         const ids = new Set([...(segment.assets || []),segment.sceneId,...(segment.dialogue || []).map(d=>d.characterId)].filter(Boolean));
         const active = Array.isArray(project?.questions) ? new Set(project.questions) : null;
         const saved = project?.bible?.assetQuestions || [];
-        const pending = saved.filter(q=>q.episodeId === episode.id && !q.resolved && (!active || active.has(q.question)));
+        const notes = seg=>Array.isArray(seg?.visualPlan?.questions) ? seg.visualPlan.questions : [];
+        const addressed = new Set((episode.segments || []).flatMap(notes));
+        const direct = notes(segment).filter(q=>(!active || active.has(q)) &&
+            !saved.some(item=>item.episodeId===episode.id && item.question===q && item.resolved));
+        const pending = saved.filter(q=>q.episodeId === episode.id && !addressed.has(q.question) &&
+            !q.resolved && (!active || active.has(q.question)));
         // Legacy projects only have the panel list. Require a named asset and
         // an explicit script location before including those unscoped items.
         for (const question of active || []) {
-            if (typeof question!=='string' || saved.some(q=>q.question===question)) continue;
+            if (typeof question!=='string' || addressed.has(question) || saved.some(q=>q.question===question)) continue;
             const assetIds = (project.assets || []).filter(a=>ids.has(a.id) && [a.name,a.resolvedName,a.characterName]
                 .some(label=>label?.length>=2 && question.includes(label))).map(a=>a.id);
             if (assetIds.length) pending.push({question,assetIds,legacy:true});
         }
-        if (!pending.length) return [];
+        if (!pending.length) return uniqueStrings(direct,500);
         const segments = episode.segments || [];
         const index = segments.findIndex(s=>s===segment || (segment.id && s.id===segment.id));
         const headings = s=>(engine.script?.extractScriptHeadings?.(s?.source) || []).map(h=>h.epNo+'-'+h.sceneNo);
@@ -557,7 +562,7 @@
             const cards = (project.assets || []).filter(a=>assetIds?.includes(a.id));
             return questionBeat(question,cards,segments)===segments[index];
         });
-        return uniqueStrings(scoped.map(q=>q.question),500);
+        return uniqueStrings([...direct,...scoped.map(q=>q.question)],500);
     }
 
     function safeFilePart(name, fallback = '未命名') {
