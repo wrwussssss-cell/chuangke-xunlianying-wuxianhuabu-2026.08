@@ -11,6 +11,7 @@ const studioMode = location.hash === '#segments' ? 'segments' : 'script';
 let prefix = '', project = null, stage = studioMode, activeAsset = '', activeEpisode = '', activeSegment = '', busy = false;
 const assetImageStates = new Map();
 let workflowList = [], workflowDetail = null, config = {}, libraryImages = null, configRequest = 0, providerList = [];
+let cliTextChoices = new Map(), cliTextSupported = false;
 const nonVisionPlanners = new Set();
 let lastVisionPlanner = '';
 const activeLLMControllers = new Set();
@@ -700,9 +701,12 @@ function open(next, section = stage){
     activeAsset = ''; activeEpisode = decode(prefix + 'episode:' + next.id,''); activeSegment = '';
     scriptView = 'original';
     assetKind = 'all'; segmentFilter = 'all'; $('assetScope').value = 'episode';
-    for(const [id,key] of [['title','title'],['source','source'],['inputKind','kind'],['style','style'],['ratio','ratio'],['planner','planner']]){
-        if(key !== 'planner' || [...$(id).options].some(option => option.value === next[key])) $(id).value = next[key];
-    }
+    for(const [id,key] of [['title','title'],['source','source'],['inputKind','kind'],['style','style'],['ratio','ratio']]) $(id).value = next[key];
+    // Opening another card should never inherit the last project's CLI route.
+    showSavedTextChoices(next);
+    const planner = $('planner');
+    planner.value = next.planner && [...planner.options].some(option=>option.value === next.planner)
+        ? next.planner : firstAvailablePlanner();
     if($('genreMode')) $('genreMode').value = next.genreMode || 'drama';
     syncVideoPromptPlannerUI();
     $('novelSplit').value = novelSplitMode(next);
@@ -1078,9 +1082,32 @@ function episodeReading(source){
     passage.setAttribute('aria-label','本集正文');
     return passage;
 }
+function isCliTextPlanner(val){
+    if(!val) return false;
+    const {providerId,cli} = parsePlannerValue(val);
+    return cli || providerId === 'codex' || providerList.some(p=>p.id===providerId && isGptCliProvider(p));
+}
+function isQwenA3B(model){
+    return /(?:^|\/)qwen[-_ ]?4(?:\.0)?[-_ ](?:35b[-_ ])?a3b(?:$|[-_ :])/iu.test(model);
+}
+function preserveTextChoice(val){
+    return isCliTextPlanner(val) || isQwenA3B(parsePlannerValue(val).model);
+}
+function showSavedTextChoices(item){
+    const select = $('planner');
+    for(const o of [...select.options]) if(o.dataset?.unavailableModel) o.remove();
+    for(const val of new Set([item.planner,item.videoPromptPlanner])){
+        if(!preserveTextChoice(val) || [...select.options].some(o=>o.value === val)) continue;
+        const model = parsePlannerValue(val).model;
+        const opt = choice((isCliTextPlanner(val) ? 'GPT CLI · ' : '')+(model==='codex-default' ? '本机默认' : model)+'（不可用）',val);
+        opt.dataset.unavailableModel = '1';
+        select.add(opt);
+    }
+}
 function isPlannerAvailable(plannerValue){
     if(!plannerValue || typeof plannerValue !== 'string') return false;
-    if(!providerList.length) return true;
+    if(isCliTextPlanner(plannerValue)) return cliTextChoices.has(plannerValue);
+    if(!providerList.length) return !preserveTextChoice(plannerValue);
     const {providerId,model} = parsePlannerValue(plannerValue);
     if(!providerId || !model) return false;
     return providerList.some(p=>p.id === providerId && p.enabled !== false &&
@@ -1112,9 +1139,9 @@ function plannerDisplayLabel(plannerValue){
 }
 function activeVideoPromptPlanner(){
     const explicit = ($('videoPromptPlanner') ? value('videoPromptPlanner') : '') || project?.videoPromptPlanner || '';
-    if(explicit && isPlannerAvailable(explicit)) return explicit;
+    if(explicit && (preserveTextChoice(explicit) || isPlannerAvailable(explicit))) return explicit;
     const base = value('planner') || project?.planner || '';
-    if(base && isPlannerAvailable(base)) return base;
+    if(base && (preserveTextChoice(base) || isPlannerAvailable(base))) return base;
     return firstAvailablePlanner();
 }
 function syncVideoPromptPlannerUI(){
@@ -1157,7 +1184,6 @@ function setVideoPromptPlanner(nextVal,{silent = false} = {}){
     const val = nextVal || '';
     if($('videoPromptPlanner')) $('videoPromptPlanner').value = val;
     if($('autoVideoPromptPlanner')) $('autoVideoPromptPlanner').value = val;
-    store(prefix+'videoPromptPlanner',val);
     if(project && (project.videoPromptPlanner || '') !== val){
         commit({...project,videoPromptPlanner:val});
     }
@@ -1171,12 +1197,28 @@ function useStudioProviders(data){
     if(!Array.isArray(data?.providers)) throw new Error('未能读取平台列表，请重新打开生成线路。');
     t8Disabled = data.providers.some(item=>item.id === 't8' && item.enabled === false);
     providerList = data.providers.filter(item=>item.enabled !== false);
+    // Text does not need an image helper or a saved API platform. Keep virtual
+    // CLI choices separate from the writable platform list and image routes.
+    cliTextSupported = typeof data.drama_codex_available === 'boolean';
+    cliTextChoices = new Map();
+    if(data.drama_codex_available !== true) return;
+    const configured = data.providers.filter(p=>p.protocol === 'codex');
+    const targets = configured.length ? configured.filter(isGptCliProvider) : [{id:'codex'}];
+    for(const p of targets){
+        const title = targets.length > 1 ? 'GPT CLI · '+(p.name || p.id) : 'GPT CLI';
+        const models = new Set(['codex-default',...(data.drama_codex_models || []),...(p.chat_models || [])]);
+        for(const model of models){
+            if(typeof model!=='string' || !model.trim() || /^(?:gpt-image|\$imagegen)/i.test(model)) continue;
+            const id = JSON.stringify(p.id==='codex' ? [p.id,model] : [p.id,model,'codex']);
+            cliTextChoices.set(id,title+' · '+(model==='codex-default' ? '本机默认' : model));
+        }
+    }
 }
 async function loadModels(){
     try {
         const data = await api('/api/providers');
         useStudioProviders(data);
-        const allOptions = providerList.flatMap(p => (p.chat_models || [])
+        const allOptions = providerList.filter(p=>!isGptCliProvider(p)).flatMap(p => (p.chat_models || [])
             .filter(model => typeof model === 'string' && model).map(model => {
                 const isDsFlash = p.id === 'deepseek' && /^deepseek-flash$/iu.test(model);
                 const label = isDsFlash
@@ -1184,19 +1226,31 @@ async function loadModels(){
                     : `${p.name} · ${model}`;
                 return { providerId: p.id, model, option: choice(label, JSON.stringify([p.id, model])) };
             }));
-        // Per user preference: lock Drama Studio model selector to DeepSeek deepseek-flash (thinking: enabled, reasoning_effort: high) whenever configured
         const dsFlashOnly = allOptions.filter(item => item.providerId === 'deepseek' && /^deepseek-flash$/iu.test(item.model));
-        const options = (dsFlashOnly.length ? dsFlashOnly : allOptions).map(item => item.option);
+        const qwen = allOptions.filter(item=>isQwenA3B(item.model));
+        const options = (dsFlashOnly.length ? [...dsFlashOnly,...qwen] : allOptions).map(item => item.option);
+        for(const [id,label] of cliTextChoices) options.push(choice(label,id));
         const homePlanner = $('homePlanner');
         const selected = homePlanner.value;
         homePlanner.replaceChildren(...(options.length
             ? options.map(option=>choice(option.textContent,option.value))
             : [choice('暂未配置，可先创建项目','')]));
         if(options.some(option=>option.value === selected)) homePlanner.value = selected;
+        if(!cliTextSupported){
+            const info = choice('GPT CLI（请先重启画布服务）','');
+            info.disabled = true;
+            homePlanner.add(info);
+        }
+        if(!qwen.length){
+            const info = choice('Qwen4 · 35B-A3B（本机未配置）','');
+            info.disabled = true;
+            homePlanner.add(info);
+        }
         $('planner').replaceChildren(choice(options.length ? '选择拆解模型' : '请先在 API 设置配置文字模型',''),...options);
+        showSavedTextChoices(project);
         let fallbackNotice = '';
         let nextProject = project;
-        if(project.planner && options.some(o => o.value === project.planner)){
+        if(project.planner && (preserveTextChoice(project.planner) || options.some(o => o.value === project.planner))){
             $('planner').value = project.planner;
         } else if(options.length){
             const prevDead = project.planner;
@@ -1208,7 +1262,7 @@ async function loadModels(){
         } else {
             $('planner').value = '';
         }
-        if(project.videoPromptPlanner && !options.some(o=>o.value === project.videoPromptPlanner)){
+        if(project.videoPromptPlanner && !preserveTextChoice(project.videoPromptPlanner) && !options.some(o=>o.value === project.videoPromptPlanner)){
             nextProject = {...nextProject,videoPromptPlanner:''};
             fallbackNotice += (fallbackNotice ? ' ' : '')+'原视频提示词模型已不可用，已自动回退为跟随当前文字模型。';
         }
@@ -1436,29 +1490,34 @@ async function llm(system, input, context = '', structured = false, images = [],
 async function requestLLM(system, input, context, structured, images, planner, options = {}){
     if(!planner) throw new Error('请先选择文字模型。');
     const [provider,model] = JSON.parse(planner);
-    if(providerList.length && !isPlannerAvailable(planner)){
+    const viaCli = isCliTextPlanner(planner);
+    if(viaCli && !cliTextChoices.has(planner)){
+        throw new Error(cliTextSupported ? '本机未启用所选 GPT CLI 文字模型。请检查 CLI 设置或选择 GPT CLI · 本机默认。' : '请重启画布服务并刷新页面后再使用 GPT CLI 文字模型。');
+    }
+    if(!isPlannerAvailable(planner)){
         throw new Error('模型「'+plannerDisplayLabel(planner)+'」所属平台已关闭或未启用，请在「视频提示词模型」或「文字模型」中切换为其他可用模型（如 DeepSeek）。');
     }
-    const isDeepSeek = provider === 'deepseek' || /^deepseek-(?:flash|v4-pro)$/iu.test(String(model || ''));
+    const isDeepSeek = !viaCli && (provider === 'deepseek' || /^deepseek-(?:flash|v4-pro)$/iu.test(String(model || '')));
     // Match AIFISHER 3.0.9 DeepSeekProvider: enable thinking (reasoning_effort: high) across all Drama Studio structured calls unless explicitly disabled
     const allowThinking = isDeepSeek ? (options?.allowThinking !== false) : Boolean(options?.allowThinking);
     const background = context ? '剧本前置资料，仅供了解人物或场景，不属于本次分段正文。\n'+context : '';
     // Build from the original parts for every attempt, including a corrected task.
     const buildRequest = (userMsg) => post({provider,model,
-        ...(isDeepSeek
+        ...(viaCli ? {drama_codex:true} : {}),
+        ...(isDeepSeek || viaCli
             ? {message:[system,'【任务输入】',background,userMsg].filter(Boolean).join('\n\n'),system_prompt:'',messages:[]}
             : {message:userMsg,system_prompt:system,messages:background ? [{role:'user',content:background}] : []}),
         ...(images.length ? {images} : {}),
-        ...(allowThinking ? {allow_thinking:true} : {}),
+        ...(allowThinking && !viaCli ? {allow_thinking:true} : {}),
         ...(planning || structured ? {structured_plan:true} : {})});
     const parseOptions = { allowPlainPromptFallback: Boolean(options?.allowPlainPromptFallback) };
-    const timeoutMs = allowThinking ? Math.max(PLAN_REQUEST_TIMEOUT,310000) : PLAN_REQUEST_TIMEOUT;
+    const timeoutMs = viaCli ? 930000 : allowThinking ? Math.max(PLAN_REQUEST_TIMEOUT,310000) : PLAN_REQUEST_TIMEOUT;
     const runSingleCall = async (userMsg) => {
         const request = buildRequest(userMsg);
         if(!planning){
             const controller = new AbortController();
             activeLLMControllers.add(controller);
-            const timer = (autoWorking || allowThinking)
+            const timer = (autoWorking || allowThinking || viaCli)
                 ? setTimeout(()=>controller.abort(new Error('文字模型超过 '+Math.round(timeoutMs/1000)+' 秒未返回结果。')),timeoutMs)
                 : null;
             if(autoWorking) renderFullAutoStatus();
@@ -2796,7 +2855,7 @@ function parsePlannerValue(planner){
     if(!planner || typeof planner !== 'string') return {providerId:'',model:''};
     try {
         const parsed = JSON.parse(planner);
-        if(Array.isArray(parsed)) return {providerId:String(parsed[0] || ''),model:String(parsed[1] || '')};
+        if(Array.isArray(parsed)) return {providerId:String(parsed[0] || ''),model:String(parsed[1] || ''),cli:parsed[2]==='codex'};
     } catch {}
     return {providerId:'',model:planner};
 }
@@ -2829,14 +2888,14 @@ function availablePlannerEntries(){
         entries.push({value:val,providerId,model});
     };
     for(const provider of providerList || []){
-        if(provider?.enabled === false) continue;
+        if(provider?.enabled === false || isGptCliProvider(provider)) continue;
         for(const model of provider?.chat_models || []){
             if(typeof model === 'string' && model.trim()) push(provider.id,model.trim());
         }
     }
     const select = $('planner');
     for(const opt of [...(select?.options || [])]){
-        if(!opt?.value) continue;
+        if(!opt?.value || opt.dataset?.unavailableModel || isCliTextPlanner(opt.value)) continue;
         const parsed = parsePlannerValue(opt.value);
         if(parsed.providerId && parsed.model) push(parsed.providerId,parsed.model);
     }
@@ -2845,6 +2904,7 @@ function availablePlannerEntries(){
 function visionPlannerCandidates(explicitPlanner = ''){
     if(explicitPlanner) return [explicitPlanner];
     const current = value('planner') || '';
+    if(isCliTextPlanner(current)) return [current];
     const currentParsed = parsePlannerValue(current);
     const entries = availablePlannerEntries();
     if(!entries.length){
@@ -10173,11 +10233,10 @@ function wire(){
             const title = value('homeTitle').trim();
             if(!title) throw new Error('请填写项目名称。');
             const source = value('homeSource').trim();
-            const savedVideoPromptModel = decode(prefix+'videoPromptPlanner','');
             const next = {...create(),title,source,kind:value('homeKind'),
                 style:value('homeStyle'),genreMode:($('homeGenreMode') ? value('homeGenreMode') : 'drama') || 'drama',
                 ratio:value('homeRatio'),planner:value('homePlanner'),
-                videoPromptPlanner:typeof savedVideoPromptModel === 'string' ? savedVideoPromptModel : '',...episodeSettings(true)};
+                videoPromptPlanner:'',...episodeSettings(true)};
             commit(next);
             $('quickProject').reset();
             refreshEpisodeSettings(true);
