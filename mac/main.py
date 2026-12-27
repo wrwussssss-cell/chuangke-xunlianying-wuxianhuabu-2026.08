@@ -547,7 +547,7 @@ JIMENG_DEFAULT_VIDEO_MODELS = [
     "seedance2.0mini",
 ]
 CODEX_DEFAULT_IMAGE_MODELS = ["gpt-image-2"]
-CODEX_DEFAULT_CHAT_MODELS = ["gpt-5.5"]
+CODEX_DEFAULT_CHAT_MODELS = ["codex-default"]
 GEMINI_CLI_DEFAULT_IMAGE_MODELS = ["auto"]
 GEMINI_CLI_DEFAULT_CHAT_MODELS = ["auto"]
 KIE_DEFAULTS_VERSION = 1
@@ -1195,12 +1195,17 @@ def merge_default_api_providers(providers, inject_missing=True):
         current["protocol"] = current_protocol
         current["base_url"] = ""
         default_image_models = CODEX_DEFAULT_IMAGE_MODELS if current_protocol == "codex" else GEMINI_CLI_DEFAULT_IMAGE_MODELS
-        default_chat_models = CODEX_DEFAULT_CHAT_MODELS if current_protocol == "codex" else GEMINI_CLI_DEFAULT_CHAT_MODELS
         image_models = current.get("image_models") or []
         if current_protocol == "codex":
             image_models = [item for item in image_models if str(item or "").strip().lower() != "$imagegen"]
         current["image_models"] = model_list_from_values([*image_models, *default_image_models])
-        current["chat_models"] = model_list_from_values([*(current.get("chat_models") or []), *default_chat_models])
+        saved = current.get("chat_models") or []
+        if current_protocol == "codex":
+            # Older installations injected a singleton even before the first model refresh.
+            # Resolve it at read time. Leave custom lists and the on-disk settings alone.
+            current["chat_models"] = codex_chat_choices(saved)
+        else:
+            current["chat_models"] = model_list_from_values([*saved, *GEMINI_CLI_DEFAULT_CHAT_MODELS])
         current["video_models"] = []
     preferred_ids = ["kie", TRAINING_CAMP_PROVIDER_ID, "t8", "modelscope", "runninghub", "custom-api", "autodl", "vip-gpt"]
     preferred_rank = {provider_id: index for index, provider_id in enumerate(preferred_ids)}
@@ -6066,7 +6071,7 @@ def codex_timeout(default=CODEX_DEFAULT_TIMEOUT):
 def codex_model_for_exec(model="", fallback=""):
     value = str(model or fallback or "").strip()
     low = value.lower()
-    if not value or low.startswith("$imagegen") or low.startswith("gpt-image"):
+    if not value or low == "codex-default" or low.startswith("$imagegen") or low.startswith("gpt-image"):
         return ""
     return value
 
@@ -6177,6 +6182,10 @@ def gpt_image_2_skill_auth_file():
     configured = str(codex_env_value("GPT_IMAGE_2_SKILL_AUTH_FILE") or codex_env_value("CODEX_AUTH_FILE") or "").strip()
     if configured:
         return configured
+    # Match the login used by the CLI when the user's Codex home was relocated.
+    # Do not fall back to a different account if this home is signed out.
+    if os.environ.get("CODEX_HOME"):
+        return str(Path(os.environ["CODEX_HOME"]) / "auth.json")
     project_auth = os.path.join(BASE_DIR, "API", "openai-gpt-account-auth.json")
     user_profile = os.getenv("USERPROFILE", "").strip()
     candidates = [
@@ -6220,18 +6229,43 @@ CODEX_IMAGE_PREFERRED = "gpt-image-2.6-sunburst"
 CODEX_IMAGE_MAIN_MODEL = "gpt-6.3-astra"
 
 
-def codex_image_main_model():
-    # Prefer a model advertised by this installation, without a network request.
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+@functools.lru_cache(maxsize=4)
+def _codex_listed_models(path, mtime_ns, size):
+    models = json.loads(path.read_bytes()).get("models")
+    if not isinstance(models, list):
+        return ()
+    return tuple(dict.fromkeys(
+        item["slug"] for item in models
+        if isinstance(item, dict) and item.get("visibility") == "list"
+        and isinstance(item.get("slug"), str)
+        and re.fullmatch(r"gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*", item["slug"])
+    ))
+
+
+def codex_listed_models():
+    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
     try:
-        models = json.loads((home / "models_cache.json").read_bytes()).get("models", [])
-        visible = [m["slug"] for m in models if isinstance(m, dict) and m.get("visibility") == "list"
-                   and re.fullmatch(r"gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*", str(m.get("slug", "")))]
-        if visible and CODEX_IMAGE_MAIN_MODEL not in visible:
-            return visible[0]
+        stat = path.stat()
+        return _codex_listed_models(path, stat.st_mtime_ns, stat.st_size)
     except (OSError, ValueError, AttributeError, TypeError):
-        pass
-    return CODEX_IMAGE_MAIN_MODEL
+        return ()
+
+
+def codex_chat_choices(saved=()):
+    selected = model_list_from_values(saved)
+    if selected and selected not in (["gpt-5.5"], CODEX_DEFAULT_CHAT_MODELS):
+        return selected
+    visible = codex_listed_models()
+    if visible:
+        if selected == ["gpt-5.5"] and selected[0] in visible:
+            return selected
+        return list(visible)
+    return selected or list(CODEX_DEFAULT_CHAT_MODELS)
+
+
+def codex_image_main_model():
+    visible = codex_listed_models()
+    return visible[0] if visible and CODEX_IMAGE_MAIN_MODEL not in visible else CODEX_IMAGE_MAIN_MODEL
 
 
 def codex_image_size(size):
@@ -6519,16 +6553,17 @@ async def openai_edit_reference_paths(reference_images=None):
     return await codex_reference_paths(reference_images)
 
 def codex_models_payload(raw=None):
-    all_models = [*CODEX_DEFAULT_IMAGE_MODELS, *CODEX_DEFAULT_CHAT_MODELS]
+    chat_models = codex_chat_choices()
+    all_models = [*CODEX_DEFAULT_IMAGE_MODELS, *chat_models]
     return {
         "ok": True,
         "protocol": "codex",
         "status": 200,
-        "message": "OpenAI Codex CLI 可用，模型列表来自本机 CLI 默认配置。",
+        "message": "文字模型来自本机 Codex 模型目录。没有目录时沿用 CLI 默认模型。",
         "model_count": len(all_models),
         "total": len(all_models),
         "image_models": CODEX_DEFAULT_IMAGE_MODELS,
-        "chat_models": CODEX_DEFAULT_CHAT_MODELS,
+        "chat_models": chat_models,
         "video_models": [],
         "all": all_models,
         "raw": raw or {},

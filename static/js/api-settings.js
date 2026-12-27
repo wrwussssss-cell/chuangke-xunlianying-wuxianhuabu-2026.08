@@ -92,7 +92,7 @@ const JIMENG_DEFAULT_VIDEO_MODELS = ['seedance2.0fast_vip', 'seedance2.0_vip', '
 const JIMENG_LEGACY_IMAGE_MODELS = new Set(['jimeng-image-2k', 'jimeng-image-4k']);
 const JIMENG_LEGACY_VIDEO_MODELS = new Set(['jimeng-video-720p', 'jimeng-video-1080p']);
 const CODEX_DEFAULT_IMAGE_MODELS = ['gpt-image-2'];
-const CODEX_DEFAULT_CHAT_MODELS = ['gpt-5.5'];
+const CODEX_DEFAULT_CHAT_MODELS = ['codex-default'];
 const GEMINI_CLI_DEFAULT_IMAGE_MODELS = ['auto'];
 const GEMINI_CLI_DEFAULT_CHAT_MODELS = ['auto'];
 const CLI_PROTOCOLS = new Set(['jimeng', 'codex', 'gemini-cli']);
@@ -142,7 +142,7 @@ function applyCliProtocolDefaults(item, protocol){
         item.chat_models = unique(item.chat_models || []);
     } else if(value === 'codex'){
         item.image_models = unique([...(item.image_models || []).filter(model => String(model || '').trim().toLowerCase() !== '$imagegen'), ...CODEX_DEFAULT_IMAGE_MODELS]);
-        item.chat_models = unique([...(item.chat_models || []), ...CODEX_DEFAULT_CHAT_MODELS]);
+        item.chat_models = unique(item.chat_models?.length ? item.chat_models : CODEX_DEFAULT_CHAT_MODELS);
         item.video_models = [];
     } else if(value === 'gemini-cli'){
         item.image_models = unique([...(item.image_models || []), ...GEMINI_CLI_DEFAULT_IMAGE_MODELS]);
