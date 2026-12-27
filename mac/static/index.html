@@ -2097,7 +2097,15 @@
                 sidebar.addEventListener('mouseenter', () => pauseScaleInFrames());
                 sidebar.addEventListener('mouseleave', () => pauseScaleInFrames());
             }
-            checkForUpdates();
+            const checkVisible = () => {
+                if(document.hidden || projectUpdateRunning || !document.getElementById('project-update-modal')?.hidden) return;
+                if(Date.now() - lastVersionCheck >= 60000) void checkForUpdates();
+            };
+            checkVisible();
+            window.setInterval(checkVisible, 300000);
+            window.addEventListener('online', checkVisible);
+            window.addEventListener('focus', checkVisible);
+            document.addEventListener('visibilitychange', checkVisible);
         });
 
         // sync theme when iframe loads
@@ -2812,12 +2820,36 @@
             } catch {}
         }
 
+        let lastVersionCheck = 0;
+        let versionCheckId = 0;
+        let automaticCheckPending = false;
         async function checkForUpdates(manual = false) {
+            if(projectUpdateRunning || (!manual && automaticCheckPending)) return;
+            const requestId = ++versionCheckId;
+            lastVersionCheck = Date.now();
+            if(!manual) automaticCheckPending = true;
             const isEn = window.StudioI18n?.lang?.() === 'en';
             const badge = document.getElementById('project-version-badge');
             if(manual && badge) badge.classList.add('checking');
             try {
-                const info = await fetch('/api/app-info', { cache:'no-store' }).then(r => r.json()).catch(() => ({}));
+                const info = await fetch('/api/app-info', { cache:'no-store', signal:AbortSignal.timeout(10000) }).then(r => r.ok ? r.json() : {}).catch(() => ({}));
+                if(requestId !== versionCheckId || projectUpdateRunning) return;
+                const restart = document.getElementById('canvas-restart-needed');
+                if(info.version && info.running_version) {
+                    restart.hidden = !info.restart_required;
+                    if(info.restart_required) {
+                        const running = versionLabel(info.running_version), installed = versionLabel(info.version);
+                        const pair = running + '/' + installed;
+                        if(!manual && restart.dataset.dismissed === pair) restart.hidden = true;
+                        restart.querySelector('button').onclick = () => {
+                            restart.dataset.dismissed = pair;
+                            restart.hidden = true;
+                        };
+                        restart.querySelector('span').textContent = isEn
+                            ? `Running ${running}. Files on disk: ${installed}. Finish current tasks, restart the Canvas service and refresh this page.`
+                            : `正在运行 ${running}，本机文件为 ${installed}。请等任务结束后重启画布服务，再刷新网页。`;
+                    }
+                }
                 appInfo = {...appInfo, ...info};
                 let current = String(appInfo.version || '').trim();
                 setProjectVersionBadge(appInfo.running_version || current);
@@ -2827,17 +2859,17 @@
                 let serverChecked = false;
                 // 优先走后端检测：服务端用系统代理同时检测 GitHub 和 ModelScope，避免浏览器跨域/被墙
                 try {
-                    const r = await fetch('/api/check-update', { cache:'no-store' });
+                    const r = await fetch('/api/check-update', { cache:'no-store', signal:AbortSignal.timeout(35000) });
                     if(r.ok) {
                         const d = await r.json();
                         serverChecked = true;
                         reachable = !!d.reachable;
                         if(d.current) { current = String(d.current).trim(); setProjectVersionBadge(appInfo.running_version || current); }
-                        if(d.latest?.version) best = {source:d.latest.source, version:d.latest.version, update_notes:d.latest.update_notes || d.update_notes || null};
+                        if(d.latest?.version) best = {source:d[updateSource]?.version === d.latest.version ? updateSource : d.latest.source, version:d.latest.version, update_notes:d.latest.update_notes || d.update_notes || null};
                     }
                 } catch(e) {}
                 // 兜底：旧后端无 /api/check-update 时，浏览器直接拉取双源 VERSION
-                if(!serverChecked) {
+                if(!serverChecked || !reachable) {
                     const sources = appInfo.sources || {};
                     const candidates = [
                         {source:'github', url:sources.github?.version_url || appInfo.version_url || ''},
@@ -2845,17 +2877,24 @@
                     ].filter(item => item.url);
                     for(const item of candidates) {
                         try {
-                            const remoteText = await fetch(`${item.url}${item.url.includes('?') ? '&' : '?'}t=${Date.now()}`, { cache:'no-store' }).then(r => r.ok ? r.text() : '');
+                            const remoteText = await fetch(`${item.url}${item.url.includes('?') ? '&' : '?'}t=${Date.now()}`, { cache:'no-store', signal:AbortSignal.timeout(10000) }).then(r => r.ok ? r.text() : '');
                             const remote = String(remoteText || '').trim().split(/\r?\n/)[0].trim();
-                            if(remote){ reachable = true; if(!best || compareVersions(remote, best.version) > 0) best = {source:item.source, version:remote}; }
+                            if(/^v?\d+(?:\.\d+){2,3}$/.test(remote)){ reachable = true; if(!best || compareVersions(remote, best.version) > 0) best = {source:item.source, version:remote}; }
                         } catch(e) {}
                     }
                 }
+                if(requestId !== versionCheckId || projectUpdateRunning ||
+                   (!manual && !document.getElementById('project-update-modal')?.hidden)) return;
                 const hasUpdate = !!(current && best?.version && compareVersions(best.version, current) > 0);
                 if(hasUpdate) {
-                    if(manual || best.source === 'modelscope') setUpdateSource(best.source);
+                    if(updateSource !== best.source) setUpdateSource(best.source);
                     setProjectUpdateNotes(best.update_notes || null);
                     showUpdateNotice(current, best.version);
+                } else if(current && reachable) {
+                    const entry = document.getElementById('github-entry-btn');
+                    entry?.classList.remove('update-available');
+                    if(entry) delete entry.dataset.remoteVersion;
+                    document.getElementById('update-now-btn')?.classList.remove('show');
                 }
                 if(manual) {
                     if(hasUpdate) {
@@ -2873,10 +2912,12 @@
                 // 离线包里没有网络时保持安静，不影响本地使用。
                 if(manual) alert(isEn ? 'Update check failed.' : '检测更新失败。');
             } finally {
-                if(badge) badge.classList.remove('checking');
+                if(!manual) automaticCheckPending = false;
+                if(manual && badge) badge.classList.remove('checking');
             }
         }
     </script>
+    <aside id="canvas-restart-needed" role="status" hidden style="position:fixed;top:16px;right:16px;z-index:9998;width:360px;max-width:calc(100vw - 36px);box-sizing:border-box;padding:14px 18px;border-radius:12px;background:#fff3ce;color:#653b00;box-shadow:0 4px 16px #0002;font-size:14px;line-height:1.6"><button type="button" aria-label="关闭" style="float:right;margin-left:8px;background:none;border:0;color:inherit;cursor:pointer">×</button><span></span></aside>
     <aside id="canvas-update-complete" hidden style="position:fixed;top:16px;right:16px;z-index:10000;max-width:calc(100vw - 32px);padding:12px 14px;border-radius:10px;background:#123629;color:#eafbf3;box-shadow:0 4px 16px #0003;">
         <span id="canvas-update-complete-text" role="status" aria-live="polite"></span>
         <button type="button" onclick="this.parentElement.hidden=true" aria-label="关闭更新提示" style="margin-left:12px;color:inherit;background:transparent;border:0;cursor:pointer;">×</button>
