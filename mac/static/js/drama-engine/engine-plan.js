@@ -740,7 +740,25 @@
     const ACTION_WEIGHT = 0.6;  // e8
     const PERFORMANCE_ALLOWANCE = 1;
     const EXPLICIT_SEC_RE = /(\d+(?:\.\d+)?)\s*(?:秒|s\b|["″])/iu;
-    const HOLD_SEC_RE = /沉默|静默|无声|黑场|停顿|定格/u;
+    // An interval is a position on the clip timeline. Only its length is
+    // played. A silent reaction under another person's speech is not a pause.
+    const TIME_MARKS = /(?:(\d+(?:\.\d+)?)\s*(?:秒|s\b|["″])?\s*(?:[-—–~～至到]+|→)\s*)?(\d+(?:\.\d+)?)\s*(?:秒|s\b|["″])/giu;
+    const BEFORE_HOLD = /(?:沉默|静默|无声|黑场|停顿|定格)(?:持续|保持|约|了)?\s*$/u;
+    const AFTER_HOLD = /^\s*(?:的)?(?:沉默|静默|黑场|停顿|定格|无声(?=$|[，。；、\s]))/u;
+
+    function statedTiming(text) {
+        let specified = 0, hold = 0;
+        for (const match of text.matchAll(TIME_MARKS)) {
+            const span = Number(match[2]) - Number(match[1] || 0);
+            if (!(span > 0)) continue;
+            specified = Math.max(specified, span);
+            if (BEFORE_HOLD.test(text.slice(0,match.index)) ||
+                AFTER_HOLD.test(text.slice(match.index+match[0].length))) {
+                hold = Math.max(hold, span);
+            }
+        }
+        return {specified,hold};
+    }
 
     function compactLength(text) {
         return String(text || '').replace(/[^\p{L}\p{N}]/gu, '').length;
@@ -763,11 +781,11 @@
         if (line.kind !== 'action') return { speech: 0, action: 0, over: 0 };
         const text = String(line.text || '');
         if (text.startsWith('△群聊文字：')) return { speech: 0, action: 2 / ACTION_WEIGHT, over: 0 };
-        const m = EXPLICIT_SEC_RE.exec(text);
-        if (m && HOLD_SEC_RE.test(text)) return { speech: 0, action: 0, over: 0, hold: Number(m[1]) };
+        const {specified,hold} = statedTiming(text);
+        if (hold) return { speech: 0, action: 0, over: 0, hold };
         return {
             speech: 0,
-            action: m ? Math.min(BR_MAX, Number(m[1])) : Math.min(ACTION_CAP, ACTION_BASE + compactLength(text) / ACTION_CPS),
+            action: specified ? Math.min(BR_MAX, specified) : Math.min(ACTION_CAP, ACTION_BASE + compactLength(text) / ACTION_CPS),
             over: 0,
         };
     }
@@ -882,9 +900,7 @@
                         const t = lineLoad({kind:d.voiceover ? 'voiceover' : 'dialogue',text:d.text});
                         return n+t.speech+t.over;
                     },0);
-                const visual = shot.action || '';
-                const specified = Number(EXPLICIT_SEC_RE.exec(visual)?.[1]) || 0;
-                const hold = HOLD_SEC_RE.test(visual) ? specified : 0;
+                const {specified,hold} = statedTiming(shot.action || '');
                 const duration = Math.max(silent ? ACTION_BASE * ACTION_WEIGHT : 0,independent,specified,spoken+hold);
                 rows.push({shot:i+1,spokenSeconds:round(spoken),requiredSeconds:round(duration)});
                 total += duration;

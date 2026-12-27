@@ -78,3 +78,20 @@ test('断点续审以实际分镜重新计时，仅退回造成超时的重排�
         } else assert.match(saved.storyboard.shots[0].action,/高举奖杯/);
     }
 });
+
+test('镜头起止码按区间差计时，秒数与旁边的静默表演分开，保留实际停顿',()=>{
+    const shot=(action,text='')=>({action,dialogue:text?[{text}]:[]});
+    const line='欢迎大家';
+    const lines=parse('齐悦：'+line+'。');
+    const shots=[shot('0—1.25秒，灯亮。'),shot('1.25s–2.50s，切观众席。'),
+        shot('2.50 至 4.50 秒，观众无声点头。',line),shot('4.50秒-6秒，拉远。')];
+    const timing=plan.shotTiming(lines,shots,6);
+    assert.equal(timing.aligned,true);
+    assert.deepEqual(Array.from(timing.shots,s=>s.requiredSeconds),[1.25,1.25,2,1.5]);
+    assert.equal(timing.requiredSeconds,6);
+    assert.equal(timing.overBudget,false);
+    assert.equal(plan.shotTiming(lines,[shot('近景 2 秒，观众无声点头。',line)],2).requiredSeconds,2);
+    assert.equal(plan.shotTiming(lines,[shot('近景 1—3秒，停顿1.5秒后开口。',line)],2).requiredSeconds,2.43);
+    assert.equal(plan.shotTiming(lines,[shot('1秒的静默。',line)],1).overBudget,true);
+    assert.equal(plan.shotTiming(parse('△黑场 8.5—10秒。'),[shot('黑场。')],2).requiredSeconds,1.5);
+});

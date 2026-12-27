@@ -879,7 +879,7 @@ test('批处理里新增或改过的段落按当前原文和时长单独规划�
 });
 
 test('同景连续段复核沿用实际场头，时段分歧可见，换景与多场不强行套用',async()=>{
-    for (const mode of ['same','different','multiple','synonym']){
+    for (const mode of ['same','different','multiple','synonym','paired','orphan','otherSet','deleted','stillInMemory']){
         const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
         const seen=[];
         const ctx=setup(async(system,msg)=>{
@@ -893,11 +893,20 @@ test('同景连续段复核沿用实际场头，时段分歧可见，换景与�
             return wrap(board(shot('阿宁抬头看画')));
         },[]);
         ctx.episode.segments[0]={id:'prev',sceneId:mode==='different'?'else':'room',source:'1-2、展厅 下午 内\n△两个人走进来。'};
+        if (['paired','orphan','otherSet','deleted','stillInMemory'].includes(mode)){
+            const origin=ctx.episode.segments[0];
+            if(mode!=='orphan')origin.boundaryAfter='flashback_in';
+            if(mode==='otherSet')origin.sceneId='other';
+            ctx.episode.segments.splice(1,0,
+                {id:'memory',sceneId:'else',deletedAt:mode==='deleted'?1:undefined,source:'1-3、旧教室 清晨 内'},
+                {id:'memory2',sceneId:'else',source:'△窗帘飘动。',boundaryAfter:mode==='stillInMemory'?'continuous':'flashback_out'},
+                {id:'return',sceneId:'room',source:'△她站起身。'});
+        }
         ctx.segment.source=(mode==='multiple'?'1-3、办公室 上午 内\n△她起身。\n1-4、展厅 下午 内\n':'')+'△阿宁抬头看画。';
         const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        const expected=['different','multiple'].includes(mode)?undefined:'1-2、展厅 下午 内';
+        const expected=['same','synonym','paired'].includes(mode)?'1-2、展厅 下午 内':undefined;
         assert.deepEqual(seen,[expected,expected,expected]);
-        assert.equal(result.questions.some(q=>q.includes('交接时段')),mode==='same');
+        assert.equal(result.questions.some(q=>q.includes('交接时段')),mode==='same'||mode==='paired');
         assert.equal(result.cameraReviewStatus,'reviewed');
     }
 });
@@ -1003,5 +1012,35 @@ test('规划与复核都能辨认未挂图的在场物件和已离开角色，�
         assert.equal(info.assets.out,undefined);
         assert.deepEqual(info.pictureAssetIds,[]);
         assert.deepEqual(info.presence.presentPropIds,['case']);
+    }
+});
+
+test('手动跳段只读取待审邻段的剧本，不把临时镜头、末帧或轴线交给下一段',async()=>{
+    const e=createEngineSandbox();
+    let data;
+    const ctx=setup(async(_,msg)=>{
+        data=userDoc(msg);
+        return wrap(board(shot('小晴推门'),shot('小晴停下')));
+    },[]);
+    const temp={cameraReviewPending:{},sceneId:'room',prompt:'[Shot 1]\n待审文字',
+        storyboardData:{sceneAxis:'待审轴线',endState:'待审末帧',shots:[{sceneId:'room',action:'待审动作',visibleCharacterIds:['lead']}]}};
+    for(const i of [0,2])Object.assign(ctx.episode.segments[i],temp);
+    await e.videoPrompt.composeSegmentVideoPrompt(ctx);
+    const n=data.neighbours.now;
+    assert.equal(n.previous.sourceTail,'门开了。');
+    assert.equal(n.next.sourceHead,'她们离开。');
+    assert.doesNotMatch(JSON.stringify(n),/待审/u);
+});
+
+test('同场连续镜头明确交换两位人物的画面方向才提示核对。保留反打、换位和局部特写',async()=>{
+    const first='小晴站在画面左侧，阿宁坐在画面右侧';
+    const second='小晴在画面右侧，阿宁在画面左侧';
+    for (const [other,warn] of [[second,true],['反打，'+second,false],['两人换位，'+second,false],
+        ['阿宁在画面左侧，视线落在画面右侧',false],['小晴看向画面右边，阿宁举起左手',false],[first,false]]) {
+        const e=createEngineSandbox();
+        const ctx=setup(async()=>wrap(board(shot(first),shot(other))),[]);
+        const result=await e.videoPrompt.composeSegmentVideoPrompt(ctx);
+        assert.equal(result.questions.some(q=>q.includes('画面左右互换')),warn,other);
+        assert.ok(result.prompt.includes(other));
     }
 });

@@ -1347,7 +1347,8 @@
         const episodes=(project?.episodes || []).filter(e=>!e.archived && !e.deletedAt);
         const preceding=episodes[episodes.findIndex(e=>e===episode || (episode?.id && e.id===episode.id))-1];
         const adjacent=index===0 && preceding?.segments?.findLast(s=>!s.archived && !s.deletedAt);
-        if (adjacent && !adjacent.cameraPending && !adjacent.cameraReviewPending &&
+        const pending=s=>s?.cameraPending || s?.cameraReviewPending;
+        if (adjacent && !pending(adjacent) &&
                 (adjacent.prompt?.trim() || adjacent.storyboardData?.shots?.length || adjacent.storyboard?.shots?.length ||
                     adjacent.endState || adjacent.cameraHandoff?.endState || adjacent.cameraHandoff?.shots?.length)) {
             ordered.unshift(adjacent);
@@ -1375,9 +1376,10 @@
             return {sceneId,lastShot,endState,...(lastTogether && {lastTogether}),
                 ...(handoff && {handoff})};
         };
-        const tail = prev && state(prev);
-        const saved=prev && (prev.storyboardData || prev.cameraHandoff || prev.storyboard);
-        const manual=(!saved?.shots?.length || saved===prev?.cameraHandoff) &&
+        // An unfinished neighbouring edit supplies script context only.
+        const tail = prev && !pending(prev) ? state(prev) : {};
+        const saved=prev && !pending(prev) && (prev.storyboardData || prev.cameraHandoff || prev.storyboard);
+        const manual=!pending(prev) && (!saved?.shots?.length || saved===prev?.cameraHandoff) &&
             stripFixedTail(prev?.prompt).split(/^\[Shot\s+\d+\]\s*/gmu).slice(1);
         const sequence=manual?.length ? manual.map(action=>visualAction({
             action:action.split(/^\s*<Subject\s*\d+>\s*\(S\d+\)\s*says/mu)[0],
@@ -1391,7 +1393,7 @@
             sourceTail:tail.lastShot || tail.endState ? lines(prev).slice(-3).join('\n').slice(-200) : tailLines(lines(prev)),
             ...tail,
         } : null;
-        const opening=next?.storyboardData || next?.storyboard;
+        const opening=!pending(next) && (next?.storyboardData || next?.storyboard);
         const pair = {previous,next:next ? {title:next.title || '',sourceHead:lines(next).slice(0,3).join('\n').slice(0,200),
             sceneId:opening?.shots?.[0]?.sceneId || opening?.sceneId || next.sceneId,
             ...(segment.boundaryAfter && {boundaryBefore:segment.boundaryAfter}),
@@ -1402,7 +1404,7 @@
             const picture=s.promptPictures?.find(r=>(r.asset || r.id)===id);
             return !picture || !current.has(id) || (picture.version || '')===(current.get(id).version || '');
         };
-        const compatible = s=>s.sceneId===segment.sceneId && samePicture(s,segment.sceneId);
+        const compatible = s=>!pending(s) && s.sceneId===segment.sceneId && samePicture(s,segment.sceneId);
         // A fixed set can outlive many reverse shots. Keep only the axis, not a
         // first-appearance cast list, nor an earlier version of a replaced set.
         if (index>0 && scene) {
@@ -1839,7 +1841,7 @@
     }
 
     // Check explicit continuity facts only. Shot composition belongs to the director.
-    function continuityChecks(segment,board,neighbours) {
+    function continuityChecks(segment,board,neighbours,references) {
         const notes = [];
         const actions = board.shots.map(visualAction).join('\n');
         try {
@@ -1852,8 +1854,22 @@
             const count = actions.match(new RegExp('[零一二三四五六七八九十百千万两\\d]+[小大]?[个张块件枚包瓶袋颗粒份箱]'+item,'u'));
             if (count && !actions.includes(phrase)) notes.push('原文为「'+phrase+'」，镜头写成「'+count[0]+'」。请核对数量与计量单位。');
         }
+        // Compare stated screen positions only. Across shots require a pair
+        // to swap sides: a crop, gaze or hand direction alone proves nothing.
+        const cast=references.filter(r=>isCharacterRef(r) && !r.voiceOnlyInSegment);
+        const reset=/反打|反向|换轴|越轴拍摄|绕到另一侧|环绕|换位|交错而过|横穿画面|转到另一侧/u;
+        const positions=text=>{
+            const sides=new Map();
+            for (const [,label,side] of String(text || '').matchAll(/([\p{L}\d]{1,20}?)(?:仍然|仍|保持)?(?:站|坐|靠|位|停|蹲|跪)?[在于]画面([左右])/gu)) {
+                const people=cast.filter(r=>speakerNames(r).some(name=>label.endsWith(name)));
+                if (people.length!==1) continue;
+                const id=people[0].id;
+                sides.set(id,sides.has(id) && sides.get(id)!==side ? null : side);
+            }
+            return sides;
+        };
         const axis = neighbours?.sceneAnchor;
-        if (axis && !/反打|反向|换轴|越轴拍摄|绕到另一侧/u.test(board.blocking)) {
+        if (axis && !reset.test(board.blocking)) {
             const layout = board.sceneAxis || board.blocking;
             for (const [,name,side] of axis.matchAll(/(?:^|[，；。、])(?:保持|固定|仍以)?([\p{Script=Han}]{2,10}?)(?:[与和][\p{Script=Han}]{1,10})?(?:位于|在)画面([左右])/gu)) {
                 const opposite = side==='左'?'右':'左';
@@ -1861,6 +1877,19 @@
                     notes.push('同景主机位中「'+name+'」原在画面'+side+'侧，本段在'+opposite+'侧。请核对机位和轴线。');
                 }
             }
+        }
+        let previous;
+        for (const [i,shot] of board.shots.entries()) {
+            const scene=shot.sceneId || board.sceneId, action=visualAction(shot);
+            if (reset.test(action)) { previous=null; continue; }
+            const current=positions(action);
+            if (scene && scene===previous?.scene && current.size>=2) {
+                const swapped=cast.filter(({id})=>current.get(id) && previous.sides.get(id) &&
+                    current.get(id)!==previous.sides.get(id));
+                if (new Set(swapped.map(p=>current.get(p.id))).size===2)
+                    notes.push('第 '+i+'、'+(i+1)+' 镜「'+swapped.map(p=>p.name).join('、')+'」画面左右互换，请核对走位或机位过渡。');
+            }
+            previous={scene,sides:current};
         }
         return [...new Set(notes)];
     }
@@ -1911,7 +1940,7 @@
         errors.push(...check.errors);
         if (errors.length) invalid(errors.join('；'));
         const review = reviewExtraShots(segment,references,compiled,lines,storyboard,projectAssets,ctx.instruction);
-        const checks = continuityChecks(segment,storyboard,neighboursOf(ctx.episode,segment,references,project));
+        const checks = continuityChecks(segment,storyboard,neighboursOf(ctx.episode,segment,references,project),references);
         // An approved transition must reach the shots, not just the cast list.
         const visibleShots=storyboard.shots.filter(s=>Array.isArray(s.visibleCharacterIds));
         if (visibleShots.length===storyboard.shots.length && segment.visualPlan?.looks?.length) {
@@ -2005,9 +2034,19 @@
         if (headings.length) return headings.length===1 && lines[0]===headings[0] ? headings[0].headingInfo : null;
         const index=episode?.segments?.findIndex(s=>s.id===segment.id);
         if (!(index>0 && segment.sceneId)) return;
+        // Skip only explicitly paired inserts. The origin must be the same
+        // set, and we never infer a return across an unpaired transition.
+        let depth=0;
         for (let i=index-1;i>=0;i--) {
             const prev=episode.segments[i];
-            if (prev.archived || prev.deletedAt || prev.sceneId!==segment.sceneId) return;
+            if (prev.archived || prev.deletedAt) return;
+            if (prev.boundaryAfter==='flashback_out') depth++;
+            if (prev.boundaryAfter==='flashback_in') {
+                if (!depth) return;
+                depth--;
+            }
+            if (depth) continue;
+            if (prev.sceneId!==segment.sceneId) return;
             for (const line of String(prev.source || '').split(/\r?\n/u).reverse()) {
                 const heading=engine.script?.parseSceneHeading?.(line);
                 if (heading) return heading;
