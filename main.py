@@ -2427,6 +2427,7 @@ def check_update():
 UPDATE_DRAMA_RUNTIME_FILES = {
     "drama_integration.py",
     "tela_runner.py",
+    "tela_native_worker.py",
     "colab_tela_runner.py",
     "一键下沉-智能体1工作区/drama_base.py",
     "一键下沉-智能体3工作区/auto_core.py",
@@ -17050,6 +17051,7 @@ async def get_canvas_image_task(task_id: str):
 
 def _run_canvas_comfy_generation(task_id: str, payload: GenerateRequest):
     with LOCAL_GPU_GENERATION_LOCK:
+        _release_idle_tela()
         with CANVAS_TASK_LOCK:
             if task_id in CANVAS_TASKS:
                 CANVAS_TASKS[task_id]["status"] = "running"
@@ -18327,6 +18329,31 @@ async def generate_t8_video(payload, provider):
 
 _TELA_RUNNER = None
 _TELA_RUNNER_LOCK = Lock()
+
+
+def _release_idle_tela(batch_id=None):
+    # Do not create a runner, probe other providers or touch external processes.
+    runner = _TELA_RUNNER
+    if runner is None:
+        return False
+    try:
+        return runner.release_batch(batch_id)
+    except Exception as exc:
+        raise HTTPException(409, "未确认 Tela 已退出，已阻止切换本地模型。") from exc
+
+
+@app.post("/api/tela/release-batch")
+def release_tela_batch(payload: Dict[str, Any]):
+    scope = str(payload.get("batch_id") or "")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{8,80}", scope):
+        raise HTTPException(400, "Tela 分集批次号无效。")
+    return {"ok": True, "released": _release_idle_tela(scope)}
+
+
+@app.on_event("shutdown")
+def close_idle_tela():
+    _release_idle_tela()
+
 
 def get_tela_runner():
     global _TELA_RUNNER
@@ -22660,6 +22687,7 @@ async def ms_generate(req: MsGenerateRequest):
 @app.post("/api/generate")
 def generate(req: GenerateRequest):
     with LOCAL_GPU_GENERATION_LOCK:
+        _release_idle_tela()
         return _generate_comfy(req)
 
 

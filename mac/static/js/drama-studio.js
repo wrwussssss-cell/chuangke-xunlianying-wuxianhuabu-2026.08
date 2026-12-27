@@ -560,6 +560,20 @@ function chooseEpisode(id){
     segmentFilter = 'all';
     rememberEpisode();
 }
+// 浏览只切换预览位置。制作范围、回填目标和采用版本由原任务保留。
+function browseEpisode(id){
+    if((busy && !autoWorking) || !project.episodes.some(ep=>ep.id === id)) return false;
+    if(autoWorking) autoUserBrowsing = true;
+    if(activeEpisode !== id) chooseEpisode(id);
+    return true;
+}
+function refreshBrowseControls(){
+    const locked = busy && !autoWorking;
+    $('episode').disabled = locked || !selectedEpisode();
+    for(const id of ['assetScope','stripView','wallView']) $(id).disabled = locked;
+    // 更改此选项会写回采用版本，播放当前版本无需解锁它。
+    $('movieVersions').disabled = busy;
+}
 function planReady(){
     return !project.planStale && project.totalParts > 0 && project.nextPart === project.totalParts &&
         project.episodes.length > 0 && project.episodes.every(episode => episode.segments.length);
@@ -702,6 +716,7 @@ function open(next, section = stage){
     show(section);
 }
 function show(next){
+    if(stage === 'segments' && next !== stage) $('movie').pause();
     stage = next;
     document.body.dataset.studioStage = next;
     $(next === 'segments' ? 'segmentEpisodeSelect' : 'assetEpisodeSelect').append($('episodeField'));
@@ -873,7 +888,7 @@ function refreshActions(){
     $('deleteSegment').disabled = !editable;
     $('segmentRoute').disabled = busy;
     $('captureFrame').disabled = busy || !outputFrameReady();
-    for(const id of ['openAuto','openDelivery','removedSegments','clearSelection','stripView','wallView']) $(id).disabled = busy;
+    for(const id of ['openAuto','openDelivery','removedSegments','clearSelection']) $(id).disabled = busy;
     $('produceEpisode').disabled = !canEditSegment || !episode?.segments.some(item => !videoWorkFor(item) && (item.task || videoNeedsWork(item)));
     set('generateVideo',videoWork ? '本段任务进行中' : inFlight ? '查看生成进度' : '生成视频');
     const output = segment && adoptedOutput(segment);
@@ -888,10 +903,10 @@ function refreshActions(){
     $('holdFinalFrame').disabled = !editable;
     $('finalFrameField').hidden = !$('holdFinalFrame').checked;
     $('finalFrameDescription').readOnly = !editable;
-    for(const id of ['planner','videoPromptPlanner','refreshPromptModels','autoPlannerSelect','autoVideoPromptPlanner','inputKind','novelSplit','style','ratio','episode','assetScope']){
+    for(const id of ['planner','videoPromptPlanner','refreshPromptModels','autoPlannerSelect','autoVideoPromptPlanner','inputKind','novelSplit','style','ratio']){
         if($(id)) $(id).disabled = busy;
     }
-    $('episode').disabled ||= !episode;
+    refreshBrowseControls();
     for(const control of $('references').querySelectorAll('button,select')) control.disabled = !canManageRefs || control.dataset.boundary === '1';
 }
 async function run(action){
@@ -913,8 +928,7 @@ function renderPlan(){
         const outline = project.generatedOutline?.[index];
         const source = outline?.source || item.segments.map(seg=>seg.source).join('\n');
         const row = button('',()=>{
-            if(busy) return;
-            if(activeEpisode !== item.id) chooseEpisode(item.id);
+            if(!browseEpisode(item.id)) return;
             scriptView = 'episode';
             renderPlan(); refreshActions();
             $('scriptEpisodeList').children[index]?.focus({preventScroll:true});
@@ -1004,7 +1018,7 @@ function renderPlan(){
             const splitActions = node('div',null,'actions');
             if(scriptApproved(episode)){
                 const openEpisode = button(assetsApproved(episode) ? '打开本集段落' : '准备本集资产',() => {
-                    if(!busy){ chooseEpisode(episode.id); show(assetsApproved(episode) ? 'segments' : 'assets'); }
+                    if(browseEpisode(episode.id)) show(assetsApproved(episode) ? 'segments' : 'assets');
                 });
                 openEpisode.classList.add('episode-next');
                 splitActions.append(openEpisode);
@@ -4042,10 +4056,20 @@ function promptChanged(segment){
 function promptStyleNeedsRewrite(segment){
     return Boolean(segment?.prompt && segment.promptStyle && segment.promptStyle !== project.style);
 }
+function sameVideoEditorPrompt(a,b){
+    if(a === b) return true;
+    // Old drafts can retain the previous standard footer even though the editor
+    // and submission already use the new one. Compare only these two exact tails.
+    if(!legacyVideoProhibitions || !legacyVideoDeclaration || !videoPromptTail) return false;
+    const oldTail = ['【禁止项】',legacyVideoProhibitions,'【强制声明】',legacyVideoDeclaration].join('\n\n');
+    const normalize = text=>typeof text === 'string' && text.endsWith(oldTail)
+        ? text.slice(0,-oldTail.length)+videoPromptTail : text;
+    return normalize(a) === normalize(b);
+}
 function outputChanged(segment,output = adoptedOutput(segment)){
     if(!output) return false;
     const editorPrompt = output.snapshot?.editorPrompt ?? output.prompt;
-    if(output.legacyChanged || (typeof editorPrompt === 'string' && editorPrompt !== segment.prompt)) return true;
+    if(output.legacyChanged || (typeof editorPrompt === 'string' && !sameVideoEditorPrompt(editorPrompt,segment.prompt))) return true;
     if(output.snapshot?.editorPrompt && pictureKey(output.snapshot.references || []) !== pictureKey(videoReferences(segment,false))) return true;
     return Boolean(output.snapshot?.basis && !basisMatchesSegment(output.snapshot.basis,segment));
 }
@@ -6558,6 +6582,11 @@ async function submit(kind, prompt, options){
     const production = await publishProduction(options.projectSnapshot);
     const isTela = kind === 'video' && isTelaVideoRoute(mapping);
     const isColabTela = kind === 'video' && isColabTelaVideoRoute(mapping);
+    const telaBatch = isTela && !isColabTela ? options.telaBatch : null;
+    if(telaBatch && (telaBatch.activity !== autoActivity || telaBatch.projectId !== project.id ||
+        telaBatch.projectId !== options.projectSnapshot?.id || telaBatch.episodeId !== options.episodeId)){
+        throw new Error('制作项目或分集已变更，未提交本段 Tela 视频。');
+    }
     const providerKind = (isTela || isColabTela) ? 'api' : (mapping.providerKind || 'comfyui');
     if(providerKind === 'comfyui' && !comfyConnectionState?.connected) await checkComfyAutoConnect('',true);
     const route = isColabTela
@@ -6591,6 +6620,9 @@ async function submit(kind, prompt, options){
         params.height = size.height;
         params.audio = telaOptions.audio !== 'none';
         params.telaOptions = {...telaOptions,megapixels:mp,size_tier:'custom',custom_size:size.renderSize,export_size:size.exportSize};
+        // 复用范围只随本次订单提交，不写回线路配置、提示词依据或成片快照。
+        delete params.telaOptions.batch_id;
+        if(telaBatch) params.telaOptions.batch_id = telaBatch.id;
     }
     const submittedRefs = isTela && isTelaFl2vaRoute(mapping) ? [] : options.refs;
     const idempotencyKey = options.idempotencyKey || uid();
@@ -6613,6 +6645,12 @@ async function submit(kind, prompt, options){
         if(!job) throw error;
     }
     if(!job?.jobId) throw new Error('生成服务没有返回任务编号。');
+    // 同一幂等号可能在查单与提交之间收到旧回执，沿用原任务，不接管它的批次。
+    const acceptedOptions = job.inputSnapshot?.params?.telaOptions || job.params?.telaOptions;
+    if(telaBatch && !telaBatch.submitted && (!acceptedOptions || acceptedOptions.batch_id === telaBatch.id)){
+        telaBatch.submitted = true;
+        addAutoLog(telaBatch.activity,telaBatch.label+' · Tela 已接收首个新任务，同集兼容的段落可复用模型');
+    }
     if(kind === 'video') return videoTaskFromJob(job,options.snapshot,seed);
     return {id:job.jobId,unified:true,seed:job.params?.seed ?? seed};
 }
@@ -7146,6 +7184,7 @@ async function startSegmentVideo(work,segment){
     try {
         return await submit('video',prompt,{
             seconds:snapshot.seconds,ratio:snapshot.ratio,refs,episodeId:work.episodeId,idempotencyKey:requestKey,snapshot,mapping,projectSnapshot,
+            telaBatch:work.telaBatch,
             target:{kind:'segment',targetId:work.segmentId,label:segment.title},
         });
     } catch(error){
@@ -7207,8 +7246,11 @@ async function executeVideoWork(work,segment,retriedExpired = false){
         if(videoWorkVisible(work) && activeSegment === work.segmentId) message('视频已回填到当前段落。');
     }
 }
-function generateVideo(targetSeg = null,targetEpId = '',{direct = false} = {}){
+function generateVideo(targetSeg = null,targetEpId = '',{direct = false,telaBatch = null} = {}){
     const episodeId = targetEpId || activeEpisode;
+    if(telaBatch && (telaBatch.activity !== autoActivity || telaBatch.projectId !== project.id || telaBatch.episodeId !== episodeId)){
+        return Promise.reject(new Error('制作项目或分集已变更，未提交本段 Tela 视频。'));
+    }
     const episode = project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
     const segment = targetSeg ? (episode?.segments.find(item=>item.id === targetSeg.id) || targetSeg) : selectedSegment();
     if(!segment) return Promise.reject(new Error('请先选择视频段落。'));
@@ -7221,7 +7263,7 @@ function generateVideo(targetSeg = null,targetEpId = '',{direct = false} = {}){
     }
     const work = {projectId:project.id,episodeId,segmentId:segment.id,started:Date.now(),
         allowDraftSave:!targetSeg && !autoWorking && promptEditing === segment.id,
-        direct:Boolean(direct),
+        direct:Boolean(direct),telaBatch,
         provider,requestKey:segment.requestKey || '',taskId:segment.task?.id || '',phase:segment.task || segment.requestKey ? 'checking' : 'submitting'};
     videoWorks.set(key,work);
     work.promise = executeVideoWork(work,segment).finally(()=>{
@@ -7314,7 +7356,7 @@ async function* readyVideoQueue(queue,autoEp,flow){
         else await flow.wait();
     }
 }
-async function runPipelinedVideos(queue,{episodeId,label,progress = null,onLocation = null,useAutoActivity = false,flow = null} = {}){
+async function runPipelinedVideos(queue,{episodeId,label,progress = null,onLocation = null,useAutoActivity = false,flow = null,telaBatch = null} = {}){
     const autoEp = ()=>{
         const episode = project.episodes.find(item=>item.id === episodeId);
         if(!episode) throw new Error('制作中的分集已变化，请重新选择。');
@@ -7423,7 +7465,7 @@ async function runPipelinedVideos(queue,{episodeId,label,progress = null,onLocat
                 const invoke = ()=>{
                     const prevActive = activeSegment;
                     if(!autoUserBrowsing) activeSegment = item.id;
-                    try { return generateVideo(latest(item.id),ep.id); }
+                    try { return generateVideo(latest(item.id),ep.id,{telaBatch}); }
                     finally { if(!autoUserBrowsing) activeSegment = prevActive; }
                 };
                 if(!useAutoActivity) return invoke();
@@ -7525,6 +7567,7 @@ async function batch(kind){
     } finally { $('pauseBatch').hidden = true; }
 }
 function changeSegmentView(mode){
+    if(busy && !autoWorking) return;
     if(!autoWorking && segmentDirty() && !confirm('切换视图前要放弃未保存的编辑吗？')) return;
     if(autoWorking) autoUserBrowsing = true;
     if(mode === 'wall') $('movie').pause();
@@ -7836,6 +7879,7 @@ function resumeFullAuto(onlyCurrent = false){
 }
 function renderFullAutoStatus(){
     const record = project.autoProduction;
+    refreshBrowseControls();
     const outdated = fullAutoScopeOutdated(record);
     $('autoProductionBar').hidden = !record || record.status === 'stopped';
     const pauseCoolingDown = autoWorking && Date.now() - autoStartedAt < 1500;
@@ -7863,7 +7907,7 @@ function renderFullAutoStatus(){
         set('autoReadOnlyNotice',autoWorking
             ? (pauseBatch
                 ? '正在等待当前进行中的步骤收尾后暂停；暂停后即可修改图片、提示词或删除重做，再一键从暂停处继续。'
-                : '全自动运行中（只读浏览模式）：可自由切换「剧本 / 资产 / 段落」放大查看图片、阅读提示词与播放已生成视频；运行期间暂不支持编辑、换图、删改或手动提交，发现问题请点右侧「当前步骤后暂停」，修改后再从暂停处继续。')
+                : '全自动运行中（只读浏览模式）。在「段落」左上角切换分集，选「已生成」即可播放。切换分集不影响制作进度。编辑、换图或手动提交前，请先点「当前步骤后暂停」。')
             : '');
     }
     $('inspectFullAuto').hidden = outdated || record?.status !== 'failed';
@@ -7924,6 +7968,12 @@ function fullAutoEpisodes(episodeIds){
 function fullAutoNeedsPlan(episodeIds = []){
     return project.planStale || draftChanged(false) || project.awaitingEpisodeOutline || !project.episodes.length ||
         fullAutoEpisodes(episodeIds).some(episode=>!scriptApproved(episode) && !episodeComplete(episode));
+}
+function resolvedPromptFailure(item){
+    if(item.phase !== 'prompt' || !item.currentSegmentId) return false;
+    const ep = project.episodes.find(e=>e.id === item.currentEpisodeId);
+    const seg = ep?.segments.find(s=>s.id === item.currentSegmentId);
+    return Boolean(seg && !promptWorkPending(seg));
 }
 function fullAutoNeedsVideo(segment){
     return segment.task || segment.requestKey || !localMedia(adoptedOutput(segment)?.url) || videoNeedsWork(segment);
@@ -8266,7 +8316,8 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
     autoStartedAt = Date.now();
     autoUserBrowsing = false;
     setTimeout(()=>{ if(autoWorking) renderFullAutoStatus(); },1550);
-    let failures = [...(previous?.failures || [])];
+    // 已保存且审完的提示词不再是待处理错误，视频另行排队，保留原始日志。
+    let failures = (previous?.failures || []).filter(item=>!resolvedPromptFailure(item));
     autoSetup = false;
     const activity = autoActivity = {
         started:Date.now(),elapsedMs:previous?.elapsedMs || 0,
@@ -8276,7 +8327,9 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
     };
     addAutoLog(activity,(single ? '已确认仅继续' : previous ? '从保存点继续制作 · ' : '开始全自动 · ')+autoScopeLabel(episodeIds));
     let processingEpisodeId = '';
-    const context = (detail,phase)=>({detail,phase,stage,currentEpisodeId:processingEpisodeId || activeEpisode,
+    // 保存点跟随制作步骤，不使用正在回看的页面作为错误定位。
+    const stageByPhase = {split:'script',script:'script',assets:'assets',image:'assets',prompt:'segments',video:'segments'};
+    const context = (detail,phase)=>({detail,phase,stage:stageByPhase[phase] || stage,currentEpisodeId:processingEpisodeId || activeEpisode,
         currentSegmentId:autoUserBrowsing ? '' : activeSegment,
         currentAssetId:!autoUserBrowsing && stage === 'assets' ? activeAsset : ''});
     let current = context('准备制作');
@@ -8476,7 +8529,7 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                     const seg = latestEpisode.segments.find(s=>s.id === item.currentSegmentId);
                     if(!seg) return true;
                     if(item.phase === 'assets') return !segmentAssetRecognitionNeeded(seg);
-                    return promptsOnly ? !promptWorkPending(seg) : !fullAutoNeedsVideo(seg);
+                    return (promptsOnly || item.phase === 'prompt') ? !promptWorkPending(seg) : !fullAutoNeedsVideo(seg);
                 }
                 if(item.currentAssetId){
                     const ast = project.assets.find(a=>a.id === item.currentAssetId);
@@ -8653,6 +8706,29 @@ function healWipedPromptsFromAdoptedOutput(episode){
     return true;
 }
 async function runFullAutoVideos(episodeId,label,progress,flow = null){
+    // 每集每次续跑独立分配，回看其他集或只轮询旧任务都不会改变复用范围。
+    const telaBatch = autoWorking && autoActivity && isTelaVideoRoute()
+        ? {id:uid(),projectId:project.id,episodeId,activity:autoActivity,label,submitted:false} : null;
+    const issues = [];
+    try {
+        issues.push(...await runEpisodeVideoQueue(episodeId,label,progress,flow,telaBatch));
+    } finally {
+        if(telaBatch?.submitted){
+            try {
+                const result = await api('/api/tela/release-batch',post({batch_id:telaBatch.id}));
+                if(!result?.ok || typeof result.released !== 'boolean') throw new Error('释放回执无效');
+                addAutoLog(telaBatch.activity,label+(result.released ? ' · 已释放本集 Tela 模型' : ' · 本集没有驻留的 Tela 模型'));
+            } catch(error){
+                const detail = label+' · 未能确认本集 Tela 模型已释放';
+                addAutoLog(telaBatch.activity,detail);
+                issues.push({error:new Error(detail+'。'+error.message),location:{
+                    detail,stage:'segments',phase:'video',currentEpisodeId:episodeId,currentSegmentId:'',currentAssetId:''}});
+            }
+        }
+    }
+    return issues;
+}
+async function runEpisodeVideoQueue(episodeId,label,progress,flow,telaBatch){
     const autoEp = ()=>project.episodes.find(item=>item.id === episodeId);
     if(!autoEp()) throw new Error('制作中的分集已变化，请重新选择。');
     healWipedPromptsFromAdoptedOutput(autoEp());
@@ -8668,7 +8744,7 @@ async function runFullAutoVideos(episodeId,label,progress,flow = null){
     flow ??= {done:true,scope:new Set(queue.map(item=>item.id))};
     const recovering = new Set(queue.filter(seg=>seg.task || seg.requestKey).map(seg=>seg.id));
     const result = await runPipelinedVideos(queue,{
-        episodeId:episode.id,label,progress,useAutoActivity:true,flow,
+        episodeId:episode.id,label,progress,useAutoActivity:true,flow,telaBatch,
         onLocation:(id,loc)=>locations.set(id,loc),
     });
     const rejected = new Set(result.failures.map(({item})=>item.id));
@@ -8682,7 +8758,7 @@ async function runFullAutoVideos(episodeId,label,progress,flow = null){
         const deferred = queue.filter(item=>retryIds.has(item.id) || (!locations.has(item.id) &&
             !rejected.has(item.id) && segmentAssetsReady(autoEp(),latest(item.id)) && fullAutoNeedsVideo(latest(item.id))));
         const retry = await runPipelinedVideos(deferred,{
-            episodeId:episode.id,label,progress,useAutoActivity:true,flow,
+            episodeId:episode.id,label,progress,useAutoActivity:true,flow,telaBatch,
             onLocation:(id,loc)=>locations.set(id,loc),
         });
         result.failures.push(...retry.failures);
@@ -9123,8 +9199,9 @@ function openProductionTasks(){
         row.append(node('span',episode.title+' · '+segment.title+' · '+state+
             (segment.task?.id || output?.jobId ? ' · '+(segment.task?.id || output.jobId) : '')));
         if(segment.lastError) row.append(node('small',segment.lastError));
-        if(!busy) row.append(dialogAction('打开段落',()=>{
-            chooseEpisode(episode.id); activeSegment=segment.id; segmentFilter='all'; segmentView='strip'; promptEditing='';
+        if(!busy || autoWorking) row.append(dialogAction('打开段落',()=>{
+            if(!browseEpisode(episode.id)) return;
+            activeSegment=segment.id; segmentFilter='all'; segmentView='strip'; promptEditing='';
             $('segmentActions').close(); show('segments');
         }));
         body.append(row);
@@ -10390,7 +10467,11 @@ function wire(){
     $('episode').addEventListener('change',()=>{
         if(busy && !autoWorking){ $('episode').value = activeEpisode; return; }
         const id = value('episode');
-        if(autoWorking){ autoUserBrowsing = true; chooseEpisode(id); show(stage); return; }
+        if(autoWorking){
+            if(browseEpisode(id)) show(stage);
+            else $('episode').value = activeEpisode;
+            return;
+        }
         if((stage === 'segments' && segmentDirty() || stage === 'assets' && assetDirty()) &&
             !confirm('切换分集前要放弃未保存的编辑吗？')){ $('episode').value = activeEpisode; return; }
         chooseEpisode(id); show(stage);
@@ -10421,6 +10502,7 @@ function wire(){
     $('removedSegments').addEventListener('click',openRemovedSegments);
     $('segmentRoute').addEventListener('click',()=>{ $('workflowKind').value = 'video'; openConfig(); });
     $('captureFrame').addEventListener('click',()=>run(captureSegmentFrame));
+    $('movie').addEventListener('play',()=>{ if(autoWorking) autoUserBrowsing = true; });
     for(const event of ['loadeddata','seeked','seeking','emptied','error']){
         $('movie').addEventListener(event,()=>{ $('captureFrame').disabled = busy || !outputFrameReady(); });
     }

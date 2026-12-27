@@ -700,6 +700,128 @@ def _kill_process_tree(proc: Optional[subprocess.Popen]) -> None:
             pass
 
 
+def _own_tela_process(proc: subprocess.Popen):
+    """Keep Windows from orphaning a multi-GB CUDA worker on a forced Canvas update."""
+    if os.name != "nt":
+        return None
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    class Limits(ct.Structure):
+        _fields_ = [("times", ct.c_longlong * 2), ("flags", w.DWORD),
+                    ("working_set", ct.c_size_t * 2), ("active", w.DWORD),
+                    ("affinity", ct.c_size_t), ("priority", w.DWORD), ("schedule", w.DWORD)]
+
+    class Extended(ct.Structure):
+        _fields_ = [("basic", Limits), ("io", ct.c_ulonglong * 6), ("memory", ct.c_size_t * 4)]
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    handle = w.HANDLE(kernel.CreateJobObjectW(None, None))
+    if not handle:
+        raise ct.WinError(ct.get_last_error())
+    info = Extended()
+    info.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (kernel.SetInformationJobObject(handle, 9, ct.byref(info), ct.sizeof(info))
+            and kernel.AssignProcessToJobObject(handle, w.HANDLE(int(proc._handle)))):
+        err = ct.get_last_error()
+        kernel.CloseHandle(handle)
+        raise ct.WinError(err)
+    return lambda: kernel.CloseHandle(handle)
+
+
+def _native_options(args: List[str]):
+    """Send engine defaults once. Preserve the order of repeated --lora and --quant."""
+    options, refs, cfg = ["preload-codecs=on", "one-shot=off", "preview=off"], [], 1.0
+    for k, v in zip(args[2::2], args[3::2]):
+        if k == "--ref":
+            refs.append(v)
+        elif k == "--cfg":
+            cfg = float(v)
+        elif k not in ("--prompt", "--frames", "--size", "--seed", "-o"):
+            options.append(k[2:] + "=" + v)
+    return options, refs, cfg
+
+
+class _NativeBatch:
+    """Private helper process. The caller holds the runner's batch lock."""
+    def __init__(self, key, args):
+        self.key = key
+        self.budget = args[args.index("--vram-budget") + 1]
+        self.proc = None
+        self.close_handle = None
+        self.count = 0
+        self.lines = queue.Queue()
+        self.timer = None
+
+    def start(self, job, env):
+        worker = Path(__file__).with_name("tela_native_worker.py")
+        self.proc = subprocess.Popen(
+            [sys.executable, "-B", "-u", "-X", "utf8", str(worker)],
+            cwd=job["job_dir"], env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.close_handle = _own_tela_process(self.proc)
+        threading.Thread(target=self._read, name="tela-output", daemon=True).start()
+
+    def _read(self):
+        try:
+            with self.proc.stdout as pipe:
+                for raw in pipe:
+                    self.lines.put(raw.decode("utf-8", "replace").rstrip())
+        finally:
+            self.lines.put(None)
+
+    def send(self, data):
+        self.proc.stdin.write((json.dumps(data) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def wait(self, expected, emit, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=1)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise RuntimeError(f"Tela 引擎提前退出（{self.proc.poll()}），请核对本段日志。")
+            if not line.startswith("CANVAS_TELA "):
+                emit(line)
+                continue
+            event = json.loads(line[len("CANVAS_TELA "):])
+            if event["state"] == "error":
+                raise RuntimeError("Tela 原生引擎：" + event["reason"])
+            if event["state"] != expected:
+                raise RuntimeError("Tela 返回状态异常，已停止提交。")
+            return event
+        raise RuntimeError("等待 Tela 引擎超时，已停止提交。")
+
+    def close(self):
+        if self.timer:
+            self.timer.cancel()
+        proc = self.proc
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
+                # EOF lets the worker call tela_close before returning system RAM.
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=8)
+                except (OSError, subprocess.TimeoutExpired):
+                    _kill_process_tree(proc)
+        finally:
+            if self.close_handle:
+                self.close_handle()
+                self.close_handle = None
+        proc.wait(timeout=10)
+        if not proc.stdin.closed:
+            proc.stdin.close()
+        if proc.stdout and not proc.stdout.closed:
+            proc.stdout.close()
+
+
 class TelaRunner:
     """Single-GPU local Tela job manager with persistent config and FFprobe verification."""
 
@@ -716,6 +838,9 @@ class TelaRunner:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._idempotency: Dict[str, str] = {}
         self._active_procs: Dict[str, subprocess.Popen] = {}
+        self._batch_lock = threading.RLock()
+        self._batch: Optional[_NativeBatch] = None
+        self._batch_idle_seconds = 90
         self._cancelled: set[str] = set()
         self._load_jobs()
         self._worker = threading.Thread(target=self._worker_loop, name="tela-gpu-worker", daemon=True)
@@ -944,6 +1069,9 @@ class TelaRunner:
         prompt_text = str(prompt or "").strip()
         if not prompt_text:
             raise ValueError("Tela 生成需要视频提示词。")
+        batch_id = str((options or {}).get("batch_id") or "")
+        if batch_id and not re.fullmatch(r"[a-zA-Z0-9_-]{8,80}", batch_id):
+            raise ValueError("Tela 分集批次号无效。")
 
         idem = str(idempotency_key or "").strip()
         with self._lock:
@@ -1004,7 +1132,11 @@ class TelaRunner:
                 raise ValueError("Tela 成片尺寸须符合项目比例，且每边最多裁切 31 像素。")
             export_size = (export_width, export_height)
         frames = native_frames_for_seconds(sec)
-        final_seed = int(seed) if seed is not None and str(seed).strip() != "" else (int(uuid.uuid4().hex[:8], 16) % 2147483647)
+        final_seed = int(seed) if seed is not None and str(seed).strip() else -1
+        if final_seed == -1:
+            final_seed = int(uuid.uuid4().hex[:8], 16) % 2147483647
+        if not 0 <= final_seed < (1 << 64):
+            raise ValueError("Tela 种子必须是非负 64 位整数或 -1。")
         audio_pref = str((options or {}).get("audio") or cfg.get("audio") or "generate").lower()
         audio_mode = "none" if (not generate_audio or audio_pref == "none") else "generate"
 
@@ -1052,6 +1184,7 @@ class TelaRunner:
             "final_output": final_output,
             "log_file": os.path.join(job_dir, "render.log"),
             "render_args": render_args,
+            "batch_id": batch_id,
             "idempotency_key": idem,
             "created_at": now_ms(),
             "started_at": 0,
@@ -1065,6 +1198,10 @@ class TelaRunner:
             json.dump({k: v for k, v in job.items() if k != "log_tail"}, f, ensure_ascii=False, indent=2)
 
         with self._lock:
+            # Two overlapping recovery requests must not enqueue two native renders.
+            previous = self._jobs.get(self._idempotency.get(idem)) if idem else None
+            if previous and previous["status"] in ("queued", "running", "succeeded"):
+                return self._public_job(previous)
             self._jobs[job_id] = job
             if idem:
                 self._idempotency[idem] = job_id
@@ -1126,6 +1263,8 @@ class TelaRunner:
             "job_dir": job.get("job_dir"),
             "error": job.get("error") or "",
             "log_tail": list(job.get("log_tail") or [])[-12:],
+            "execution": job.get("execution", "render"),
+            "reused": job.get("reused", False),
             "probe": job.get("probe"),
             "progress": {
                 "stage": job.get("stage") or job["status"],
@@ -1155,7 +1294,125 @@ class TelaRunner:
             finally:
                 self._queue.task_done()
 
+    def release_batch(self, batch_id: Optional[str] = None) -> bool:
+        """Never evict a different episode or interrupt a render, including export."""
+        with self._batch_lock:
+            batch = self._batch
+            if not batch or (batch_id is not None and batch.key[0] != batch_id):
+                return False
+            batch.close()
+            self._batch = None
+            return True
+
+    def _arm_batch_timeout(self):
+        batch = self._batch
+        if batch is None:
+            return
+
+        def expire():
+            with self._batch_lock:
+                if self._batch is batch and batch.timer is timer:
+                    self.release_batch()
+
+        timer = threading.Timer(self._batch_idle_seconds, expire)
+        timer.daemon = True
+        batch.timer = timer
+        timer.start()
+
+    def _prepare_batch(self, job):
+        args = list(job["render_args"])
+        dll = Path(args[0]).with_name("tela.dll")
+        tokenizer = dll.parents[1] / "assets" / "qwen2-tokenizer"
+        enabled = (job.get("batch_id") and os.name == "nt" and dll.is_file()
+                   and tokenizer.is_dir() and Path(__file__).with_name("tela_native_worker.py").is_file())
+        # Compare requested settings, not current free VRAM. A running engine
+        # already owns its allocation. Subtracting that twice forces a reload.
+        key = (job.get("batch_id"), args[0], tuple(_native_options(args)[0])) if enabled else None
+        batch = self._batch
+        if batch and (batch.key != key or batch.proc.poll() is not None):
+            self.release_batch()
+            batch = None
+        if batch:
+            if batch.timer:
+                batch.timer.cancel()
+                batch.timer = None
+            args[args.index("--vram-budget") + 1] = batch.budget
+            return key, args, f"[canvas] 同集复用 Tela，固定显存预算 {batch.budget}。"
+        args, note = clamp_vram_budget_args(args, detect_gpu_free_vram_gb(0))
+        return key, args, note
+
+    def _render_native(self, key, job, env, ffmpeg, logf):
+        job_id = job["task_id"]
+        args = job["render_args"]
+        options, refs, cfg = _native_options(args)
+        dll = Path(args[0]).with_name("tela.dll")
+        options.append("tokenizer=" + str(dll.parents[1] / "assets" / "qwen2-tokenizer"))
+
+        def emit(line):
+            logf.write(line + "\n")
+            with self._lock:
+                job["log_tail"] = job["log_tail"][-39:] + [line]
+                job["stage"] = parse_stage_from_line(line, job["stage"])
+
+        batch = self._batch
+        if not batch:
+            batch = self._batch = _NativeBatch(key, args)
+            try:
+                batch.start(job, env)
+                with self._lock:
+                    self._active_procs[job_id] = batch.proc
+                if job_id in self._cancelled:
+                    raise RuntimeError("任务已取消。")
+                batch.send({"dll": str(dll), "options": options})
+                batch.wait("ready", emit, 300)
+            except Exception as exc:
+                # Nothing has been submitted. The existing single-shot path is
+                # safe only after confirming that the failed helper has exited.
+                self.release_batch()
+                with self._lock:
+                    self._active_procs.pop(job_id, None)
+                if job_id in self._cancelled:
+                    raise
+                emit(f"[canvas] Tela 常驻初始化失败，尚未提交，改用单段 render：{exc}")
+                job["execution"] = "render-fallback"
+                return False
+
+        with self._lock:
+            self._active_procs[job_id] = batch.proc
+            job.update(execution="native-batch", reused=bool(batch.count), native_pid=batch.proc.pid)
+        emit(f"[canvas] Tela native PID={batch.proc.pid} clip={batch.count + 1} budget={batch.budget}")
+        self._save_jobs()
+        if job_id in self._cancelled:
+            raise RuntimeError("任务已取消。")
+        clip = {k: job[k] for k in ("task_id", "prompt_file", "raw_output", "width", "height",
+                                    "frames", "audio", "seed")}
+        # No automatic resubmission after this point. The worker might already
+        # have rendered the segment even if the return pipe was interrupted.
+        batch.send(dict(clip, refs=refs, cfg=cfg, ffmpeg=ffmpeg))
+        receipt = batch.wait("complete", emit, 7200)
+        if receipt.get("task_id") != job_id or not os.path.isfile(job["raw_output"]):
+            raise RuntimeError("Tela 原生视频回执与本段不符，已停止自动重试。")
+        batch.count += 1
+        with self._lock:
+            self._active_procs.pop(job_id, None)
+            job["native_metrics"] = receipt["metrics"]
+        emit("[canvas] Tela native " + json.dumps(receipt["metrics"]))
+        self._save_jobs()
+        return True
+
     def _execute_job(self, job_id: str) -> None:
+        with self._batch_lock:
+            try:
+                self._run_job(job_id)
+            finally:
+                with self._lock:
+                    status = self._jobs.get(job_id, {}).get("status")
+                if status == "succeeded":
+                    self._arm_batch_timeout()
+                else:
+                    self.release_batch()
+
+    def _run_job(self, job_id: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
             if not job or job["status"] != "queued" or job_id in self._cancelled:
@@ -1165,8 +1422,7 @@ class TelaRunner:
             job["started_at"] = now_ms()
         self._save_jobs()
 
-        live_free_gb = detect_gpu_free_vram_gb(0)
-        effective_args, budget_note = clamp_vram_budget_args(job["render_args"], live_free_gb)
+        batch_key, effective_args, budget_note = self._prepare_batch(job)
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
@@ -1190,7 +1446,9 @@ class TelaRunner:
             with open(job["log_file"], "w", encoding="utf-8", buffering=1) as logf:
                 for line in job.get("log_tail") or []:
                     logf.write(line + "\n")
-                for attempt in range(2):
+                native_done = batch_key and self._render_native(batch_key, job, env, ffmpeg_exe, logf)
+                rc = 0
+                for attempt in range(0 if native_done else 2):
                     if job_id in self._cancelled:
                         return self._mark_cancelled(job_id)
                     proc = subprocess.Popen(
@@ -1275,6 +1533,14 @@ class TelaRunner:
                 raise RuntimeError("FFprobe 未检测到有效视频轨，拒绝标记完成。")
             if job.get("export_size") and (v_stream["width"], v_stream["height"]) != tuple(job["export_size"]):
                 raise RuntimeError("Tela 导出的成片尺寸与项目生成设置不一致。")
+            if job.get("execution") == "native-batch":
+                if (int(v_stream.get("nb_frames") or 0) != round(job["duration"] * 24)
+                        or abs(float(v_stream.get("duration") or 0) - job["duration"]) > 1 / 24):
+                    raise RuntimeError("Tela 成片帧数或时长不符，已保留原始视频。")
+                if job["audio"] != "none":
+                    audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
+                    if int(audio.get("channels", 0)) != 2 or abs(float(audio.get("duration") or 0) - job["duration"]) > .1:
+                        raise RuntimeError("Tela 同步音轨缺失或时长不符，已保留原始视频。")
 
             # Copy verified MP4 into Canvas assets/output for static serving & delivery
             os.makedirs(self.assets_output_dir, exist_ok=True)

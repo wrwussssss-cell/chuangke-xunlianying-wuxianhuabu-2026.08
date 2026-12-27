@@ -743,7 +743,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <label>音频<select id="telaAudio"><option value="generate">生成同步音频（--audio generate）</option><option value="none">静音无音轨（--audio none）</option></select></label>
     <label>显存预算（按可用显存 MiB 自适应）<input id="telaVramBudget" value="14500mb" placeholder="14500mb"></label>
     <label>Spark 加速<select id="telaSpark"><option value="on">开启（on）</option><option value="off">关闭（off）</option></select></label>
-    <label>Ref2VA 参考图修饰<select id="telaRefModifier"><option value="match">match（对齐 ComfyUI）</option><option value="max">max</option><option value="none">不加修饰</option></select></label>
+    <label>Ref2VA 参考图修饰<select id="telaRefModifier"><option value="match">match（匹配视频像素数）</option><option value="max">max</option><option value="none">不加修饰</option></select></label>
   </div>
   <div class="bar" style="gap:8px;flex-wrap:wrap">
     <label style="flex:1;min-width:220px">时间表（--knots，留空则按上方步数采样）<input id="telaKnots" placeholder="留空按 --steps；FL2VA 8步 Turbo 可填时间表"></label>
@@ -753,12 +753,13 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <button id="telaRefreshModels" type="button">刷新模型列表</button>
     </div>
   </div>
+  <small class="muted">全自动按集逐段生成。兼容的段落可复用已加载的 Tela 模型，本集完成或暂停后释放。</small>
   <details id="telaAdvanced" class="delivery-fallback">
     <summary>本机路径设置与环境诊断（tela.exe / 模型目录 / FFmpeg / 诊断）</summary>
     <div class="stack">
       <label>Tela 可执行文件（tela.exe，默认自动识别内置 tools/tela）<input id="telaExe" placeholder="tools\tela\bin\tela.exe"></label>
       <label>Tela 模型根目录（models）<input id="telaModelsDir" placeholder="本地 models 目录，可复用已有权重"></label>
-      <small class="muted">MiniMax H3 由 tela.exe 通过 CUDA 直接运行。可共用 ComfyUI 的模型文件，无需启动 ComfyUI。</small>
+      <small class="muted">MiniMax H3 直接调用 Tela 原生 CUDA 引擎。全自动优先使用配套的 tela.dll，可共用模型目录，无需启动或连接 ComfyUI。</small>
       <label>FFmpeg bin 目录（默认自动识别内置 tools/ffmpeg/bin）<input id="telaFfmpegBin" placeholder="tools\ffmpeg\bin"></label>
       <div class="config">
         <label>TELA_CACHE 缓存目录<input id="telaCacheDir" placeholder="默认画布 data/tela-cache"></label>
@@ -840,5 +841,5 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <script src="/static/js/drama-engine/engine-plan.js?v=2026.12.27.1.1798350234"></script>
 <script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.27.1.1798350234"></script>
 <script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.27.1.1798350234"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.27.1.1798367235"></script>
 </body></html>
