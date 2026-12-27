@@ -109,7 +109,7 @@ audio{max-width:100%;width:100%}.detail-panel #removeVoice{justify-self:start}
 .video-task-meter progress{width:100%;min-width:0;height:8px;border:0;border-radius:5px;overflow:hidden;accent-color:var(--accent)}
 .video-task-meter span{min-width:3ch;font-variant-numeric:tabular-nums}
 @media(prefers-reduced-motion:reduce){.video-task-meter progress:indeterminate{appearance:none;background:var(--line)}}
-#segmentList .row[data-state="changed"] small,#promptState.changed{color:#f2c175}
+#segmentList .row[data-state="changed"] small,#promptState.changed,#telaSpeechHint{color:#f2c175}
 #segmentList .row[data-state="running"] small{color:#6ee7b7}
 #segmentList .row[data-prompting="true"]{border-color:#38bdf8;box-shadow:0 0 0 2px rgba(56,189,248,.48),inset 0 0 0 1px rgba(125,211,252,.65);background:rgba(14,116,144,.18);animation:segment-prompt-pulse 1.2s ease-in-out infinite alternate}
 #segmentList .row[data-prompting="true"] small{color:#7dd3fc;font-weight:600}
@@ -310,6 +310,13 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 .delivery-fallback summary{cursor:pointer;color:var(--muted);font-size:12px}
 .delivery-fallback .stack{margin-top:8px}
 #telaFrameSize{display:block;padding:8px 0;color:var(--text);font-variant-numeric:tabular-nums}
+#castReviewDialog{width:min(780px,calc(100% - 22px))}
+#castCards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-height:54vh;overflow:auto}
+.cast-card{padding:12px;border:1px solid var(--line);border-radius:10px;display:grid;gap:7px;align-content:start;overflow-wrap:anywhere}
+.cast-card img{width:100%;aspect-ratio:16/9;object-fit:contain;border-radius:6px;background:#0c1017}
+.cast-card button{white-space:normal;text-align:left;height:auto}
+#castStatus{margin:0;color:var(--muted)}
+@media(max-width:580px){#castCards{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -347,7 +354,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   <div class="actions"><button id="openFullAuto" class="primary" type="button">全自动</button><div id="projectTools"></div></div>
 </header>
 <small id="projectSyncStatus" class="muted" role="status" hidden></small>
-<div id="autoProductionBar" class="bar gate" hidden><div id="autoProductionStatus" role="status" aria-atomic="true"><strong id="autoProductionTitle"></strong><p id="autoProductionDetail" hidden></p><small id="autoProductionError" hidden></small><small id="autoReadOnlyNotice" style="display:block;color:#ff7b7b;margin-top:4px;font-weight:500" hidden></small></div><div class="actions"><button id="viewFullAutoProgress" type="button">查看进度</button><button id="pauseFullAuto" type="button" hidden>当前步骤后暂停</button><button id="resumeFullAuto" class="primary" type="button" hidden>从暂停处继续</button><button id="inspectFullAuto" type="button" hidden>查看中断位置</button></div></div>
+<div id="autoProductionBar" class="bar gate" hidden><div id="autoProductionStatus" role="status" aria-atomic="true"><strong id="autoProductionTitle"></strong><p id="autoProductionDetail" hidden></p><small id="autoProductionError" hidden></small><small id="autoReadOnlyNotice" style="display:block;color:#ff7b7b;margin-top:4px;font-weight:500" hidden></small></div><div class="actions"><button id="viewFullAutoProgress" type="button">查看进度</button><button id="pauseFullAuto" type="button" hidden>当前步骤后暂停</button><button id="resumeFullAuto" class="primary" type="button" hidden>从暂停处继续</button><button id="resumeOnlyEpisode" type="button" title="保留已有进度，只做完暂停所在的这一集" hidden>仅继续本集</button><button id="inspectFullAuto" type="button" hidden>查看中断位置</button></div></div>
 <p id="status" role="status"></p>
 <section id="script" class="script-workspace" aria-label="剧本工作区">
   <aside class="panel stack script-rail" aria-labelledby="scriptRailTitle">
@@ -372,7 +379,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <section id="assets" class="panel stack" hidden>
   <div class="bar"><div><h2>本集资产</h2><p id="assetProgress" class="muted"></p></div>
     <div id="assetEpisodeSelect"><label id="episodeField" class="episode-select"><span class="screen-reader">当前分集</span><select id="episode"></select></label></div>
-    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.26.1.1797856303" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
+    <div class="actions"><button id="addAsset" type="button">添加资产</button><button id="identifyAssets" type="button">重新识别本集</button><button id="auditEpisodeAssets" type="button">体检本集资产</button><button id="completeCharacterPrompts" type="button" hidden>完善本集人物提示词</button><button id="batchImages" type="button">一键生成本集参考图</button><button id="batchSaveToLibrary" type="button">批量存入素材库</button><a class="action" href="/static/asset-manager.html?v=2026.12.27.1.1798350234" target="_blank" rel="noopener">管理素材库 ↗</a><button id="pauseAssetImages" type="button" hidden>当前项后暂停</button><button id="confirmAssets" class="primary" type="button">确认本集资产</button></div>
   </div>
   <div class="actions"><small id="characterArchiveStatus" role="status"></small><button id="retryCharacterArchive" type="button" hidden>重试归档</button><a id="characterArchiveLink" target="_blank" rel="noopener">查看本项目人物 ↗</a></div>
   <p id="assetBatchProgress" class="muted" role="status"></p>
@@ -391,6 +398,10 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
         </button>
         <div id="imageVersions" class="version-strip" aria-label="可用图像版本"></div>
         <label>采用参考图<select id="versions"></select></label>
+        <details id="assetCliRecord" hidden><summary id="assetCliSummary">GPT CLI 生图记录</summary>
+          <label id="assetCliVersionField">查看记录（不改变采用图）<select id="assetCliVersion"></select></label>
+          <pre id="assetCliText"></pre>
+        </details>
         <details id="referenceAppearance" hidden><summary>采用图的外观描述</summary><div class="stack">
           <label>当前图片版本<textarea id="referenceAppearanceText" maxlength="600" placeholder="只填写这张图中可见的外观，供视频提示词引用。"></textarea></label>
           <div class="actions"><button id="recognizeReference" type="button">识别采用图</button><button id="saveReferenceAppearance" type="button">保存外观描述</button></div>
@@ -409,6 +420,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       </section>
       <section class="stack detail-section">
         <h3>资产定义</h3><p id="assetImpact" class="impact"></p>
+        <div class="actions" id="castControls" hidden><button id="linkCast" type="button">关联往集人物</button><small id="castStatus"></small></div>
         <div class="bar"><small>图片线路 <span id="imageServiceLabel"></span></small><button id="configureImage" type="button">设置</button></div>
         <label>名称<input id="assetName" maxlength="100" autocomplete="off"></label>
         <label>资产设定<textarea id="assetDescription" maxlength="2500"></textarea></label>
@@ -454,6 +466,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <label id="finalFrameField" hidden>末帧说明<textarea id="finalFrameDescription" rows="2" maxlength="600"></textarea></label></details>
       <div class="actions"><button id="saveSegment" type="button" hidden>保存本段提示词</button><button id="cancelPromptEdit" type="button" hidden>取消编辑</button><button id="makeStoryboard" type="button">生成分镜图</button></div>
       <div class="bar render-actions"><label>编排时长（秒）<input id="segmentSeconds" type="number" min="1" max="600" step="1"></label><small id="segmentRatio"></small><button id="segmentRoute" type="button">视频线路</button><div class="render-submit-row"><button id="generateVideo" class="primary" type="button" aria-describedby="videoGenerationStatus">生成视频</button><button id="reviewAndGenerateVideo" type="button">核对参考图并生成</button></div></div>
+      <small id="telaSpeechHint" hidden></small>
       <small id="videoGenerationStatus" class="muted" role="status" tabindex="-1" hidden></small>
     </div>
     <div class="preview-column stack">
@@ -463,7 +476,9 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
           <div id="videoTaskMeter" class="video-task-meter" hidden><progress id="videoTaskProgress" max="100" aria-label="视频生成进度"></progress><span id="videoTaskPercent" aria-hidden="true" hidden></span></div>
           <button id="videoTaskAction" type="button" hidden>查看生成进度</button>
         </div>
-        <img id="storyboard" class="image-preview" alt="本段分镜图" hidden><video id="movie" controls playsinline preload="metadata" hidden></video><label id="movieVersionLabel" hidden>采用的视频版本<select id="movieVersions"></select></label><details id="movieSnapshot" hidden><summary>查看该版本生成记录</summary><pre id="movieSnapshotText"></pre></details><p id="staleOutput" class="muted" hidden>预览为此前生成的版本。重新生成后才会应用当前修改。</p><div class="actions"><button id="captureFrame" type="button" hidden>保存当前帧</button><button id="archiveVideo" type="button" hidden>存入视频归档</button></div></div>
+        <img id="storyboard" class="image-preview" alt="本段分镜图" hidden>
+        <details id="storyboardCliRecord" hidden><summary id="storyboardCliSummary">分镜图 GPT CLI 生成记录</summary><pre id="storyboardCliText"></pre></details>
+        <video id="movie" controls playsinline preload="metadata" hidden></video><label id="movieVersionLabel" hidden>采用的视频版本<select id="movieVersions"></select></label><details id="movieSnapshot" hidden><summary>查看该版本生成记录</summary><pre id="movieSnapshotText"></pre></details><p id="staleOutput" class="muted" hidden>预览为此前生成的版本。重新生成后才会应用当前修改。</p><div class="actions"><button id="captureFrame" type="button" hidden>保存当前帧</button><button id="archiveVideo" type="button" hidden>存入视频归档</button></div></div>
       <div id="videoTimingPanel" class="segment-panel video-timing-panel stack" aria-live="polite">
         <div class="video-timing-head"><h3>视频生成耗时</h3><span id="videoTimingBadge" class="video-timing-badge">待生成</span></div>
         <div id="videoTimingMain" class="video-timing-main">本段尚未生成视频。</div>
@@ -501,7 +516,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <div id="autoSetupView">
         <div class="stack" style="gap:6px;margin-bottom:10px;padding:10px 12px;border:1px solid var(--line,#2a3242);border-radius:10px;background:rgba(255,255,255,.02)">
           <label class="action-choice"><input id="autoReviewSuspicious" type="checkbox" checked> 生图前发现可疑资产（如意识状态、动作短语误拆、远程人物）时暂停让我确认（推荐）</label>
-          <label class="action-choice"><input id="autoPauseBeforePrompts" type="checkbox" checked> 资产图完成后暂停确认，核对无误后再进入视频分镜（推荐）</label>
+          <label class="action-choice"><input id="autoPauseBeforePrompts" type="checkbox" checked> 资产图完成后暂停确认，核对无误后再继续制作视频（推荐）</label>
           <label class="action-choice"><input id="autoPromptsOnly" type="checkbox"> 仅生成所有提示词（不出图片和视频：自动完成拆段、资产提示词与全部段落视频提示词）</label>
         </div>
         <table class="auto-progress-table"><thead><tr><th scope="col">分集</th><th scope="col">剧本</th><th scope="col">资产</th><th scope="col">提示词</th><th scope="col">视频</th></tr></thead><tbody id="autoEpisodeProgress"></tbody></table>
@@ -519,6 +534,14 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       </div>
     </div>
     <footer class="bar auto-dialog-footer"><small id="autoScopeProgress"></small><div class="actions"><button id="autoSelectAll" type="button">全选</button><button id="autoDialogInspect" type="button" hidden>查看中断位置</button><button id="autoDialogPause" type="button" hidden>当前步骤后暂停</button><button id="autoDialogStop" type="button" hidden>结束本次</button><button id="autoDialogNew" type="button" hidden>新建全自动</button><button id="autoDialogDelivery" class="primary" type="button" hidden>交付成片</button><button id="autoDialogStart" class="primary" type="button">开始全自动</button></div></footer>
+  </div>
+</dialog>
+<dialog id="castReviewDialog" aria-labelledby="castHeading">
+  <div class="stack">
+    <div class="bar"><h2 id="castHeading">确认跨集人物</h2><button type="button" id="castClose">关闭</button></div>
+    <p class="muted" id="castSummary"></p>
+    <div id="castCards"></div>
+    <div class="bar"><button type="button" id="castPause">暂不处理</button><button type="button" id="castDifferent">不是同一人</button></div>
   </div>
 </dialog>
 <dialog id="assetReviewDialog" aria-labelledby="assetReviewHeading">
@@ -588,7 +611,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted"></small></div>
       <div class="actions">
         <button id="libraryPickerRefresh" type="button">刷新</button>
-        <a class="action" href="/static/asset-manager.html?v=2026.12.26.1.1797856303" target="_blank" rel="noopener">打开素材库管理 ↗</a>
+        <a class="action" href="/static/asset-manager.html?v=2026.12.27.1.1798350234" target="_blank" rel="noopener">打开素材库管理 ↗</a>
         <button data-close-dialog="libraryPickerDialog" type="button">关闭</button>
       </div>
     </div>
@@ -636,9 +659,22 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <dialog id="workflows"><div class="stack">
 <div class="bar"><h2>生成线路</h2><button id="closeConfig" type="button">关闭</button></div>
 <div class="config"><label>用途<select id="workflowKind"><option value="image">资产图</option><option value="storyboard">分镜图</option><option value="video">段落视频</option></select></label>
-<label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI（127.0.0.1:8188）</option><option value="tela">本机 Tela（RTX 4080 · FL2VA / Ref2VA）</option><option value="colab-tela" hidden>远程 Colab Pro（Tela · H3 Ref2VA）</option><option value="gpt-image">GPT 生图节点</option><option value="api">外部平台 API</option></select></label></div>
+<label>线路<select id="generationRoute"><option value="comfyui">本地 ComfyUI（127.0.0.1:8188）</option><option value="tela">本机 Tela（RTX 4080 · FL2VA / Ref2VA）</option><option value="colab-tela" hidden>远程 Colab Pro（Tela · H3 Ref2VA）</option><option value="gpt-image">GPT 生图节点</option><option value="gpt-cli">GPT CLI</option><option value="api">外部平台 API</option></select></label></div>
+<div id="gptCliGeneration" class="stack" hidden>
+  <div class="bar"><span id="gptCliStatus" role="status">正在读取 GPT CLI 设置…</span><div class="actions"><a class="action" href="/static/api-settings.html?v=2026.12.27.1.1798350234" target="_blank" rel="noopener">打开 CLI 设置 ↗</a><button type="button" id="gptCliRetry">重新检测</button></div></div>
+  <div class="config">
+    <label id="gptCliProviderField" hidden>CLI 平台<select id="gptCliProvider"></select></label>
+    <label>平台模型配置<select id="gptCliModel"></select></label>
+    <label>最终输出分辨率<select id="gptCliResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label>
+    <label id="gptCliConcurrencyField">生图并发数<select id="gptCliConcurrency"><option value="1">1 路</option><option value="2">2 路</option><option value="3">3 路</option><option value="4">4 路</option><option value="5" selected>5 路</option></select><small>仅用于批量和全自动资产图。遇到限流可调低。</small></label>
+    <label>输出尺寸（按用途适配）<output id="gptCliSize" for="gptCliResolution workflowKind"></output></label>
+  </div>
+  <small>优先请求 <strong>GPT-Image-2.6 Sunburst</strong>。仅在登录线路不支持指定模型时由服务端自动选择。</small>
+  <small>每个任务生成一张图，优先请求高质量。模型、尺寸和画质以服务端返回为准。原图尺寸不匹配时，画布会居中裁切并缩放至所选尺寸。可在生成记录中查看原图和最终尺寸。</small>
+  <small>沿用「CLI 设置 → GPT CLI」的 Codex 登录，无需在画布填写 API Key。提示词和参考图会发送至 OpenAI，消耗当前账号额度。失败时不会自动切换线路。</small>
+</div>
 <div id="comfyGeneration" class="stack">
-  <div class="bar"><small class="muted">支持本机自动连接 ComfyUI、短剧三流自动匹配（场景/物品、3D漫剧人物、真人人物）与 8 图视频映射。</small><a class="action" href="/static/comfyui-settings.html?v=2026.12.26.1.1797856303" target="_blank" rel="noopener">打开工作流设置 ↗</a></div>
+  <div class="bar"><small class="muted">支持本机自动连接 ComfyUI、短剧三流自动匹配（场景/物品、3D漫剧人物、真人人物）与 8 图视频映射。</small><a class="action" href="/static/comfyui-settings.html?v=2026.12.27.1.1798350234" target="_blank" rel="noopener">打开工作流设置 ↗</a></div>
   <div id="comfyConnectBar" class="stack" style="gap:6px;padding:8px 10px;border:1px solid var(--line,#2a3242);border-radius:8px;background:rgba(255,255,255,.02)">
     <div class="bar" style="gap:8px;flex-wrap:wrap">
       <small id="comfyConnectStatus" class="muted" role="status">正在检测本地 ComfyUI 连接…</small>
@@ -721,7 +757,8 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <summary>本机路径设置与环境诊断（tela.exe / 模型目录 / FFmpeg / 诊断）</summary>
     <div class="stack">
       <label>Tela 可执行文件（tela.exe，默认自动识别内置 tools/tela）<input id="telaExe" placeholder="tools\tela\bin\tela.exe"></label>
-      <label>ComfyUI 模型根目录（models）<input id="telaModelsDir" placeholder="ComfyUI/models"></label>
+      <label>Tela 模型根目录（models）<input id="telaModelsDir" placeholder="本地 models 目录，可复用已有权重"></label>
+      <small class="muted">MiniMax H3 由 tela.exe 通过 CUDA 直接运行。可共用 ComfyUI 的模型文件，无需启动 ComfyUI。</small>
       <label>FFmpeg bin 目录（默认自动识别内置 tools/ffmpeg/bin）<input id="telaFfmpegBin" placeholder="tools\ffmpeg\bin"></label>
       <div class="config">
         <label>TELA_CACHE 缓存目录<input id="telaCacheDir" placeholder="默认画布 data/tela-cache"></label>
@@ -732,7 +769,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
         <button id="resetTelaBaseline" type="button">恢复 4080 基线预设</button>
       </div>
       <pre id="telaDoctorOutput" hidden></pre>
-      <div class="actions"><button id="installTelaRelease" type="button" hidden>安装 Tela</button><a class="action" href="https://github.com/sfumato-ai/tela/releases/tag/v0.5.26" target="_blank" rel="noopener noreferrer">Tela 官方下载</a></div>
+      <div class="actions"><button id="installTelaRelease" type="button" hidden>安装 Tela</button><a class="action" href="https://github.com/sfumato-ai/tela/releases/tag/v0.6.1" target="_blank" rel="noopener noreferrer">Tela 官方下载</a></div>
     </div>
   </details>
 </div>
@@ -794,13 +831,14 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <div id="externalGeneration" class="config" hidden><label>平台<select id="generationProvider"></select></label><label>模型<select id="generationModel"></select></label><label id="apiImageConcurrencyField" hidden>生图并发数<select id="apiImageConcurrency"><option value="1">1 路</option><option value="2">2 路</option><option value="3" selected>3 路</option><option value="5">5 路</option></select></label><label id="apiVideoConcurrencyField" hidden>视频并发数<select id="apiVideoConcurrency"><option value="1">1 路</option><option value="3">3 路</option><option value="5">5 路</option><option value="10">10 路</option></select></label></div>
 <div id="gptImageControls" class="config" hidden><label>分辨率<select id="gptResolution"><option value="1k">1K</option><option value="2k">2K</option><option value="4k">4K</option></select></label><label>质量<select id="gptQuality"><option value="auto">自动</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label></div>
 <p id="configStatus" role="status"></p><div class="actions"><button type="button" hidden id="setupT8">前往 API 设置</button><button id="saveConfig" class="primary" type="button">保存生成线路</button></div></div></dialog>
-<script src="/static/js/drama-b/bridge.js?v=2026.12.26.1.1797659050"></script>
-<script src="/static/js/drama-engine/aifisher-core.js?v=2026.12.26.1.1798328610"></script>
-<script src="/static/js/drama-engine/engine-skills.js?v=2026.12.26.1.1798328610"></script>
-<script src="/static/js/drama-engine/engine-script.js?v=2026.12.26.1.1798329248"></script>
-<script src="/static/js/drama-engine/engine-bible.js?v=2026.12.26.1.1798302765"></script>
-<script src="/static/js/drama-engine/engine-plan.js?v=2026.12.26.1.1798328610"></script>
-<script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.26.1.1798285761"></script>
-<script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.26.1.1798328610"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.26.1.1798328610"></script>
+<script src="/static/js/drama-b/bridge.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/aifisher-core.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/engine-skills.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/engine-cast-continuity.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/engine-script.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/engine-bible.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/engine-plan.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.27.1.1798350234"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.27.1.1798350234"></script>
 </body></html>

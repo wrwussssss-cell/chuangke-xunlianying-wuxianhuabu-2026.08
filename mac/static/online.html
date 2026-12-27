@@ -16,14 +16,14 @@
             } catch(e) {}
         })();
     </script>
-    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.11.22.3.1795279629"></script>
-    <script src="/static/vendor/js/lucide.js?v=2026.11.22.3.1795279631"></script>
-    <script src="/static/js/theme.js?v=2026.11.22.3.1795279612"></script>
-    <script src="/static/js/i18n.js?v=2026.11.22.3.1796101310"></script>
-    <script src="/static/js/image-preview.js?v=2026.11.22.3.1795279607"></script>
-    <script src="/static/js/history-bulk-manager.js?v=2026.11.22.3.1795279603"></script>
+    <script src="/static/vendor/js/tailwindcss-cdn.js?v=2026.12.27.1.1798350234"></script>
+    <script src="/static/vendor/js/lucide.js?v=2026.12.27.1.1798350234"></script>
+    <script src="/static/js/theme.js?v=2026.12.27.1.1798350234"></script>
+    <script src="/static/js/i18n.js?v=2026.12.27.1.1798350234"></script>
+    <script src="/static/js/image-preview.js?v=2026.12.27.1.1798350234"></script>
+    <script src="/static/js/history-bulk-manager.js?v=2026.12.27.1.1798350234"></script>
     <style>
-        @import url('/static/vendor/css/fonts.css?v=2026.11.22.3.1795279625');
+        @import url('/static/vendor/css/fonts.css?v=2026.12.27.1.1798350234');
         :root { --accent:#111827; --bg:#f9fafb; --card:#fff; --easing:cubic-bezier(0.4,0,0.2,1); }
         body { background:var(--bg); font-family:'Inter',-apple-system,sans-serif; color:var(--accent); -webkit-font-smoothing:antialiased; }
         .container-box { max-width:1280px; margin:0 auto; padding:0 40px; margin-top:50px; }
@@ -60,10 +60,12 @@
         @media (max-width:640px){ .size-row{ grid-template-columns:1fr; } }
         .masonry-item { aspect-ratio:1/1; border-radius:24px; overflow:hidden; background:#fff; border:1px solid #f1f5f9; transition:all .5s var(--easing); }
         .masonry-item:hover { transform:translateY(-6px); box-shadow:0 20px 40px rgba(0,0,0,.08); }
+        .gpt-cli-badge { position:absolute; top:10px; left:10px; max-width:calc(100% - 20px); padding:5px 9px; border-radius:12px; color:#fff; background:rgba(0,0,0,.7); font-size:11px; line-height:1.45; white-space:pre-line; overflow-wrap:anywhere; pointer-events:none; }
+        body.history-bulk-selecting .gpt-cli-badge { display:none; }
         .gallery-lightbox { background:rgba(255,255,255,.99); backdrop-filter:blur(22px) saturate(1.05); }
         @keyframes fadeIn { from{opacity:0} to{opacity:1} }
     </style>
-    <link rel="stylesheet" href="/static/css/theme.css?v=2026.11.22.3.1795279585">
+    <link rel="stylesheet" href="/static/css/theme.css?v=2026.12.27.1.1798350234">
     <style>
         html:not(.studio-theme-dark) body:not(.studio-theme-dark) #lightbox.gallery-lightbox {
             background: rgba(255,255,255,.99) !important;
@@ -225,6 +227,7 @@
             </div>
             <div id="lightboxCard" class="w-full mt-16 pointer-events-auto bg-white border border-gray-100 rounded-[2rem] p-8 shadow-sm flex justify-between items-center gap-8">
                 <div class="flex-1">
+                    <p id="lightboxGptCli" hidden class="text-gray-700 text-xs leading-relaxed mb-3 whitespace-pre-line break-words"></p>
                     <span class="text-[9px] font-black text-gray-300 uppercase tracking-widest block mb-2">Prompt</span>
                     <p id="lightboxPrompt" class="text-gray-700 text-sm leading-relaxed max-h-32 overflow-y-auto pr-2"></p>
                 </div>
@@ -636,6 +639,20 @@
             }
         }
 
+        function gptCliHistoryText(cli, detailed=false){
+            if(!cli) return '';
+            const confirmed = cli.model_status === 'confirmed' && cli.actual_model;
+            const dimensions = value => String(value).replace(/(\d)[xX](\d)/, '$1×$2');
+            let model = cli.tool_model ? `服务端工具 ${cli.tool_model}（具体版本未确认）` : '服务端自动选择（具体版本未确认）';
+            if(confirmed) model = `生图模型 ${cli.actual_model}（已确认）`;
+            else if(cli.model_status !== 'auto' && cli.requested_model) model = `请求 ${cli.requested_model}（未确认）`;
+            if(!detailed) return `GPT CLI${cli.final_size ? ' · 成图 ' + dimensions(cli.final_size) : ''}\n${model}`;
+            if(confirmed && cli.requested_model && cli.requested_model !== cli.actual_model) model += ` · 请求 ${cli.requested_model}`;
+            const sizes = [['请求', cli.requested_size], ['提交', cli.sent_size], ['原图', cli.source_size], ['成图', cli.final_size]]
+                .filter(([, value]) => value).map(([label, value]) => label + ' ' + dimensions(value));
+            if(cli.source_quality) sizes.push('原图质量 ' + cli.source_quality);
+            return [`GPT CLI · ${model}`, sizes.join(' · ')].filter(Boolean).join('\n');
+        }
         function renderImageCard(data, isNew=false){
             if(!data.images?.[0] || document.getElementById(`history-${data.timestamp}`)) return;
             const card = document.createElement('div');
@@ -647,6 +664,12 @@
                 ? `<div class="absolute top-3 right-3 bg-black/60 text-white text-[10px] font-black px-2 py-0.5 rounded-full pointer-events-none">×${data.images.length}</div>` : '';
             card.innerHTML = `<img src="${data.images[0]}" class="w-full h-full object-cover block group-hover:scale-105 transition-transform duration-1000" loading="lazy">${multi}
                 <div class="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 group-hover:opacity-100 p-6 flex flex-col justify-end"><p class="text-white text-[10px] font-medium line-clamp-2 uppercase tracking-wider">${data.prompt || tr('online.onlineImageFallback')}</p></div>`;
+            if(data.gpt_cli){
+                const badge = document.createElement('div');
+                badge.className = 'gpt-cli-badge';
+                badge.textContent = gptCliHistoryText(data.gpt_cli);
+                card.appendChild(badge);
+            }
             isNew ? document.getElementById('masonry').prepend(card) : document.getElementById('masonry').appendChild(card);
             lucide.createIcons();
         }
@@ -675,6 +698,9 @@
             if(lightboxPreview) lightboxPreview.reset();
             img.onload = () => { res.textContent = img.naturalWidth && img.naturalHeight ? `${img.naturalWidth} x ${img.naturalHeight}` : (data.params?.size || '--'); };
             img.src = data.images[0];
+            const cliInfo = document.getElementById('lightboxGptCli');
+            cliInfo.textContent = gptCliHistoryText(data.gpt_cli, true);
+            cliInfo.hidden = !cliInfo.textContent;
             document.getElementById('lightboxPrompt').textContent = data.prompt || '';
             document.getElementById('lightbox').classList.replace('hidden','flex');
             document.body.style.overflow='hidden';

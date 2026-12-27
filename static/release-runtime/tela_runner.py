@@ -1,7 +1,7 @@
 """Local Tela CLI runner for Infinite Canvas short-drama video generation.
 
 Runs native `tela.exe` directly as a subprocess on the local GPU host (e.g. RTX 4080 16GB),
-reading weights in-place from an existing ComfyUI `models` directory with ComfyUI closed or open.
+reading weights directly from the configured Tela model root without a ComfyUI server.
 Supports both:
   - `tela-fl2va-turbo8`: Verified baseline FL2VA 8-step Turbo text-to-video + synchronized audio
   - `tela-ref2va-int8`: Experimental Ref2VA reference-image-to-video + synchronized audio (`--ref`)
@@ -39,10 +39,10 @@ DEFAULT_TELA_EXE = ""
 DEFAULT_MODELS_DIR = ""
 DEFAULT_FFMPEG_BIN = ""
 
-TELA_RELEASE_VERSION = "0.5.26"
+TELA_RELEASE_VERSION = "0.6.1"
 TELA_WINDOWS_RELEASE_ASSETS = {
-    "cu134": (485257715, "2c7bd3c4231fe8b67dcc29606f2ab6118b900084d6b5ede31d9263126f03fd8e"),
-    "cu128": (610860259, "f951161e9a1dea9ba27caf9b4a82908fda457a89844a6ff51af9736aeae5a25b"),
+    "cu134": (485543112, "eaf963b01386ad2d49f3e07035a7bedd369d617e4195a7fb362415fee385b076"),
+    "cu128": (611104359, "03174e30bbf4fbf157ab88ae984ef118a860dedfffa8f027107a8287f8ef5776"),
 }
 _TELA_INSTALL_LOCK = threading.Lock()
 
@@ -409,17 +409,45 @@ def build_render_args(
 def build_ffmpeg_export_args(
     ffmpeg_exe: str, raw_output: str, final_output: str, seconds: float,
     export_size: Optional[Tuple[int, int]] = None,
+    *, native_frames: Optional[int] = None,
 ) -> List[str]:
+    """Fit the entire native H3 clip into the requested duration at 24 fps."""
+    duration = float(seconds)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Tela 导出时长必须为正数。")
+    source = native_frames_for_seconds(duration) if native_frames is None else int(native_frames)
+    target = round(duration * 24)
+    if source < 2 or target < 2:
+        raise ValueError("Tela 导出至少需要两帧。")
+
+    # H3 rounds up to 17k + 5 frames. Map both endpoints exactly so the
+    # frame-rate converter drops intermediate frames, never the last shot.
+    video = [
+        "settb=expr=1/24", f"setpts=round(N*{target - 1}/{source - 1})",
+        "fps=24", f"trim=end_frame={target}",
+    ]
+    if export_size:
+        video.extend([f"crop={export_size[0]}:{export_size[1]}:exact=1", "setsar=1"])
+    # Audio spans whole frame intervals. Give atempo a short silent tail to
+    # flush its last overlap window, then compensate for sample rounding.
+    audio = ["asetpts=PTS-STARTPTS"]
+    tempo = source / (24 * duration)
+    if not math.isclose(tempo, 1.0):
+        audio.extend(["apad=pad_dur=0.08", f"atempo={tempo:.12f}"])
+    audio.extend(["volume=-3dB", f"apad=whole_dur={duration:.9f}", f"atrim=duration={duration:.9f}"])
     return [
         ffmpeg_exe,
         "-hide_banner",
         "-loglevel", "error",
         "-y",
+        # Separate demux queues avoid an FFmpeg 8 stall with atempo + apad
+        # when the retimed audio and video drain at different rates.
         "-i", raw_output,
-        "-t", f"{float(seconds):.3f}".rstrip("0").rstrip("."),
+        "-i", raw_output,
         "-map", "0:v:0",
-        "-map", "0:a:0?",
-        *(["-vf", f"crop={export_size[0]}:{export_size[1]}:exact=1,setsar=1"] if export_size else []),
+        "-map", "1:a:0?",
+        "-vf", ",".join(video),
+        "-af", ",".join(audio),
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "14",
@@ -445,7 +473,7 @@ def parse_stage_from_line(line: str, current: str) -> str:
 
 
 def free_local_comfyui_memory(addresses: Optional[List[str]] = None, max_wait_sec: float = 8.0) -> Optional[Dict[str, Any]]:
-    """Before spawning native CUDA `tela.exe`, ask any running local ComfyUI to unload models & free VRAM/RAM."""
+    """Optional compatibility helper for callers explicitly releasing ComfyUI models."""
     raw_list = addresses or [s.strip() for s in os.getenv("COMFYUI_INSTANCES", "127.0.0.1:8188").split(",") if s.strip()]
     targets: List[str] = []
     for item in raw_list:
@@ -852,7 +880,7 @@ class TelaRunner:
         if not report["ffprobe_ok"]:
             report["issues"].append(f"未找到 ffprobe：{ffprobe_exe or '未配置'}")
         if not report["models"]["exists"]:
-            report["issues"].append(f"未找到 ComfyUI 模型目录：{models_dir or '未配置'}")
+            report["issues"].append(f"未找到 Tela 模型根目录：{models_dir or '未配置'}")
         missing_baseline = [c["label"] for c in report["models"]["baseline_checks"] if not c["ok"]]
         if missing_baseline:
             report["issues"].append("缺少基线权重：" + "、".join(missing_baseline))
@@ -941,7 +969,7 @@ class TelaRunner:
         if not tela_exe or not os.path.isfile(tela_exe):
             raise FileNotFoundError(f"未找到本机 Tela 程序：{tela_exe or '未配置'}。请在「生成线路 → 本机 Tela」配置正确路径并诊断。")
         if not models_dir or not os.path.isdir(models_dir):
-            raise FileNotFoundError(f"未找到 ComfyUI 模型目录：{models_dir or '未配置'}。请在「生成线路 → 本机 Tela」配置模型根目录。")
+            raise FileNotFoundError(f"未找到 Tela 模型根目录：{models_dir or '未配置'}。请在「生成线路 → 本机 Tela」配置模型根目录。")
         if not ffmpeg_exe or not os.path.isfile(ffmpeg_exe):
             raise FileNotFoundError(f"未找到 FFmpeg：{ffmpeg_exe or '未配置'}。请配置 FFmpeg bin 目录。")
         if not ffprobe_exe or not os.path.isfile(ffprobe_exe):
@@ -1074,7 +1102,7 @@ class TelaRunner:
         elapsed_sec = round(max(0.0, (ended - started) / 1000.0), 1)
         stage_labels = {
             "queued": "排队等待本地 GPU",
-            "freeing_vram": "自动卸载 ComfyUI 显存/内存",
+            "checking_vram": "检查 Tela 可用显存",
             "loading": "加载模型权重",
             "sampling": "Tela 采样生成中",
             "decoding": "视频/音频 VAE 解码",
@@ -1133,27 +1161,16 @@ class TelaRunner:
             if not job or job["status"] != "queued" or job_id in self._cancelled:
                 return
             job["status"] = "running"
-            job["stage"] = "freeing_vram"
+            job["stage"] = "checking_vram"
             job["started_at"] = now_ms()
         self._save_jobs()
 
-        # 启动独立 CUDA 进程 tela.exe 前，自动通知本机 ComfyUI 卸载模型并释放显存/内存，避免 OOM
-        freed_info = free_local_comfyui_memory()
         live_free_gb = detect_gpu_free_vram_gb(0)
-        if live_free_gb is None and freed_info:
-            live_free_gb = freed_info.get("vram_after_gb")
         effective_args, budget_note = clamp_vram_budget_args(job["render_args"], live_free_gb)
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
                 job["render_args"] = effective_args
-                if freed_info:
-                    msg = (
-                        f"[canvas] 已自动卸载 ComfyUI({freed_info['address']}) 模型："
-                        f"可用显存 {freed_info['vram_before_gb']}→{freed_info['vram_after_gb']}GB，"
-                        f"可用内存 {freed_info['ram_before_gb']}→{freed_info['ram_after_gb']}GB"
-                    )
-                    job["log_tail"] = (job.get("log_tail") or [])[-39:] + [msg]
                 if budget_note:
                     job["log_tail"] = (job.get("log_tail") or [])[-39:] + [budget_note]
                 if job_id not in self._cancelled:
@@ -1214,11 +1231,12 @@ class TelaRunner:
             if rc != 0 or not os.path.isfile(job["raw_output"]):
                 raise RuntimeError(format_tela_failure_summary(job.get("log_tail") or [], rc))
 
-            # FFmpeg trim & H.264/AAC faststart export
+            # Fit the full H3 sequence before H.264/AAC faststart export.
             with self._lock:
                 job["stage"] = "exporting"
             ff_args = build_ffmpeg_export_args(ffmpeg_exe, job["raw_output"], job["final_output"],
-                                               job["duration"], job.get("export_size"))
+                                               job["duration"], job.get("export_size"),
+                                               native_frames=job.get("frames"))
             ff_proc = subprocess.Popen(
                 ff_args, cwd=job["job_dir"], env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,

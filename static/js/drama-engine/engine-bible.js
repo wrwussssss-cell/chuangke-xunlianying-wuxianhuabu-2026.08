@@ -82,18 +82,22 @@
     function normalizeBible(raw) {
         const base = emptyBible();
         if (!raw || typeof raw !== 'object') return base;
-        base.characters = Array.isArray(raw.characters) ? raw.characters.map(c => ({ ...c })) : [];
+        base.characters = Array.isArray(raw.characters) ? raw.characters.map(c => {
+            const hints = uniqueStrings(characterHints(c),80);
+            const aliases = Array.isArray(c?.aliases) ? c.aliases.filter(al =>
+                typeof al === 'string' && !temporaryCharacter(al) && !temporaryCharacter(c.name)) : [];
+            return {...c, aliases, ...(hints.length ? {identityHints:hints} : {})};
+        }) : [];
         base.scenes = Array.isArray(raw.scenes) ? raw.scenes.map(s => ({ ...s })) : [];
         base.props = Array.isArray(raw.props) ? raw.props.map(p => ({ ...p })) : [];
+        if (Array.isArray(raw.assetQuestions)) base.assetQuestions = raw.assetQuestions.map(q=>({...q}));
         base.episodes = uniqueStrings(raw.episodes || [], 100);
         base.updatedAt = cleanText(raw.updatedAt, 40);
         return base;
     }
 
-    function isGenericRoleAlias(name) {
-        if (engine.skills?.isGenericRoleAlias) return engine.skills.isGenericRoleAlias(name);
-        return /^(?:老板|总裁|经理|老师|大叔|姐姐|哥哥|妹妹|弟弟|妈妈|爸爸|阿姨|叔叔|同学|同事|男友|女友|男朋友|女朋友)$/u.test(String(name || '').trim());
-    }
+    const temporaryCharacter = name=>engine.plan.temporaryCharacter(name);
+    const characterHints = row=>engine.plan.characterHints(row);
 
     function matchEntry(list, name, aliases, options = {}) {
         return engine.plan.findMergeTarget(list, name, aliases, options);
@@ -129,20 +133,36 @@
         for (const raw of groups.characters) {
             const name = cleanText(raw?.name, 80);
             if (!name || isPronounName(name)) continue;
-            const aliases = uniqueStrings(raw?.aliases, 60).filter(al => !isGenericRoleAlias(al));
+            const aliases = uniqueStrings(Array.isArray(raw.aliases) ? raw.aliases.filter(x => typeof x === 'string') : [], 60)
+                .filter(al => !temporaryCharacter(al) && !temporaryCharacter(name));
             const rawGender = normalizeGender(raw?.gender);
-            const found = matchEntry(next.characters, name, aliases, { gender: rawGender });
+            let ambiguous = false;
+            const found = matchEntry(next.characters, name, aliases, { kind:'character', gender:rawGender, row:raw,
+                onAmbiguity:()=>{ ambiguous = true; } });
+            if (ambiguous && next.characters.some(c => c.name === name)) continue;
+            const primary = found?.name || name;
+            const identityHints = uniqueStrings([...characterHints(found), ...characterHints(raw)], 80).filter(h => h !== primary);
+            const base = cleanText(found?.baseCharacter || raw.baseCharacter || raw.characterName, 80);
+            const safeAliases = uniqueStrings([...(found?.aliases || []), ...aliases, name], 60)
+                .filter(al => al !== primary && !temporaryCharacter(primary) && !temporaryCharacter(al) &&
+                    (found?.aliases?.includes(al) || !next.characters.some(other =>
+                        other !== found && (other.name === al || other.aliases?.includes(al)))));
             const rawDesc = cleanAppearanceDescription(raw?.description, 1500);
             const foundDesc = cleanAppearanceDescription(found?.description, 1500);
             const rawAppearance = cleanAppearanceDescription(raw?.appearance, 500);
             const foundAppearance = cleanAppearanceDescription(found?.appearance, 500);
             const entry = {
-                name: found?.name || name,
-                baseCharacter: found?.baseCharacter || cleanText(raw?.baseCharacter, 80),
+                ...found,
+                ...(raw.assetId ? {assetId:raw.assetId} : {}),
+                ...(raw.episodeNames ? {episodeNames:{...found?.episodeNames,...raw.episodeNames}} : {}),
+                ...(raw.resolvedName ? {resolvedName:raw.resolvedName} : {}),
+                name: primary,
+                baseCharacter: temporaryCharacter(primary) || temporaryCharacter(base) ? '' : base,
                 englishName: found?.englishName || cleanText(raw?.englishName, 80),
                 gender: found?.gender || normalizeGender(raw?.gender),
                 visualType: found?.visualType || normalizeVisualType(raw?.visualType),
-                aliases: uniqueStrings([...(found?.aliases || []), ...aliases, ...(found && found.name !== name ? [name] : [])].filter(x => x !== (found?.name || name)), 60),
+                aliases: safeAliases,
+                ...(identityHints.length ? { identityHints } : {}),
                 description: foundDesc.length >= 40 ? foundDesc : (rawDesc || foundDesc),
                 appearance: foundAppearance.length >= 30 ? foundAppearance : (rawAppearance || foundAppearance || undefined),
                 voice: found?.voice || cleanVoice(raw?.voice),
@@ -158,8 +178,13 @@
             const name = cleanText(raw?.name, 80);
             if (!name) continue;
             const aliases = uniqueStrings(raw?.aliases, 60);
-            const found = matchEntry(next.scenes, name, aliases);
+            let ambiguous = false;
+            const found = matchEntry(next.scenes, name, aliases, { kind:'scene', row:raw,
+                onAmbiguity:()=>{ ambiguous = true; } });
+            if (ambiguous && next.scenes.some(a => a.name === name)) continue;
             const entry = {
+                ...found,
+                ...(raw.assetId ? {assetId:raw.assetId} : {}),
                 name: found?.name || name,
                 aliases: uniqueStrings([...(found?.aliases || []), ...aliases, ...(found && found.name !== name ? [name] : [])].filter(x => x !== (found?.name || name)), 60),
                 timeOfDay: found?.timeOfDay || cleanText(raw?.timeOfDay, 60),
@@ -182,8 +207,13 @@
             const name = cleanText(raw?.name, 80);
             if (!name || engine.skills?.isExcludedEverydayProp?.(name,raw)) continue;
             const aliases = uniqueStrings(raw?.aliases, 60);
-            const found = matchEntry(next.props, name, aliases);
+            let ambiguous = false;
+            const found = matchEntry(next.props, name, aliases, { kind:'prop', row:raw,
+                onAmbiguity:()=>{ ambiguous = true; } });
+            if (ambiguous && next.props.some(a => a.name === name)) continue;
             const entry = {
+                ...found,
+                ...(raw.assetId ? {assetId:raw.assetId} : {}),
                 name: found?.name || name,
                 aliases: uniqueStrings([...(found?.aliases || []), ...aliases, ...(found && found.name !== name ? [name] : [])].filter(x => x !== (found?.name || name)), 60),
                 role: found?.role || cleanText(raw?.role, 120),
@@ -213,7 +243,7 @@
                 : asset.kind === 'prop'
                     ? project.bible.props
                     : [];
-        return matchEntry(list || [], asset.name, asset.aliases || [], {gender:asset.gender});
+        return matchEntry(list || [], asset.name, asset.aliases || [], {kind:asset.kind, gender:asset.gender, row:asset, assetId:asset.id});
     }
 
     // rht: nearest complete scripts first (next episode wins a tie), then chronological order.
@@ -221,7 +251,9 @@
         const episodes = project?.episodes || [];
         const here = episodes.findIndex(ep => ep === episode || (episode?.id && ep.id === episode.id));
         const candidates = episodes.map((ep, index) => ({
-            index, title: ep.title || '', pending: ep.pendingPlan, script: ep.adaptedScript || ep.script || '',
+            index, title: ep.title || '', pending: ep.pendingPlan,
+            script: ep.adaptedScript || ep.script || ep.originalSource ||
+                project.generatedOutline?.[index]?.originalSource || project.generatedOutline?.[index]?.source || '',
         })).filter(ep => ep.index !== here && !ep.pending && ep.script.trim())
             .sort((a,b) => Math.abs(a.index - here) - Math.abs(b.index - here) || b.index - a.index);
         let remaining = 30000;
@@ -232,6 +264,25 @@
             kept.push(candidate);
         }
         return kept.sort((a,b) => a.index - b.index).map(({title, script}) => ({ title, script }));
+    }
+
+    const reuseContract = '本集首次揭示人物真名时，先对照已有资产与相邻整集。能确认同一造型就沿用原 ID，首次建卡用真名。' +
+        '同一实际空间的局部视角共用场景，独立空间、不同光照时段或确有变化的造型分别保留。' +
+        '可在顶层 assetLinks 中说明已核实的复用关系，每项写 {"kind":"character|scene|prop","assetId":"已有或本次新增的 ID","name":"本集另称或局部称呼","evidence":"含该称呼的连续原文"}。' +
+        '人物只在原文明确揭名时登记，证据须包含真名和对应称呼。关系不确定写入 questions。';
+
+    function extractionGroups(raw,project,episode,source,warnings) {
+        const groups = normalizeExtractedGroups(raw);
+        return engine.castContinuity?.canonicalGroups?.(groups,raw?.assetLinks,project,
+            {...episode,adaptedScript:source},warnings) || groups;
+    }
+
+    function catalogEntry(a, episodeId) {
+        const names = a.episodeNames?.[episodeId] || [];
+        return {id:a.id,kind:a.kind,name:a.name,description:a.description || '',
+            ...(a.resolvedName ? {resolvedName:a.resolvedName} : {}),
+            ...(names.length ? {episodeNames:names} : {}),
+            ...(a.aliases?.length ? {aliases:a.aliases} : {})};
     }
 
     async function buildOrMergeProjectBible(ctx) {
@@ -257,6 +308,7 @@
             characterNotes.length ? rules.CHARACTER_NOTES_EPISODE_RULE : '',
             ruleFor('character') === 'gpt-3d' ? rules.GPT_3D_SHORT_LOOK_NOTE + '\n' + rules.GPT_3D_ASSET_NOTE : '',
             '人物 appearance 仅写发型发饰、脸型五官、标志特征、常服鞋履与固定配饰，不含临时动作、手持道具、环境或版式。',
+            reuseContract,
             contract.slice(lead + 1), skillDoc,
         ].filter(Boolean).join('\n');
         const payload = {
@@ -265,8 +317,8 @@
             episode: { title: episode?.title || '', script: source },
             ...(characterNotes.length ? { characterNotes } : {}),
             otherEpisodes: otherEpisodeScripts(project, episode),
-            existingAssets: (project?.assets || []).filter(a => !a.archived)
-                .map(({id,kind,name,description}) => ({id,kind,name,description:description || ''})),
+            existingAssets: (project?.assets || []).filter(a => !a.archived && !a.deletedAt)
+                .map(a=>catalogEntry(a, episode?.id)),
         };
         const input = '请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(payload, null, 2);
         const scriptHeadings = engine.script?.extractScriptHeadings?.(source) || [];
@@ -289,9 +341,9 @@
                 if (!attempt) continue;
                 throw new Error(retryNote);
             }
-            bible = mergeBibleIncremental(bible, raw, episode?.title || '');
+            const groups = extractionGroups(raw,project,episode,source,warnings);
+            bible = mergeBibleIncremental(bible, groups, episode?.title || '');
             warnings.push(...[raw.questions,raw.warnings].flatMap(a => Array.isArray(a) ? a : []));
-            const groups = normalizeExtractedGroups(raw);
             for (const [kind,rows] of [['character',groups.characters],['scene',groups.scenes],['prop',groups.props]]) {
                 for (const item of rows) {
                     if (item?.name && item.prompt) prompts.set(kind + ':' + item.name.trim(),item);
@@ -299,19 +351,20 @@
             }
             // Check source locations before accepting the set of assets.
             const missingScenes = [];
+            const availableScenes = [...bible.scenes,...(project?.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt)];
             const seenH = new Set();
             for (const h of scriptHeadings) {
                 const k = h.fullLabel;
                 if (seenH.has(k)) continue;
                 seenH.add(k);
-                if (!sceneCoversHeading(bible.scenes, h)) {
+                if (!sceneCoversHeading(availableScenes, h)) {
                     missingScenes.push(h);
                 }
             }
             for (const fbLoc of flashbackLocs) {
                 const fbKey = nameKey(fbLoc);
                 if (!fbKey || fbKey.length < 2) continue;
-                const alreadyCovered = bible.scenes.some(s => {
+                const alreadyCovered = availableScenes.some(s => {
                     const names = [s.name, ...(s.aliases || [])].filter(Boolean);
                     return names.some(n => {
                         const nk = nameKey(n);
@@ -375,7 +428,62 @@
                 warnings.push('「' + asset.name + '」待单卡编写：' + err.message);
             }
         }
-        return { bible, assets: mergedAssets, warnings: uniqueStrings(warnings,200) };
+        const pending = uniqueStrings(warnings,500);
+        bible = recordAssetQuestions(bible,episode,mergedAssets,pending);
+        return { bible, assets: mergedAssets, warnings: pending };
+    }
+
+    function recordAssetQuestions(bible, episode, assets, questions) {
+        if (!episode?.id) return bible;
+        const entries = [...(bible.assetQuestions || [])];
+        for (const question of uniqueStrings(questions, 500)) {
+            const assetIds = assets.filter(a => !a.archived && !a.deletedAt && [a.name,a.resolvedName,a.characterName,...(a.aliases || [])]
+                .some(label => label?.length >= 2 && question.includes(label))).map(a => a.id);
+            const prior = entries.findIndex(q=>q.episodeId===episode.id && q.question===question);
+            const record = {episodeId:episode.id,question,assetIds};
+            if (prior < 0) entries.push(record);
+            else entries[prior] = record;
+        }
+        return entries.length ? {...bible,assetQuestions:entries} : bible;
+    }
+
+    // The panel owns the pending questions. Scope them by episode and by actual
+    // bindings. A question is context for review, never a choice of card or image.
+    function segmentAssetQuestions(project, episode, segment) {
+        if (!episode || !segment) return [];
+        const ids = new Set([...(segment.assets || []),segment.sceneId,...(segment.dialogue || []).map(d=>d.characterId)].filter(Boolean));
+        const active = Array.isArray(project?.questions) ? new Set(project.questions) : null;
+        const saved = project?.bible?.assetQuestions || [];
+        const pending = saved.filter(q=>q.episodeId === episode.id && !q.resolved && (!active || active.has(q.question)));
+        // Legacy projects only have the panel list. Require a named asset and
+        // an explicit script location before including those unscoped items.
+        for (const question of active || []) {
+            if (typeof question!=='string' || saved.some(q=>q.question===question)) continue;
+            const assetIds = (project.assets || []).filter(a=>ids.has(a.id) && [a.name,a.resolvedName,a.characterName]
+                .some(label=>label?.length>=2 && question.includes(label))).map(a=>a.id);
+            if (assetIds.length) pending.push({question,assetIds,legacy:true});
+        }
+        if (!pending.length) return [];
+        const segments = episode.segments || [];
+        const index = segments.findIndex(s=>s===segment || (segment.id && s.id===segment.id));
+        const headings = s=>(engine.script?.extractScriptHeadings?.(s?.source) || []).map(h=>h.epNo+'-'+h.sceneNo);
+        const scenes = headings(segment);
+        for (let i=index-1;i>=0 && !scenes.length;i--) {
+            const last = headings(segments[i]).at(-1);
+            if (last) scenes.push(last);
+        }
+        const scoped = pending.filter(({question,assetIds,legacy})=>{
+            if (assetIds?.length && !assetIds.some(id=>ids.has(id))) return false;
+            const labels = question.match(/\d+-\d+/gu) || [];
+            if (labels.length && !labels.some(label=>scenes.includes(label))) return false;
+            // Even within a single scene, a quoted change belongs to the
+            // exact beat that contains it. Do not expose it in earlier shots.
+            const quotes = [...question.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)].map(m=>m[1])
+                .filter(q=>q.length>=2 && (segments.some(s=>s.source?.includes(q)) || episode.adaptedScript?.includes(q)));
+            if (quotes.length && !quotes.some(q=>segment.source?.includes(q))) return false;
+            return Boolean(labels.length || quotes.length || (!legacy && assetIds?.length));
+        });
+        return uniqueStrings(scoped.map(q=>q.question),500);
     }
 
     function safeFilePart(name, fallback = '未命名') {
@@ -396,7 +504,7 @@
 
         const charList = [...bible.characters];
         for (const a of assets.filter(x => x.kind === 'character')) {
-            if (!matchEntry(charList, a.name, a.aliases)) {
+            if (!matchEntry(charList, a.name, a.aliases, { kind:'character', gender:a.gender })) {
                 charList.push({
                     name: a.name, baseCharacter: a.characterName || '', englishName: a.englishName || '',
                     gender: a.gender || '', visualType: a.visualType || 'human', aliases: a.aliases || [],
@@ -520,12 +628,19 @@
     }
 
     engine.bible = {
+        temporaryCharacter,
+        characterHints,
         emptyBible,
         normalizeBible,
         mergeBibleIncremental,
         sceneCoversHeading,
         findBibleEntry,
         otherEpisodeScripts,
+        segmentAssetQuestions,
+        extractionGroups,
+        reuseContract,
+        catalogEntry,
+        recordAssetQuestions,
         buildOrMergeProjectBible,
         renderBibleWorkspaceFiles,
     };

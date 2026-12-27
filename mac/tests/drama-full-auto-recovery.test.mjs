@@ -109,7 +109,9 @@ test('首集拆段失败时，另一集仍可一路生成，续跑从首集继�
     assert.ok(saved.autoProduction.log.some(entry=>entry.text.includes('视频已回填')));
     const resumed = harness(saved);
     await resumed.run(saved.autoProduction.episodeIds,2);
-    assert.deepEqual(resumed.events,['plan E1','assets E1','prompt E1/P01','submit E1/P01','assets E2']);
+    assert.deepEqual(resumed.events,['plan E1','assets E1','prompt E1/P01','submit E1/P01']);
+    assert.ok(resumed.state().autoProduction.log.some(entry=>entry.text.includes('2/2 集') && entry.text.includes('已完成，跳过')));
+    assert.deepEqual([...resumed.state().autoProduction.episodeIds],['E1','E2']);
     assert.equal(resumed.state().autoProduction.status,'done');
     assert.equal(resumed.state().autoProduction.usage.video,2);
 });
@@ -177,7 +179,9 @@ test('编排和生成失败分别定位，视频请求恢复后只重做过期�
     assert.equal(saved.episodes[2].segments[0].outputs.length,0);
     const resumed = harness(saved);
     await resumed.run(saved.autoProduction.episodeIds,2);
-    assert.deepEqual(resumed.events,['assets E1','prompt E1/P01','submit E1/P01','submit E1/P03','assets E2']);
+    assert.deepEqual(resumed.events,['assets E1','prompt E1/P01','submit E1/P01','submit E1/P03']);
+    assert.deepEqual([...resumed.state().autoProduction.episodeIds],['E1','E2']);
+    assert.equal(resumed.state().episodes[1].segments[0].outputs.length,1);
     assert.equal(resumed.state().autoProduction.status,'done');
 });
 
@@ -258,4 +262,119 @@ test('查不到上游回执时保留原错误，单次运行没有重复提交',
         refs:[],ratio:'16:9',seconds:13,episodeId:'E1',idempotencyKey:'same-key',target:{targetId:'P01'},
     }),/Failed to fetch/u);
     assert.deepEqual(requests,['POST','GET']);
+});
+
+// Workbench and real identity engine. Keep all input, persistence and provider calls in memory.
+function castSession(initial){
+    const events=[];
+    const cast=readFileSync(new URL('../static/js/drama-engine/engine-cast-continuity.js',import.meta.url),'utf8');
+    const state=runInNewContext(cast+'\n'+studio.replace(entry,`
+        project=initial; activeEpisode='E1'; activeAsset='new';
+        commit=next=>{project=next;};
+        assetDirty=()=>false;
+        syncProjectBibleWorkspace=async()=>{};
+        message=renderAssets=()=>{};
+        effectiveConfig=()=>({providerKind:'api',providerId:'images'});
+        generateAssetReference=async a=>events.push(a.id);
+        window.DramaEngine.script={parseScriptLines:text=>[{kind:'action',text}]};
+        const second=()=>project.episodes[1];
+        return {
+            early:()=>earlyImageAssets(new Set(['prior']),second().segments[0].source,second()).map(a=>a.id),
+            single:generateImage,
+            identity:()=>characterIdentityReference(project.assets[1]),
+            check:()=>checkCharacterLooks(['new','prior'],project.assets,second().segments[0]),
+            queued:async()=>{
+                setAssetImageState=renderAssetImageStates=()=>{};
+                const original=second(), waiting={...original,segments:[]};
+                project={...project,episodes:[project.episodes[0],waiting]};
+                const candidates=project.assets.filter(a=>a.id==='other' || a.id==='prop');
+                generateAssetReference=async a=>{
+                    events.push(a.id);
+                    updateEpisode(waiting,{segments:[{...original.segments[0],assets:['other']}]});
+                };
+                return dispatchAssetImages(waiting,candidates,1,()=>{});
+            },
+            resolve:()=>resolveEpisodeCast(second()),
+            rescan:async()=>{
+                window.DramaEngine.plan={reextractEpisodeAssets:async()=>({
+                    bible:{characters:[{assetId:'prior'}]},assets:project.assets,segments:second().segments,questions:['已核对'],
+                })};
+                await extractEpisodeAssets(second(),'');
+            },
+            merge:()=>applyAssetReviewDecisions('E2',[{action:'merge',assetId:'new',targetId:'prior'}]),
+            state:()=>project,
+        };
+    })();`),{window:{},initial,events,location:{hash:''},document:{getElementById:()=>null}});
+    return {...state,events};
+}
+function castProject(){
+    const actor=(id,name,gender)=>({id,name,gender,kind:'character',versions:[],prompt:'定妆照'});
+    const assets=[actor('prior','少年','男'),actor('new','罗川','男'),actor('other','何宁','女'),
+        {id:'prop',name:'雨伞',kind:'prop',versions:[],prompt:'物品照'}];
+    return project([
+        episode('E1',[segment('past',{assets:['prior'],outputs:[output('saved')]})]),
+        episode('E2',[segment('edit',{source:'△少年真名是罗川。何宁拿起雨伞。',assets:['new','other','prop'],
+            dialogue:[{speaker:'罗川',characterId:'new',text:'我在。'}],chenyuRefs:['prop','new','other']})],{assetsConfirmed:true}),
+    ],{assets,questions:['保留']});
+}
+
+test('拆段期间延后待核对的跨集身份，独立人物和道具仍可并发。项目范围单张出图按实际归属集检查',async()=>{
+    const initial=castProject(), h=castSession(initial);
+    assert.deepEqual([...h.early()],['other','prop']);
+    await h.single();
+    assert.deepEqual(h.events,[]);
+    const ep=h.state().episodes[1], updated=ep.segments[0];
+    assert.deepEqual([...updated.assets],['prior','other','prop']);
+    assert.deepEqual([...updated.chenyuRefs],['prop','prior','other']);
+    assert.equal(updated.dialogue[0].characterId,'prior');
+    assert.equal(updated.dialogue[0].text,'我在。');
+    assert.equal(ep.assetsConfirmed,false);
+    assert.equal(h.state().episodes[0],initial.episodes[0]);
+    assert.equal(await h.resolve(),true);
+    assert.equal(h.state().episodes[1],ep);
+});
+
+test('重新识别同时保存总表、待核对项和已确认的资产复用，保留原先项目疑问',async()=>{
+    const h=castSession(castProject());
+    await h.rescan();
+    assert.equal(h.state().bible.characters[0].assetId,'prior');
+    assert.deepEqual([...h.state().questions],['保留','已核对']);
+    assert.equal(h.state().episodes[1].segments[0].assets[0],'prior');
+    assert.deepEqual(h.events,[]);
+});
+
+test('体检手动合并仅改本集未锁段落，历史集、成片、待回执、首稿、锁定图片和原卡均保留',()=>{
+    const initial=castProject(), next=initial.episodes[1];
+    initial.episodes[0].segments.push(segment('old',{assets:['new']}));
+    for(const [i,extra] of [{outputs:[output('clip')]},{task:{id:'paid'}},{requestKey:'key'},
+        {prompt:'手写'},{versions:{new:'locked'}}].entries()) next.segments.push(segment('keep'+i,{assets:['new'],...extra}));
+    const before=JSON.stringify(initial), h=castSession(initial);
+    assert.equal(h.merge(),1);
+    const after=h.state();
+    assert.equal(after.episodes[0],initial.episodes[0]);
+    assert.equal(after.assets,initial.assets);
+    assert.equal(after.episodes[1].segments[0].assets[0],'prior');
+    for(const [i,s] of next.segments.entries()) if(i) assert.equal(after.episodes[1].segments[i],s);
+    assert.equal(JSON.stringify(initial),before);
+    assert.equal(h.merge(),0);
+    const separate=castProject();
+    separate.assets[1].castDistinct=['prior'];
+    assert.equal(castSession(separate).merge(),0);
+});
+
+test('拆段在预派单排队期间落盘，待出图候选改用最终绑定，被移除的物品不发单',async()=>{
+    const h=castSession(castProject());
+    const result=await h.queued();
+    assert.deepEqual(h.events,['other']);
+    assert.equal(result.completed,1);
+    assert.equal(result.failures.length,0);
+});
+
+test('已手动区分的两人即使同名也不借用对方的定妆图，不按同一人双造型拦截',()=>{
+    const initial=castProject();
+    Object.assign(initial.assets[0],{name:'小林',adopted:'face',versions:[{id:'face',url:'/assets/face.png'}]});
+    Object.assign(initial.assets[1],{name:'小林',castDistinct:['prior']});
+    const h=castSession(initial);
+    assert.equal(h.identity(),null);
+    assert.doesNotThrow(h.check);
 });

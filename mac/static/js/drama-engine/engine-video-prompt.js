@@ -433,6 +433,25 @@
         });
     }
 
+    // Only map roles in shots already bound to a confirmed successor. Keep spoken text verbatim.
+    function linkedShotCast(storyboard, mappedDialogue, refs, assets, linked) {
+        if (!linked?.size) return {storyboard,mappedDialogue};
+        const ids = list => Array.isArray(list) ? [...new Set(list.map(id=>linked.get(id)?.id || id))] : list;
+        const lines = list => !Array.isArray(list) ? list : list.map(line=>{
+            let target = linked.get(line.characterId);
+            if (!target && !line.characterId && line.speaker) {
+                const previous = assets.filter(a=>a.kind==='character' && a.name===line.speaker);
+                if (previous.length===1) target=linked.get(previous[0].id);
+            }
+            return target ? {...line,characterId:target.id,speaker:target.name,
+                subject:refs.find(r=>r.id===target.id)?.subject} : line;
+        });
+        return {mappedDialogue:lines(mappedDialogue),storyboard:{...storyboard,
+            characterIds:ids(storyboard.characterIds),voiceOnlyCharacterIds:ids(storyboard.voiceOnlyCharacterIds),
+            shots:storyboard.shots.map(shot=>({...shot,visibleCharacterIds:ids(shot.visibleCharacterIds),
+                dialogue:lines(shot.dialogue)}))}};
+    }
+
     function resolveRef(token, pool) {
         if (token == null || token === '' || !Array.isArray(pool) || !pool.length) return null;
         const raw = String(token).trim();
@@ -587,6 +606,8 @@
 
         // 1) Bidirectional backfill from projectAssets (AIFISHER Omt rule: scene/character in shots auto-attaches even if missing from segment.assets!)
         const projPool = Array.isArray(projectAssets) ? projectAssets : [];
+        const linked = engine.castContinuity?.sharedSources?.(allRefs.map(r=>r.id),projPool);
+        ({storyboard,mappedDialogue} = linkedShotCast(storyboard,mappedDialogue,allRefs,projPool,linked));
         const hasAssetId = (id) => Boolean(id && allRefs.some(r => r.id === id));
         const pushBackfill = (asset) => {
             if (!asset || hasAssetId(asset.id)) return null;
@@ -598,7 +619,7 @@
         };
 
         const projScenes = projPool.filter(a => a?.kind === 'scene');
-        const projChars = projPool.filter(a => a?.kind === 'character');
+        const projChars = projPool.filter(a => a?.kind === 'character' && !linked?.has(a.id));
         const projProps = projPool.filter(a => a?.kind === 'prop');
         const performers=characterPool(references,projChars);
         const shotCast=new Map();
@@ -1148,7 +1169,7 @@
         const next = index>=0 ? ordered[index+1] : null;
         const lines = s=>String(s?.source || '').split(/\r?\n/u).map(l=>l.trim()).filter(Boolean);
         const state = s=>{
-            const board = s.storyboardData || s.storyboard;
+            const board = s.storyboardData || s.cameraHandoff || s.storyboard;
             const last = board?.shots?.at(-1);
             const lastShot = cleanText(last?.action,2200);
             const sceneId = last?.sceneId || board?.sceneId || s.sceneId;
@@ -1161,7 +1182,9 @@
             const shared = frames.find(shot=>/(?:站|坐|靠|挨|蹲|停|立)在[^，。；]{0,14}[左右]|并肩/u.test(shot.action)) ||
                 frames.find(shot=>/[左右](?:侧|方|后|前|边)/u.test(shot.action));
             const lastTogether = cleanText(shared?.action,1100).split(/音效[：:]/u)[0];
-            return {sceneId,lastShot,endState,...(lastTogether && {lastTogether})};
+            const handoff=board?.handoff;
+            return {sceneId,lastShot,endState,...(lastTogether && {lastTogether}),
+                ...(handoff && {handoff})};
         };
         const tail = prev && state(prev);
         const previous = prev ? {
@@ -1184,7 +1207,7 @@
         if (index>0 && scene) {
             for (const s of ordered.slice(0,index)) {
                 if (!compatible(s)) continue;
-                const board=s.storyboardData || s.storyboard;
+                const board=s.storyboardData || s.cameraHandoff || s.storyboard;
                 const axis=board?.sceneAxis || board?.blocking?.split(/[。；\n]/u)
                     .find(t=>/轴线|机位固定|摄影机固定/u.test(t) && /[左右]|朝向/u.test(t));
                 if (axis) { pair.sceneAnchor=cleanText(axis,360); break; }
@@ -1194,7 +1217,7 @@
         if (prev && segment.sceneId && segment.sceneId!==tail.sceneId) {
             for (const last of ordered.slice(0,index).reverse()) {
                 if (!compatible(last)) continue;
-                const board = last.storyboardData || last.storyboard;
+                const board = last.storyboardData || last.cameraHandoff || last.storyboard;
                 const saved = state(last);
                 // An insert can end a segment whose main scene has not changed.
                 // Never pass the insert's end state as the return location.
@@ -1219,7 +1242,7 @@
 
     // Supply the same current evidence to planning, writing and review. Keep a
     // picture's baseline separate from the actions that change it on screen.
-    function performanceContext(segment,references,project,{includePictures=true}={}) {
+    function performanceContext(segment,references,project,{includePictures=true,episode}={}) {
         const assets=new Map((project.assets || []).filter(a=>!a.archived).map(a=>[a.id,a]));
         const appearances={}, readableText={};
         for (const ref of references) {
@@ -1232,7 +1255,7 @@
             const present=text.filter(t=>typeof t==='string' && t.trim() && segment.source?.includes(t));
             if (present.length) readableText[ref.id]=present;
         }
-        const lines=engine.script?.parseScriptLines?.(segment.source || '') || [];
+        const lines=engine.script?.parseScriptLines?.(episode ? shootingText(episode,segment) : segment.source || '') || [];
         const timing=engine.plan?.segmentSeconds && lines.flatMap(line=>{
             const seconds=engine.plan.segmentSeconds([line]);
             return seconds>0 ? [{line:line.line,kind:line.kind,seconds:Math.round(seconds*10)/10}] : [];
@@ -1250,6 +1273,7 @@
         const index=(episode?.segments || []).findIndex(s=>s.id===segment.id);
         const preceding=extractPrecedingSceneText(episode,index,segment);
         return {
+            direction:{[segment.id]:directionEvidence(episode,segment,project)},
             neighbours:{[segment.id]:neighboursOf(episode,segment,references)},
             ...(beats && {plannedBeats:{[segment.id]:beats}}),
             ...(layouts && {scenePhotoLayouts:layouts}),
@@ -1287,7 +1311,7 @@
         const activeById = new Map(active.map(a=>[a.id,a]));
         const rows = segments.map(seg => ({
             id:seg.id, episodeId:seg.episodeId || episode?.id,
-            title:seg.title, sourceText:seg.source || '', prompt:seg.prompt || '', duration:seg.seconds || 12,
+            title:seg.title, sourceText:(episode?.segments?.some(s=>s.id===seg.id) ? shootingText(episode,seg) : seg.source) || '', prompt:seg.prompt || '', duration:seg.seconds || 12,
             assetIds:seg.assets || references.map(r=>r.id), sceneId:seg.sceneId,
             ...engine.plan?.bindingPresence?.(seg.presence,activeById),storyboard:asBoard(seg.storyboardData),
         }));
@@ -1398,7 +1422,7 @@
         const scope=directed && {...ctx,segment:target,instruction:cleanInst};
         const batch=directed && createCameraBatch({...scope,segments:[target]});
         const plan=batch && await batch.plan(scope);
-        if (plan?.plan) payload.cameraPlan=[plan.plan];
+        if (plan?.plan && !plan.plan.unplanned) payload.cameraPlan=[plan.plan];
         const result=await checkedStudioCall(ctx,studioSystem(skill,contract),payload,'定向修改 · '+(target.name || target.title), raw=>{
             const questions = Array.isArray(raw?.questions) ? raw.questions : [];
             if (isAsset) {
@@ -1536,7 +1560,7 @@
 
     function finishStoryboard(ctx, raw, characters = []) {
         const {segment,project} = ctx;
-        const {lines,bound,sounds} = segmentLines(ctx,raw?.shots);
+        const {lines,bound:originalLines,sounds} = segmentLines(ctx,raw?.shots);
         const projectAssets = (project.assets || []).filter(a=>!a.archived);
         const references = (ctx.references || []).map(r=>isCharacterRef(r) ? withProjectIdentity(r,projectAssets) : {...r});
         const pool = [...references,...projectAssets.filter(a=>!references.some(r=>r.id===a.id))
@@ -1549,8 +1573,10 @@
             const index = projectAssets.findIndex(a=>a.id===ref.id);
             if (index>=0) projectAssets[index] = {...projectAssets[index],englishName:ref.englishName,voice:ref.voice};
         }
-        const storyboard = normalizeStructuredStoryboard(raw,pool,lines);
-        if (!storyboard) invalid('未返回有效的结构化分镜 JSON，需要 blocking、shots 数组与 endState。');
+        const board = normalizeStructuredStoryboard(raw,pool,lines);
+        if (!board) invalid('未返回有效的结构化分镜 JSON，需要 blocking、shots 数组与 endState。');
+        const linked = engine.castContinuity?.sharedSources?.(references.map(r=>r.id),projectAssets);
+        const {storyboard,mappedDialogue:bound} = linkedShotCast(board,originalLines,references,projectAssets,linked);
         // Existing boards may still use the base ID for a split thought. Only
         // remap an unclaimed template, leaving all voice/text validation intact.
         for (const cue of bound) {
@@ -1579,22 +1605,47 @@
     }
 
 
-    // Direct speech is handled by reboard alone. These two cases require deciding
-    // what can be shown independently of the speaker and reviewing the resulting cuts.
+    // Every directed dramatic scene has blocking, including dialogue and silent action.
     function needsCameraPlan(segment) {
-        const text = String(segment.source || '');
-        return /^\s*△\s*群聊文字[：:]/mu.test(text) ||
-            engine.script?.parseScriptLines?.(text).some(line=>line.kind==='voiceover') ||
-            segment.messages?.length>0 ||
-            (segment.dialogue || []).some(d=>d.voiceover || d.phoneOnly || d.remoteCutaway ||
-                ['inner','voiceover','message','phone'].includes(d.mode));
+        return Boolean(segment && !segment.archived && !segment.deletedAt &&
+            (segment.source?.trim() || segment.dialogue?.length || segment.messages?.length));
+    }
+
+    function shootingText(episode,segment,trace=engine.script?.traceOriginalSource?.(episode,segment)) {
+        if (trace?.originalSourceTrace?.status!=='anchored') return segment.source;
+        return engine.script.performanceOrder?.(segment.source,trace.originalSourceText) || segment.source;
+    }
+
+    function directionEvidence(episode,segment,project) {
+        const trace=engine.script?.traceOriginalSource?.(episode,segment);
+        const assetQuestions=engine.bible?.segmentAssetQuestions?.(project,episode,segment) || [];
+        const lines=engine.script?.parseScriptLines?.(shootingText(episode,segment,trace) || '') || [];
+        const load=lines.map(line=>engine.plan?.lineLoad?.(line)).filter(Boolean);
+        const round=v=>Math.round(v*10)/10;
+        const speech=round(load.reduce((n,l)=>n+l.speech+l.over,0));
+        const holds=round(load.reduce((n,l)=>n+(l.hold || 0),0));
+        const capacity={seconds:segment.seconds,spokenSeconds:speech,holdSeconds:holds,
+            actionSeconds:round(load.reduce((n,l)=>n+l.action,0)),
+            unoccupiedSeconds:round(Math.max(0,(segment.seconds || 0)-speech-holds))};
+        return {...trace,...(assetQuestions.length && {assetQuestions}),capacity};
+    }
+
+    function timedPlan(row,seconds) {
+        const costs=row.beatSeconds;
+        if (!Array.isArray(costs) || costs.length!==row.plan.length ||
+            !costs.every(t=>Number.isFinite(t) && t>0)) {
+            const {beatSeconds,...withoutEstimates}=row;
+            return withoutEstimates;
+        }
+        const requiredSeconds=Math.round(costs.reduce((n,t)=>n+t,0)*100)/100;
+        return {...row,requiredSeconds,overBudget:requiredSeconds>seconds};
     }
 
     function boardCues(ctx) {
         const {segment,references=[]} = ctx;
         const {bound,sounds}=segmentLines({...ctx,references});
         const id=segment.id || 'seg_current';
-        const performance=performanceContext(segment,references,ctx.project,{includePictures:false});
+        const performance=performanceContext(segment,references,ctx.project,{includePictures:false,episode:ctx.episode});
         return {
             // studioDocument already binds selected appearances to its asset rows.
             ...(Object.keys(performance).length && {performance:{[id]:performance}}),
@@ -1622,13 +1673,14 @@
             }).filter(Boolean),
         })) : String(segment.source||'').split(/\n/u).filter(s=>/^\s*△\s*群聊文字[：:]/u.test(s))
             .map(sourceText=>({sourceText}));
-        return {id:segment.id,sourceText:segment.source,duration:segment.seconds,
+        return {id:segment.id,sourceText:shootingText(episode,segment),duration:segment.seconds,
             instruction:instruction || undefined,referencePrompt:instruction ? segment.prompt : undefined,
             scene:names[segment.sceneId],sceneId:segment.sceneId,assets:names,
+            ...directionEvidence(episode,segment,project),
             ...engine.plan?.bindingPresence?.(segment.presence,new Map(active.map(a=>[a.id,a]))),
             neighbours:neighbours[segment.id],precedingSceneText:precedingSceneText?.[segment.id],
             plannedBeats:plannedBeats?.[segment.id],scenePhotoLayouts,
-            ...performanceContext(segment,references,project),
+            ...performanceContext(segment,references,project,{episode}),
             pictureAssetIds:references.filter(r=>r.mode==='image' && !r.voiceOnlyInSegment).map(r=>r.id),
             dialogue:bound.map(({characterId,speaker,text,mode,voiceover})=>({characterId,
                 speakerName:person(characterId) || speaker,text:sanitizeSpokenText(text),mode,voiceover})),
@@ -1667,10 +1719,21 @@
         }
     }
 
+    function approvedHandoff(result,review) {
+        const handoff={};
+        for (const k of ['time','inProgress','positions','appearance','objects']) {
+            const text=review.handoff?.[k];
+            if (typeof text==='string' && text.trim()) handoff[k]=cleanText(text,400);
+        }
+        // Only checked final state crosses cuts. Proposals and rejected edits never do.
+        return Object.keys(handoff).length ? {...result,storyboard:{...result.storyboard,handoff}} : result;
+    }
+
     function applyCameraReview(entry,review) {
         const {result,ctx}=entry;
         const board=result.storyboard;
-        const changes=review.changes;
+        const recut=review.recut;
+        const changes=review.changes ?? (recut ? [] : undefined);
         if (!Array.isArray(changes)) throw new Error('未返回镜头修改清单');
         const notes=Array.isArray(review.questions)?review.questions.filter(q=>typeof q==='string' && q.trim()):[];
         const questions=[...new Set([...(result.questions || []),...notes])];
@@ -1694,9 +1757,9 @@
                 /<\s*\/?(?:Subject|Picture|d)\b|\[Shot\s/iu.test(review[key])) throw new Error('审片站位或末帧格式异常');
             updates[key]=review[key].trim();
         }
-        if (!changes.length && !Object.keys(updates).length) return notes.length ? {...result,questions} : undefined;
+        if (!changes.length && !Object.keys(updates).length && !recut) return notes.length ? {...result,questions} : undefined;
         const seen=new Set();
-        const shots=board.shots.map(shot=>({...shot,
+        let shots=board.shots.map(shot=>({...shot,
             sceneId:updates.sceneId && shot.sceneId===board.sceneId ? updates.sceneId : shot.sceneId}));
         for (const patch of changes) {
             const n=patch?.shot;
@@ -1714,7 +1777,22 @@
             if (n===shots.length) checkLastFrame(action,shot.action,updates.endState || board.endState);
             shot.action=action;
         }
-        if (updates.endState && updates.endState!==board.endState && !seen.has(shots.length)) {
+        if (recut) {
+            // If a single action patch cannot make the beat playable, allow a local
+            // reboard in the same review. Do not rewrite the episode or its speech.
+            if (changes.length || !Array.isArray(recut) || !recut.length || !updates.endState ||
+                recut.some(s=>!s || typeof s.action!=='string' || !s.action.trim() ||
+                    !Array.isArray(s.dialogue) || !Array.isArray(s.visibleCharacterIds) ||
+                    /<\s*\/?(?:Subject|Picture|d)\b|\[Shot\s/iu.test(s.action))) throw new Error('本段重排缺少完整镜头或末帧');
+            const inline=list=>JSON.stringify(list.flatMap(s=>Array.from(s.action.matchAll(/（(?:画外|声源|画面中)[^）\n]*）[：:]\s*“([^”\n]+)”/gu),m=>m[0])));
+            if (inline(shots)!==inline(recut)) throw new Error('镜头重排改变了行内人声');
+            for (const shot of recut) {
+                if (shot.sceneId) checkedId(shot.sceneId,'scene');
+                for (const id of shot.visibleCharacterIds) checkedId(id,'character');
+            }
+            shots=recut;
+        }
+        if (!recut && updates.endState && updates.endState!==board.endState && !seen.has(shots.length)) {
             throw new Error('审片修改了末帧但没有提供对应末镜');
         }
         // Reuse the same voice, reference and shot validation as first compilation.
@@ -1732,7 +1810,10 @@
             throw new Error('审片改变了拍摄对象或地点');
         }
         if (revised.checks.some(note=>!result.checks?.includes(note))) throw new Error('修改引入新的连续性冲突');
-        const cues=b=>JSON.stringify(b.shots.map(s=>s.dialogue.map(d=>[d.characterId,d.text,d.voiceover])));
+        const cues=b=>{
+            const perShot=b.shots.map(s=>s.dialogue.map(d=>[d.characterId,d.text,d.voiceover]));
+            return JSON.stringify(recut ? perShot.flat() : perShot);
+        };
         if (cues(board)!==cues(revised.storyboard)) throw new Error('台词或声源变化');
         // A persisted draft can have pruned references. Compare against that draft,
         // not just the pre-composition input, when the review restores a reference.
@@ -1757,7 +1838,7 @@
             const script=episode.adaptedScript || episode.source || episode.originalSource || episode.segments.map(s=>s.source).join('\n');
             const data={segments:targets.map(segment=>directorInput(segment.id===ctx.segment.id ? ctx :
                 {episode,segment,project})),...(script.length<30000 && {episodeScript:script})};
-            const response=await task('CAMERA_PLAN',data,'规划画外音与群聊镜头 · '+items.length+' 段');
+            const response=await task('CAMERA_PLAN',data,'规划动作、声画与交接 · '+items.length+' 段');
             const plans=matchingSegments(response,items);
             for (const plan of plans.values()) {
                 if (!Array.isArray(plan.plan) || !plan.plan.length || !plan.plan.every(t=>typeof t==='string' && t.trim())) {
@@ -1776,15 +1857,15 @@
                     return new Map();
                 });
                 const plans=await pendingPlans;
-                if (planWarning) return {warning:planWarning};
-                const plan=plans.get(info.id);
+                // A missing proposal must not bypass review of a usable first draft.
+                const plan=planWarning ? {id:info.id,unplanned:true,plan:[]} : timedPlan(plans.get(info.id),info.duration);
                 entries.set(info.id,{ctx,info,plan});
-                return {plan};
+                return {plan,warning:planWarning};
             },
             resume(ctx,plan,result,save) {
                 const info=items.find(s=>s.id===ctx.segment.id);
                 if (!info || info.sourceText!==ctx.segment.source || info.duration!==ctx.segment.seconds ||
-                    !Array.isArray(plan?.plan) || !plan.plan.length || plan.id!==info.id ||
+                    !Array.isArray(plan?.plan) || (!plan.plan.length && !plan.unplanned) || plan.id!==info.id ||
                     !result?.storyboard?.shots?.length || !Array.isArray(result.compiledRefs)) return false;
                 entries.set(info.id,{ctx,info,plan,result,save});
                 return true;
@@ -1798,8 +1879,8 @@
                 entries.clear();
                 if (!reviewing.length) return;
                 const segments=reviewing.map(({info,plan,result,ctx})=>({
-                    ...directorInput(ctx,result.storyboard.shots),originalSourceText:info.sourceText,plan:plan.plan,storyboard:result.storyboard,
-                    checks:result.checks || [],
+                    ...directorInput(ctx,result.storyboard.shots),plan:plan.plan,proposal:plan,storyboard:result.storyboard,
+                    checks:[...new Set([...(result.checks || []),...(result.questions || [])])],
                     characters:Object.fromEntries(result.compiledRefs.filter(isCharacterRef).map(r=>[r.id,r.name])),
                 }));
                 const sceneIds=new Set(reviewing.flatMap(({ctx,result})=>[...(ctx.references || []),...result.compiledRefs]
@@ -1821,7 +1902,8 @@
                     let revised;
                     try { revised=applyCameraReview(entry,reviewed.get(entry.info.id)); }
                     catch (error) { report(entry,error.message); continue; }
-                    entry.save({...(revised || entry.result),cameraPending:false});
+                    const final=approvedHandoff(revised || entry.result,reviewed.get(entry.info.id));
+                    entry.save({...final,cameraPending:false});
                 }
             },
         };
@@ -1834,7 +1916,7 @@
         const skillDoc = await engine.skills.getVideoPromptInstructions('drama');
         const segIndex = (episode?.segments || []).findIndex(s=>s.id===segment.id);
         const previous = segIndex>0 && episode.segments.slice(0,segIndex).reverse().find(s=>!s.archived && !s.deletedAt);
-        const legacy = previous?.prompt && !previous.storyboardData && !previous.storyboard && !previous.endState;
+        const legacy = previous?.prompt && !previous.storyboardData && !previous.cameraHandoff && !previous.storyboard && !previous.endState;
         const batch=ctx.cameraBatch || (ctx.cameraDirection && needsCameraPlan(segment) &&
             createCameraBatch({...ctx,segments:[segment]}));
         const plan=batch ? await batch.plan(ctx) : null;
@@ -1847,7 +1929,7 @@
                 {...segment,id:segId,prompt:'',storyboardData:null}],references),
             requestedSegmentIds:[segId],
             ...boardCues(ctx),
-            ...(plan?.plan && {cameraPlan:[plan.plan]}),
+            ...(plan?.plan && !plan.plan.unplanned && {cameraPlan:[plan.plan]}),
             ...storyboardContext(episode,{...segment,id:segId},references,project),
         };
         if (segment.holdFinalFrame) payload.holdFinalFrame = segment.finalFrameDescription;

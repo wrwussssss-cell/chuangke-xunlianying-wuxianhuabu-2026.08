@@ -87,64 +87,117 @@
         return /^(?:老板|总裁|经理|老师|大叔|姐姐|哥哥|妹妹|弟弟|妈妈|爸爸|阿姨|叔叔|同学|同事|男友|女友|男朋友|女朋友)$/u.test(String(name || '').trim());
     }
 
+    function temporaryCharacter(name) {
+        return Boolean(name && (engine.castContinuity?.temporary?.(name) || isGenericRoleAlias(name) ||
+            /(?:少女|少年|男孩|女孩|男生|女生|男子|女子|男人|女人|姑娘|孩童)$/u.test(nameKey(name))));
+    }
+
+    function characterHints(row) {
+        if (!row) return [];
+        return [row.identityHints, row.aliases, [row.baseCharacter, row.characterName]]
+            .flatMap(values => Array.isArray(values) ? values : [])
+            .filter(x => typeof x === 'string').map(x => cleanText(x, 80)).filter(x => x && x !== row.name);
+    }
+
     function findAssetByName(assets, kind, rawName, options = {}) {
         const target = cleanText(rawName, 100);
         if (!target) return null;
-        const targetGender = options.gender ? normalizeGender(options.gender) : '';
-        const genderConflict = (a) => {
-            const itemGender = normalizeGender(a?.gender);
-            return Boolean(a.kind === 'character' && targetGender && itemGender && targetGender !== '无' && itemGender !== '无' && targetGender !== itemGender);
-        };
-        const exact = assets.find(a => (!kind || a.kind === kind) && !genderConflict(a) && (a.id === target || a.name === target));
-        if (exact) return exact;
-        const key = ageBaseKey(target);
-        if (!key) return null;
-        const targetQual = qualifierKey(target);
-        return assets.find(a => {
-            if (kind && a.kind !== kind) return false;
-            if (genderConflict(a)) return false;
-            const itemQual = qualifierKey(a.name);
-            if (ageBaseKey(a.name) === key && targetQual === itemQual) return true;
-            if (a.kind === 'character' && !targetQual && a.characterName && ageBaseKey(a.characterName) === key && !itemQual) return true;
-            return Array.isArray(a.aliases) && a.aliases.some(al =>
-                !isGenericRoleAlias(al) && ageBaseKey(al) === key && targetQual === qualifierKey(al)
-            );
-        }) || null;
+        const pool = assets.filter(a => !a.archived && !a.deletedAt && (!kind || a.kind === kind));
+        const byId = pool.find(a => a.id === target);
+        if (byId) return byId;
+        return findMergeTarget(pool, target, options.aliases, {...options, kind});
     }
 
     function activeVisualAsset(a) {
         return Boolean(a?.id && !a.archived && !a.deletedAt && a.entityType !== 'voice_only');
     }
 
-    // A shared alias identifies the person/location, not their costume or time of day.
-    // Use the same comparison for the bible and the persistent asset cards.
+    // A different true name sharing a third alias is not evidence of identity.
+    // Only an explicit card id or an unambiguous primary name / direct alias can match.
     function findMergeTarget(list, name, aliases = [], options = {}) {
-        const target = cleanText(name,100);
+        const target = cleanText(name, 100);
         if (!target) return null;
+        const row = options.row || {};
         const gender = normalizeGender(options.gender);
         const qualifier = qualifierKey(target);
         const compatible = list.filter(item => {
-            if (qualifierKey(item.name) !== qualifier) return false;
+            if (item.archived || item.deletedAt || (options.kind && item.kind && item.kind !== options.kind)) return false;
+            if (row.assetId && item.assetId && row.assetId !== item.assetId) return false;
+            const kind = options.kind || item.kind;
+            if (kind === 'scene') return compatibleScenes(item, {...row,name:target});
+            const resolved = kind === 'character' &&
+                (item.resolvedName === target || item.localNames?.includes(target) || row.resolvedName === item.name);
+            if (!resolved && qualifierKey(item.name) !== qualifier) return false;
+            if (kind !== 'character') return true;
             const other = normalizeGender(item.gender);
-            return !(gender && other && gender !== '无' && other !== '无' && gender !== other);
+            return !(gender && other && gender !== other) &&
+                (!row.visualType || !item.visualType || normalizeVisualType(row.visualType) === normalizeVisualType(item.visualType));
         });
-        const key = ageBaseKey(target);
-        const byName = compatible.find(item => item.name === target) ||
-            compatible.find(item => key && ageBaseKey(item.name) === key);
-        if (byName) return byName;
-        const matchesAlias = (values, label) => !isGenericRoleAlias(label) &&
-            (values || []).some(a => !isGenericRoleAlias(a) && ageBaseKey(a) === ageBaseKey(label) &&
-                (!qualifierKey(a) || qualifierKey(a) === qualifier));
-        const candidates = compatible.filter(item =>
-            matchesAlias(item.aliases,target) || matchesAlias(aliases,item.name));
-        return candidates.length === 1 ? candidates[0] : null;
+        const unique = candidates => {
+            if (candidates.length > 1) options.onAmbiguity?.(target);
+            return candidates.length === 1 ? candidates[0] : null;
+        };
+        const id = row.assetId || options.assetId;
+        if (id) {
+            const matches = compatible.filter(item => (item.assetId || item.id) === id);
+            if (matches.length) return unique(matches);
+        }
+        const keyFor = (value,kind) => kind === 'character' ? ageBaseKey(value) : nameKey(value);
+        const primary = compatible.filter(item => {
+            const kind = options.kind || item.kind;
+            return item.name === target || (keyFor(target,kind) && keyFor(target,kind) === keyFor(item.name,kind));
+        });
+        if (primary.length) return unique(primary);
+        return unique(compatible.filter(item => {
+            const kind = options.kind || item.kind;
+            if (kind === 'character') {
+                if (item.localNames?.includes(target)) return true;
+                if (temporaryCharacter(target) || temporaryCharacter(item.name)) {
+                    return item.resolvedName === target || row.resolvedName === item.name;
+                }
+                if (!qualifier && item.characterName && !temporaryCharacter(item.characterName) &&
+                    !qualifierKey(item.characterName) && ageBaseKey(item.characterName) === ageBaseKey(target)) return true;
+            }
+            const matchesAlias = (values, label) =>
+                Array.isArray(values) && values.some(a => typeof a === 'string' && a &&
+                    (kind !== 'character' || !temporaryCharacter(a)) &&
+                    keyFor(a,kind) === keyFor(label,kind) &&
+                    (!qualifierKey(a) || qualifierKey(a) === qualifierKey(label)));
+            return matchesAlias(item.aliases,target) || matchesAlias(aliases,item.name) ||
+                (kind === 'scene' && sceneDetailOf(item,{...row,name:target}));
+        }));
+    }
+
+    // A camera detail must belong to a documented object in this precise space.
+    // Prefix overlap alone would collapse separate rooms in the same building.
+    function sceneDetailOf(space, detail) {
+        const parent = nameKey(space.name);
+        const label = nameKey(detail.name);
+        if (parent.length < 2 || !Array.isArray(space.inventory)) return false;
+        return space.inventory.some(item=>{
+            const object = nameKey(item);
+            if (object.length < 2 || !label.endsWith(object)) return false;
+            const owner = label.slice(0,-object.length).replace(/的$/u,'');
+            return owner === parent || (owner.length >= 3 && parent.endsWith(owner));
+        });
+    }
+
+    const night = /(?:^|[（(·\s])(?:夜|晚|深夜|晚上|夜晚|凌晨|前夜|雨夜|雪夜)(?:$|[（()）·\s])/u;
+    const daylight = /(?:^|[（(·\s])(?:日|白天|早晨|清晨|上午|中午|正午|午后|下午)(?:$|[（()）·\s])/u;
+    function compatibleScenes(a,b) {
+        const left = [a.name,a.timeOfDay].join(' '), right = [b.name,b.timeOfDay].join(' ');
+        if ((daylight.test(left) && night.test(right)) || (night.test(left) && daylight.test(right))) return false;
+        if (/回忆|闪回|前夜/u.test(left) !== /回忆|闪回|前夜/u.test(right)) return false;
+        const sceneQualifier = row=>String(row.name || '').normalize('NFKC').includes('(') ? qualifierKey(row.name) : '';
+        const qa = sceneQualifier(a), qb = sceneQualifier(b);
+        if (qa === qb) return true;
+        // A time may be supplied as a field or as the name's qualifier.
+        return (!qa || qa === b.timeOfDay) && (!qb || qb === a.timeOfDay);
     }
 
     function sceneHeadingCandidates(assets, headingInfo) {
         if (!headingInfo?.sceneName) return [];
         const hTime = String(headingInfo.timeOfDay || qualifierKey(headingInfo.sceneName));
-        const night = /(?:^|[（(·\s])(?:夜|晚|深夜|晚上|夜晚|凌晨|前夜|雨夜|雪夜)(?:$|[（()）·\s])/u;
-        const daylight = /(?:^|[（(·\s])(?:日|白天|早晨|清晨|上午|中午|正午|午后|下午)(?:$|[（()）·\s])/u;
         const hIsFlashback = /回忆|闪回|前夜/u.test(hTime + headingInfo.sceneName);
         const scenes = (assets || []).filter(a => {
             if (!activeVisualAsset(a) || a.kind !== 'scene') return false;
@@ -155,8 +208,8 @@
         });
         if (!scenes.length) return [];
         // 1) Exact or fullLabel match
-        const direct = scenes.find(s => s.name === headingInfo.fullLabel);
-        if (direct) return [direct];
+        const direct = scenes.filter(s => s.name === headingInfo.fullLabel);
+        if (direct.length) return direct;
         // 2) Core location overlap with compatible time-of-day
         const hBase = nameKey(headingInfo.sceneName);
         const hIsNight = /夜|晚|深夜|凌晨|前夜/u.test(hTime);
@@ -188,7 +241,8 @@
             const name = cleanText(raw?.name, 80);
             if (!name || (kind === 'character' && isPronounName(name))) return null;
             const aliases = Array.isArray(raw?.aliases)
-                ? raw.aliases.map(x => cleanText(x, 60)).filter(x => x && (kind !== 'character' || !isGenericRoleAlias(x)))
+                ? raw.aliases.filter(x => typeof x === 'string').map(x => cleanText(x, 60))
+                    .filter(x => x && (kind !== 'character' || (!temporaryCharacter(name) && !temporaryCharacter(x))))
                 : [];
             const gender = kind === 'character' ? normalizeGender(raw?.gender) : '';
             const visualType = kind === 'character' ? normalizeVisualType(raw?.visualType) : '';
@@ -196,30 +250,44 @@
             const voice = kind === 'character' ? cleanText(raw?.voice, 600) : '';
             const description = cleanText(raw?.description, 2000);
             const appearance = kind === 'character' ? cleanText(raw?.appearance, 500) : '';
+            const base = cleanText(raw?.baseCharacter || raw?.characterName, 80);
             const characterName = kind === 'character'
-                ? (cleanText(raw?.baseCharacter || raw?.characterName, 80) || name.replace(/[（(][^）)]*造型[）)]$/u, '').trim() || name)
+                ? ((!temporaryCharacter(name) && !temporaryCharacter(base) && base) || name.replace(/[（(][^）)]*造型[）)]$/u, '').trim() || name)
                 : '';
 
-            const findOpts = kind === 'character' ? { gender } : {};
-            const found = findMergeTarget(next.filter(a => a.kind === kind),name,aliases,findOpts);
+            let ambiguous = false;
+            const found = findMergeTarget(next.filter(a => a.kind === kind), name, aliases, {
+                kind, gender, row:raw, onAmbiguity:()=>{ ambiguous = true; },
+            });
+            if (ambiguous && next.some(a => a.kind === kind && a.name === name)) return null;
+            const primary = found?.name || name;
+            const hints = kind === 'character' ? [...new Set([...characterHints(found), ...characterHints(raw)])]
+                .filter(value => value !== primary) : [];
+            const safeAliases = aliases.filter(al => kind !== 'character' || !next.some(other =>
+                other !== found && other.kind === 'character' && (other.name === al || other.aliases?.includes(al))));
             if (found) {
                 const idx = next.indexOf(found);
-                const mergedAliases = [...new Set([...(found.aliases || []), ...aliases, ...(found.name !== name ? [name] : [])])].filter(x => x !== found.name);
+                const mergedAliases = [...new Set([...(found.aliases || []), ...safeAliases, name])]
+                    .filter(x => x !== found.name && (kind !== 'character' || (!temporaryCharacter(x) && !temporaryCharacter(primary))));
                 next[idx] = {
                     ...found,
                     description: found.description || description,
+                    ...(kind === 'scene' && Array.isArray(raw.inventory) ? {inventory:[...new Set([...(found.inventory || []),...raw.inventory])]} : {}),
                     ...(kind === 'scene' && raw.timeOfDay && !found.timeOfDay ? {timeOfDay:cleanText(raw.timeOfDay,60)} : {}),
                     ...(kind === 'character' ? {
+                        ...(raw.episodeNames ? {episodeNames:{...found.episodeNames,...raw.episodeNames}} : {}),
+                        ...(raw.resolvedName ? {resolvedName:raw.resolvedName} : {}),
                         characterName: found.characterName || characterName,
                         englishName: found.englishName || englishName,
                         voice: found.voice || voice,
+                        ...(hints.length ? { identityHints:hints } : {}),
                         gender: found.gender || gender,
                         visualType: found.visualType || visualType,
                         entityType: (found.visualType || visualType) === 'non_human_icon' ? 'voice_only' : 'physical',
                         ...(found.appearance || appearance ? { appearance: found.appearance || appearance } : {}),
                     } : {}),
                     ...(kind === 'prop' ? { propRole: found.propRole || 'extracted' } : {}),
-                    ...(mergedAliases.length ? { aliases: mergedAliases } : {}),
+                    ...(mergedAliases.length || found.aliases?.length ? { aliases: mergedAliases } : {}),
                 };
                 return next[idx];
             }
@@ -235,9 +303,14 @@
                 visualType: kind === 'character' ? visualType : undefined,
                 entityType: kind === 'character' ? (visualType === 'non_human_icon' ? 'voice_only' : 'physical') : undefined,
                 propRole: kind === 'prop' ? 'extracted' : undefined,
-                aliases,
+                aliases:safeAliases,
             });
             if (kind === 'scene' && raw.timeOfDay) created.timeOfDay = cleanText(raw.timeOfDay,60);
+            if (kind === 'scene' && Array.isArray(raw.inventory)) created.inventory = raw.inventory.slice();
+            // Studio's factory deliberately accepts only its known display fields.
+            if (hints.length) created.identityHints = hints;
+            if (raw.episodeNames) created.episodeNames = raw.episodeNames;
+            if (raw.resolvedName) created.resolvedName = raw.resolvedName;
             next.push(created);
             return created;
         };
@@ -289,6 +362,27 @@
         }).filter(Boolean);
     }
 
+    function forBinding(assets, episodeId) {
+        return assets.map(a => {
+            const names = [...new Set([a.resolvedName,...(a.episodeNames?.[episodeId] || [])].filter(Boolean))];
+            if (!names.length) return a;
+            return {...a,localNames:names,aliases:[...new Set([...(a.aliases || []),...names])]};
+        });
+    }
+
+    function resolveDialogue(segments, assets) {
+        if (!assets.some(a=>a.localNames?.length)) return segments;
+        return segments.map(s => {
+            if (!s.dialogue?.length || s.task || s.requestKey || s.adopted || s.outputs?.length) return s;
+            const dialogue = s.dialogue.map(d => {
+                if (d.characterId) return d;
+                const actor = findAssetByName(assets,'character',d.speaker);
+                return actor?.localNames?.includes(d.speaker) && s.assets.includes(actor.id) ? {...d,characterId:actor.id} : d;
+            });
+            return {...s,dialogue};
+        });
+    }
+
     const personKey = asset => nameKey(asset.characterName || asset.name);
     const onlySound = line => !line.remoteCutaway && (line.phoneOnly || line.mode === 'phone' ||
         line.mode === 'voiceover' || (line.voiceover && !line.mode));
@@ -298,8 +392,8 @@
         if (explicit) return [explicit];
         const speaker = line.speaker;
         if (!speaker) return [];
-        const exact = people.find(a=>a.name === speaker);
-        const named = exact ? [exact] : people.filter(a=>findAssetByName([a],'character',speaker));
+        const exact = people.filter(a=>a.name === speaker);
+        const named = exact.length ? exact : people.filter(a=>findAssetByName([a],'character',speaker));
         if (qualifierKey(speaker)) return named;
         // An unambiguous alias of the person can refer to their current look.
         // A name identifying a specific look must stay specific.
@@ -321,7 +415,8 @@
             for (const ids of pools) {
                 const pool = ids ? hits.filter(a=>ids.includes(a.id)) : hits;
                 if (!pool.length) continue;
-                const chosen = pool.find(a=>a.name === line.speaker) || (pool.length === 1 ? pool[0] : null);
+                const exact = pool.filter(a=>a.name === line.speaker);
+                const chosen = exact.length === 1 ? exact[0] : (pool.length === 1 ? pool[0] : null);
                 if (chosen) required.add(chosen.id);
                 break;
             }
@@ -1120,12 +1215,13 @@
         // Build AIFISHER short codes A01, A02, ... for existing project assets
         const baseAssets = (project?.assets || []).slice();
         const codeMap = new Map();
-        const catalogForLlm = baseAssets.flatMap((a, i) => {
+        const catalogForLlm = forBinding(baseAssets,episode?.id).flatMap((a, i) => {
             if (!activeVisualAsset(a)) return [];
             const code = 'A' + String(i + 1).padStart(2, '0');
             codeMap.set(code, a);
             return {
                 id: code,
+                ...(a.localNames?.length ? {episodeNames:a.localNames} : {}),
                 kind: a.kind,
                 name: a.name,
                 description: a.description || '',
@@ -1197,8 +1293,11 @@
             break;
         }
 
-        const mergedAssets = mergeExtractedAssets(baseAssets, raw.assets || {}, newAsset);
-        const visualAssets = mergedAssets.filter(activeVisualAsset);
+        const additions = !Array.isArray(raw.assets) && raw.assets ? {...raw.assets,assetLinks:raw.assetLinks} : raw;
+        const warnings = [];
+        const groups = engine.bible?.extractionGroups?.(additions,project,episode,source,warnings) || raw.assets || {};
+        const mergedAssets = mergeExtractedAssets(baseAssets, groups, newAsset);
+        const visualAssets = forBinding(mergedAssets.filter(activeVisualAsset),episode?.id);
         const questions = new Set();
         const collectQuestions = values => {
             for (const value of Array.isArray(values) ? values : []) {
@@ -1206,6 +1305,7 @@
             }
         };
         collectQuestions(raw.questions);
+        collectQuestions(warnings);
         // Rebuild codeMap in case any newly extracted assets were attached
         mergedAssets.forEach((a, i) => {
             if (!activeVisualAsset(a)) return;
@@ -1280,6 +1380,7 @@
             });
         }
 
+        segments = resolveDialogue(segments,visualAssets);
         const estimatedSeconds = segments.reduce((sum, s) => sum + (s.seconds || 10), 0);
         return {
             assets: mergedAssets,
@@ -1349,6 +1450,7 @@
                 kind: a.kind,
                 name: a.name,
                 description: cleanText(a.description, 2000),
+                ...(a.localNames?.length ? {episodeNames:a.localNames} : {}),
             })),
         };
 
@@ -1416,7 +1518,9 @@
 
     async function reextractEpisodeAssets(ctx) {
         const { episode, project, settings = '', context = '', llm, message, newAsset } = ctx;
-        const segments = (episode?.segments || []).map(withoutPresence);
+        const locked = s=>Boolean(s.task || s.requestKey || s.outputs?.length || s.adopted || s.archived || s.deletedAt ||
+            s.prompt || s.storyboardData || s.cameraReviewPending || Object.values(s.versions || {}).some(Boolean));
+        const segments = (episode?.segments || []).map(s=>locked(s) ? s : withoutPresence(s));
         if (!segments.length) throw new Error('本集尚无段落，请先拆段。');
 
         const promptDoc = await engine.skills.getPlanInstructions(project?.genreMode || 'drama');
@@ -1425,14 +1529,13 @@
         const charAdmission = engine.skills?.RUNTIME_RULES?.CHARACTER_ADMISSION || '';
         const propAdmission = engine.skills?.RUNTIME_RULES?.PROP_ADMISSION || '';
         const rescanDrop = engine.skills?.RUNTIME_RULES?.RESCAN_DROP_CONTRACT || '';
-        const otherEpisodes = (project?.episodes || [])
-            .filter(ep => ep.id !== episode.id && (ep.adaptedScript || ep.synopsis))
-            .slice(-4)
-            .map(ep => ({ title: ep.title, script: cleanText(ep.adaptedScript || ep.synopsis, 1200) }));
+        const otherEpisodes = engine.bible?.otherEpisodeScripts?.(project,episode) || [];
+        const source = episode.adaptedScript || episode.script || segments.map(s=>s.source).join('\n');
 
         const system = promptDoc +
             '\n\n【本次任务模式：重新识别本集资产、清理误建项并重新绑定（对齐 AIFISHER rescan+drop）】\n' +
             (rescanDrop ? '- ' + rescanDrop + '\n' : '') +
+            (engine.bible?.reuseContract || '') + '\n' +
             (charAdmission ? '- ' + charAdmission + '\n' : '') +
             (propAdmission ? '- ' + propAdmission + '\n' : '') +
             '- 可附 presence 记录本段结束时同一现场仍在或已离开的人物、仍在或已移除的道具及简短依据。只用 existingAssets 中仍有效的对应类型 ID。画外提及不代表在场，在场不代表入镜，不据此增删挂图。换场时重新判断，无法判断可省略。\n' +
@@ -1442,9 +1545,8 @@
             episodeTitle: episode.title,
             style: project?.style || '真人写实',
             projectBible: project?.bible || undefined,
-            existingAssets: (project?.assets || []).filter(a => !a.archived).map(a => ({
-                id: a.id, kind: a.kind, name: a.name, description: cleanText(a.description, 120),
-            })),
+            existingAssets: (project?.assets || []).filter(a => !a.archived && !a.deletedAt).map(a =>
+                engine.bible?.catalogEntry?.(a,episode.id) || {id:a.id,kind:a.kind,name:a.name,description:a.description || ''}),
             otherEpisodes: otherEpisodes.length ? otherEpisodes : undefined,
             segments: segments.map((s, i) => ({
                 index: i + 1,
@@ -1456,7 +1558,10 @@
         };
 
         const raw = await llm(system, JSON.stringify(payload), context || '', true);
-        let mergedAssets = mergeExtractedAssets(project?.assets || [], raw?.assets || {}, newAsset);
+        const questions = Array.isArray(raw?.questions) ? raw.questions.filter(q=>typeof q==='string' && q.trim()) : [];
+        const input = !Array.isArray(raw?.assets) && raw?.assets ? {...raw.assets,assetLinks:raw.assetLinks} : raw;
+        const groups = engine.bible?.extractionGroups?.(input,project,episode,source,questions) || input || {};
+        let mergedAssets = mergeExtractedAssets(project?.assets || [], groups, newAsset);
 
         // AIFISHER `drop` cleanup: safely remove dropped mis-extracted assets NOT used by any other episode!
         const otherEpUsedIds = new Set(
@@ -1464,16 +1569,15 @@
                 .filter(ep => ep.id !== episode.id)
                 .flatMap(ep => (ep.segments || []).flatMap(s => [...(s.assets || []), ...(s.sceneId ? [s.sceneId] : [])]))
         );
-        const idOrNameToId = new Map();
+        const retained = new Set(segments.filter(locked).flatMap(s=>[...(s.assets || []),s.sceneId]));
         for (const a of mergedAssets) {
-            idOrNameToId.set(a.id, a.id);
-            if (a.name) idOrNameToId.set(a.name.trim(), a.id);
+            if (a.castLink?.sourceId) retained.add(a.castLink.sourceId);
+            if (a.imageTask || a.imageRequest || a.adopted || a.versions?.length || a.voiceAudio?.url ||
+                a.castLink || a.castDistinct?.length || a.episodeNames?.[episode.id]?.length) retained.add(a.id);
         }
-        const dropSet = new Set(
-            (Array.isArray(raw?.drop) ? raw.drop : [])
-                .map(entry => idOrNameToId.get(String(entry || '').trim()))
-                .filter(id => id && !otherEpUsedIds.has(id))
-        );
+        const dropSet = new Set((Array.isArray(raw?.drop) ? raw.drop : [])
+            .filter(id => !otherEpUsedIds.has(id) && !retained.has(id) &&
+                project.assets?.some(a=>a.id === id && !a.archived && !a.deletedAt)));
         const droppedAssetIds = [];
         if (dropSet.size) {
             mergedAssets = mergedAssets.filter(a => {
@@ -1487,7 +1591,9 @@
 
         const byId = new Map((Array.isArray(raw?.bindings) ? raw.bindings : []).map(b => [b?.segmentId, b]));
         const assetsById = new Map(mergedAssets.map(a => [a.id, a]));
+        const bindingAssets = forBinding(mergedAssets,episode.id);
         const updatedSegments = segments.map(seg => {
+            if (locked(seg)) return seg;
             const binding = byId.get(seg.id);
             const fallbackAssets = (seg.assets || []).filter(id => !dropSet.has(id));
             const fallbackSceneId = dropSet.has(seg.sceneId) ? '' : seg.sceneId;
@@ -1496,7 +1602,7 @@
                 return { ...seg, ...state, sceneId: fallbackSceneId, assets: fallbackAssets, assetPlanPending: false };
             }
             const headings = engine.script?.extractScriptHeadings ? engine.script.extractScriptHeadings(seg.source) : [];
-            const bound = bindSegmentAssets(binding, seg.dialogue || [], mergedAssets, seg.source, headings[0] || null);
+            const bound = bindSegmentAssets(binding, seg.dialogue || [], bindingAssets, seg.source, headings[0] || null);
             return {
                 ...seg,
                 ...state,
@@ -1506,14 +1612,29 @@
             };
         });
 
-        return { assets: mergedAssets, segments: updatedSegments, droppedAssetIds };
+        let bible = engine.bible?.mergeBibleIncremental?.(project.bible,groups,episode.title);
+        if (bible) {
+            for (const [key,kind] of [['characters','character'],['scenes','scene'],['props','prop']]) {
+                bible[key] = bible[key].filter(entry=>{
+                    const previous = findMergeTarget((project.assets || []).filter(a=>a.kind===kind),entry.name,entry.aliases,
+                        {kind,gender:entry.gender,row:entry});
+                    return !previous || !dropSet.has(previous.id);
+                });
+            }
+            bible = engine.bible.recordAssetQuestions(bible,episode,mergedAssets,questions);
+        }
+        return { assets: mergedAssets, segments: resolveDialogue(updatedSegments,bindingAssets), droppedAssetIds, bible, questions };
     }
 
     engine.plan = {
         nameKey,
         normalizePaceMode,
+        qualifierKey,
+        temporaryCharacter,
+        characterHints,
         findAssetByName,
         findMergeTarget,
+        compatibleScenes,
         findSceneForHeading,
         sceneHeadingCandidates,
         isShotList,

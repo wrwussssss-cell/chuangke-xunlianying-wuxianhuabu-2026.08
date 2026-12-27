@@ -1,3 +1,4 @@
 
-/启动服务.bat -text
+/启动服务.bat -text whitespace=cr-at-eol
 /mac/*.command text eol=lf
+/创建桌面快捷方式.bat -text whitespace=cr-at-eol

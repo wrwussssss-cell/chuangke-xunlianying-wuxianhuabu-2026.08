@@ -309,47 +309,48 @@ function offlineCameraModel(events,review){
     };
 }
 const chat={source:'△群聊文字：车到了。'};
-test('工作台与实际导演引擎联调，群聊逐段完成审核，普通段不增加请求',async()=>{
+test('工作台与实际导演引擎联调，群聊逐段完成审核，普通段也接入同一导演流程',async()=>{
     const events=[];
     const h=harness([part('1',chat),part('2'),part('3',chat)],{model:offlineCameraModel(events)});
     const issues=await h.runFullAutoPromptsOnly('ep','本集',()=>{});
     assert.deepEqual(Array.from(issues,i=>i.error.message),[]);
-    assert.deepEqual(events,['计划1','编排1有计划','审核1','编排2','计划3','编排3有计划','审核3']);
+    assert.deepEqual(events,['计划1','编排1有计划','审核1','计划2','编排2有计划','审核2','计划3','编排3有计划','审核3']);
     assert.match(h.seg().prompt,/列车停稳/u);
     assert.doesNotMatch(h.seg().prompt,/核对列车位置/u);
     assert.deepEqual([...h.seg().storyboardData.checks],['核对列车位置']);
-    assert.match(h.ep().segments[1].prompt,/列车进站/u);
+    assert.match(h.ep().segments[1].prompt,/列车停稳/u);
     events.length=0;
     await h.writePrompt();
     assert.deepEqual(events,['计划1','编排1有计划','审核1']);
 });
 
-test('审核中暂停，序列化后重启只恢复审核。无改动也清除待审标记，重复恢复不再请求',async()=>{
+test('审核中暂停，已完整返回的核对落盘，重启不再重复审核',async()=>{
     const events=[];
     const h=harness([part('1',chat),part('2',chat)],{model:offlineCameraModel(events,data=>{
         h.pause();
-        return {segments:data.segments.map(s=>({id:s.id,changes:[]}))};
+        return {segments:data.segments.map(s=>({id:s.id,changes:[],handoff:{time:"早晨"}}))};
     })});
     await h.runFullAutoPromptsOnly('ep','本集',()=>{});
     assert.deepEqual(events,['计划1','编排1有计划','审核1']);
-    assert.ok(h.ep().segments.every(h.promptWorkPending));
+    assert.deepEqual(Array.from(h.ep().segments,h.promptWorkPending),[false,true]);
     const initial=JSON.parse(JSON.stringify(h.slimProjectForLocalCache(h.project())));
     assert.ok(!initial.episodes[0].segments[1].cameraReviewPending);
     assert.ok(!initial.episodes[0].segments[1].prompt);
     for(const s of initial.episodes[0].segments.slice(0,1)){
-        assert.equal(s.cameraReviewPending.plan.id,s.id);
-        assert.equal(s.cameraReviewPending.compiledRefs[0].id,'s');
-        assert.equal(s.storyboardData.shots.length,4);
+        assert.equal(s.cameraReviewPending,undefined);
+        assert.ok(s.prompt.includes('列车进站'));
+        assert.equal(s.storyboardData,undefined);
+        assert.equal(s.cameraHandoff.handoff.time,"早晨");
     }
     events.length=0;
     const k=harness([],{initial,model:offlineCameraModel(events,data=>({
-        segments:data.segments.map(s=>({id:s.id,changes:[]})),
+        segments:data.segments.map(s=>({id:s.id,changes:[],handoff:{time:"早晨"}})),
     }))});
     for(let i=0;i<2;i++){
         const issues=await k.runFullAutoPromptsOnly('ep','本集',()=>{});
         assert.deepEqual(Array.from(issues,e=>e.error.message),[]);
     }
-    assert.deepEqual(events,['审核1','计划2','编排2有计划','审核2']);
+    assert.deepEqual(events,['计划2','编排2有计划','审核2']);
     assert.equal(k.seg().prompt,h.seg().prompt);
     assert.equal(k.seg().cameraReviewPending,undefined);
     assert.ok(!k.ep().segments.some(k.promptWorkPending));

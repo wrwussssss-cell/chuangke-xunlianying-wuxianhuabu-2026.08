@@ -2450,7 +2450,7 @@ def update_allowed_file(path: str) -> bool:
     path = str(path or "").replace("\\", "/").lstrip("/")
     if not path or any(part in {"", ".", ".."} for part in path.split("/")):
         return False
-    if path in {"static/training-camp-kie-key.txt", "static/js/canvas-origin.js"}:
+    if path.casefold() in {"static/training-camp-kie-key.txt", "static/training-camp-t8-key.txt", "static/js/canvas-origin.js"}:
         return False
     return path in UPDATE_DRAMA_RUNTIME_FILES or path in UPDATE_WORKFLOW_RUNTIME_FILES or path in {
         "main.py", "VERSION",
@@ -2816,6 +2816,11 @@ def validate_staged_update(staging_root: str, root_files: List[str], static_file
                 or any(b"/api/h3-writer/" + route not in main_source for route in (b"projects", b"plan", b"write", b"canvas"))
                 or b"h3-prompt-writer.html" not in (staged / "index.html").read_bytes()):
             raise RuntimeError("此更新包缺少 H3 视频提示词工作台，已保留当前版本。请使用包含工作台的更新包。")
+    for page in ("canvas.html", "smart-canvas.html"):
+        entry = Path(staging_root) / "static" / page
+        if (entry.is_file() and b"canvas-tela.js" in entry.read_bytes()
+                and not (entry.parent / "js/canvas-tela.js").is_file()):
+            raise RuntimeError("此更新包缺少本地视频节点脚本，已保留当前版本。")
     studio_html = Path(staging_root) / "static/drama-studio.html"
     uses_new_drama = b"/api/drama/workspace/sync-bible" in main_source
     if uses_new_drama:
@@ -2837,6 +2842,12 @@ def validate_staged_update(staging_root: str, root_files: List[str], static_file
             "static/drama-prompts/06-题材扩展-动作武侠打猎.md",
             "static/drama-prompts/README.md",
         )
+        if not studio_html.is_file():
+            raise RuntimeError("此更新包缺少短剧工作台页面。")
+        if b"aifisher-core.js" in studio_html.read_bytes():
+            required += ("static/js/drama-engine/aifisher-core.js",)
+        if b"engine-cast-continuity.js" in studio_html.read_bytes():
+            required += ("static/js/drama-engine/engine-cast-continuity.js",)
         if b"/api/colab-tela/" in main_source or b"engine-skills.js" in studio_html.read_bytes():
             required += (
                 "static/js/drama-engine/engine-skills.js",
@@ -3000,6 +3011,70 @@ def prune_update_backups(keep_names: Optional[set] = None) -> List[str]:
             print(f"[update] 清理旧恢复点失败 {name}: {exc}")
     return removed
 
+def _write_program_root(src, target, suffix):
+    temp_path = f"{target}.{uuid.uuid4().hex}.{suffix}"
+    try:
+        shutil.copy2(src, temp_path)
+        replace_updated_root_file(temp_path, target)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+def _static_program_files(source):
+    root = Path(source)
+    for folder, _, files in os.walk(root):
+        for name in files:
+            path = Path(folder) / name
+            rel = "static/" + path.relative_to(root).as_posix()
+            if update_allowed_file(rel) and not path.is_symlink() and root.resolve() in path.resolve().parents:
+                yield rel, path
+
+def _install_static_program(source, affected=None):
+    """Overlay the staged files. Undo only additions explicitly listed in a restore point."""
+    root = Path(safe_static_dir()).resolve()
+    installed = []
+    scope = set(affected) if affected is not None else None
+    for rel, src in _static_program_files(source):
+        if scope is not None and rel not in scope:
+            continue
+        target = Path(safe_update_target(rel))
+        if root not in target.resolve().parents or target.is_symlink():
+            raise ValueError(f"静态文件路径不安全：{rel}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(".update-" + uuid.uuid4().hex)
+        try:
+            shutil.copy2(src, temp)
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+        installed.append(rel)
+    for rel in (scope or set()).difference(installed):
+        if rel.startswith("static/") and update_allowed_file(rel):
+            target = Path(safe_update_target(rel))
+            if root in target.resolve().parents and target.is_file() and not target.is_symlink():
+                target.unlink()
+    return installed
+
+def _keep_local_program(staging_root):
+    """Optional versioned baselines for device adapters, never user configuration."""
+    base = Path(BASE_DIR) / ".canvas-local-base"
+    if not base.is_dir():
+        return
+    def content(path):
+        text = path.read_text(encoding="utf-8-sig")
+        return re.sub(r"[?]v=[0-9.]+", "?v=version", text) if path.suffix == ".html" else text
+    for source in base.rglob("*"):
+        rel = source.relative_to(base).as_posix()
+        if (not source.is_file() or source.suffix not in (".js", ".py", ".html") or
+                not update_allowed_file(rel) or base.resolve() not in source.resolve().parents):
+            continue
+        current, incoming = Path(safe_update_target(rel)), Path(staging_root) / rel
+        if (not current.is_file() or current.is_symlink() or Path(BASE_DIR).resolve() not in current.resolve().parents or
+                content(current) == content(source)):
+            continue
+        if not incoming.is_file() or content(incoming) not in (content(current), content(source)):
+            raise HTTPException(409, f"本机与云端同时修改了 {rel}，已保留现有版本。请先合并两台电脑的程序改动。")
+        shutil.copy2(current, incoming)
+
 def create_update_backup(
     backup_dir: str,
     root_files: List[str],
@@ -3048,7 +3123,14 @@ def create_update_backup(
         static_dir = safe_static_dir()
         if os.path.isdir(static_dir):
             backup_static_dir = os.path.join(backup_dir, "static")
-            shutil.copytree(static_dir, backup_static_dir)
+            os.makedirs(backup_static_dir, exist_ok=True)
+            tracked = set(clean_static_files)
+            for rel, src in _static_program_files(static_dir):
+                if rel not in tracked:
+                    continue
+                dest = Path(backup_dir) / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
             manifest["static_snapshot"] = {
                 "exists": True,
                 "file_count": count_regular_files(backup_static_dir),
@@ -3137,6 +3219,7 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
                     update_notes = safe_update_notes(json.load(f), new_version)
         except Exception:
             update_notes = {}
+        _keep_local_program(staging_root)
         # A restore point must be complete before any live file is replaced.
         backup_root = next_update_backup_dir()
         backup_manifest = create_update_backup(
@@ -3155,26 +3238,13 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
             raise RuntimeError("GitHub static 暂存目录不存在，已取消更新")
         static_dir = safe_static_dir()
         backup_static_dir = os.path.join(backup_root, "static")
-        if os.path.isdir(static_dir):
-            shutil.rmtree(static_dir)
-        try:
-            shutil.copytree(staged_static_dir, static_dir)
-        except Exception:
-            if os.path.isdir(static_dir):
-                shutil.rmtree(static_dir, ignore_errors=True)
-            if os.path.isdir(backup_static_dir):
-                shutil.copytree(backup_static_dir, static_dir)
-            raise
-        updated.extend(static_files)
-
         replaced_root_files = []
         try:
+            updated.extend(_install_static_program(staged_static_dir))
             for rel in root_files:
                 target = safe_update_target(rel)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                temp_path = f"{target}.update_tmp"
-                shutil.copy2(os.path.join(staging_root, *rel.split("/")), temp_path)
-                replace_updated_root_file(temp_path, target)
+                _write_program_root(os.path.join(staging_root, *rel.split("/")), target, "update_tmp")
                 replaced_root_files.append(rel)
                 updated.append(rel)
         except Exception:
@@ -3182,15 +3252,10 @@ def update_from_github(req: UpdateRequest = UpdateRequest()):
                 backup_path = os.path.join(backup_root, *rel.split("/"))
                 target = safe_update_target(rel)
                 if os.path.exists(backup_path):
-                    temp_path = f"{target}.rollback_tmp"
-                    shutil.copy2(backup_path, temp_path)
-                    replace_updated_root_file(temp_path, target)
+                    _write_program_root(backup_path, target, "rollback_tmp")
                 elif not bool((backup_manifest.get("root_files") or {}).get(rel, {}).get("existed")) and os.path.exists(target):
                     os.remove(target)
-            if os.path.isdir(static_dir):
-                shutil.rmtree(static_dir, ignore_errors=True)
-            if os.path.isdir(backup_static_dir):
-                shutil.copytree(backup_static_dir, static_dir)
+            _install_static_program(backup_static_dir, static_files)
             raise
 
         # 图标文件更新后，修复发布包内快捷方式可能仍指向旧电脑的绝对路径。
@@ -3292,7 +3357,7 @@ def rollback_update(req: RollbackRequest):
         rollback_backup = create_update_backup(
             rollback_backup_dir,
             root_files,
-            [],
+            [f for f in manifest.get("affected_files", []) if f.startswith("static/")],
             kind="rollback_safety",
             source="local-rollback",
             target_version=str(manifest.get("from_version") or "").strip(),
@@ -3306,25 +3371,12 @@ def rollback_update(req: RollbackRequest):
         skipped = []
         removed = []
         backup_static_dir = os.path.join(backup_dir, "static")
-        if os.path.isdir(backup_static_dir):
-            static_dir = safe_static_dir()
-            if os.path.isdir(static_dir):
-                shutil.rmtree(static_dir)
+        if os.path.isdir(backup_static_dir) or (manifest and not manifest.get("static_snapshot", {}).get("exists", True)):
             try:
-                shutil.copytree(backup_static_dir, static_dir)
+                restored.extend(_install_static_program(backup_static_dir, manifest.get("affected_files", [])))
             except Exception:
-                if os.path.isdir(static_dir):
-                    shutil.rmtree(static_dir, ignore_errors=True)
+                _install_static_program(os.path.join(rollback_backup_dir, "static"), rollback_backup["affected_files"])
                 raise
-            for dirpath, _, filenames in os.walk(backup_static_dir):
-                for fn in filenames:
-                    src = os.path.join(dirpath, fn)
-                    restored.append(os.path.relpath(src, backup_dir).replace("\\", "/"))
-        elif manifest and isinstance(manifest.get("static_snapshot"), dict) and not manifest["static_snapshot"].get("exists"):
-            static_dir = safe_static_dir()
-            if os.path.isdir(static_dir):
-                shutil.rmtree(static_dir)
-                removed.append("static/")
         for dirpath, _, filenames in os.walk(backup_dir):
             for fn in filenames:
                 src = os.path.join(dirpath, fn)
@@ -3340,10 +3392,7 @@ def rollback_update(req: RollbackRequest):
                     skipped.append(rel)
                     continue
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                temp_path = f"{target}.rollback_tmp"
-                with open(src, "rb") as fin, open(temp_path, "wb") as fout:
-                    shutil.copyfileobj(fin, fout)
-                replace_updated_root_file(temp_path, target)
+                _write_program_root(src, target, "rollback_tmp")
                 restored.append(rel)
         for rel, info in manifest_roots.items():
             if not update_allowed_file(rel) or str(rel).startswith("static/"):
@@ -3420,6 +3469,7 @@ class AIReference(BaseModel):
     originalLocalUrl: str = ""
 
 class OnlineImageRequest(BaseModel):
+    codex_only: bool = False
     prompt: str = Field(min_length=1, max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
     provider_id: str = "comfly"
     model: str = ""
@@ -5997,7 +6047,15 @@ def codex_cli_executable():
     configured = str(codex_env_value("CODEX_BIN") or "").strip()
     if configured:
         return configured
-    return shutil.which("codex") or shutil.which("codex.exe") or shutil.which("codex.cmd") or ""
+    exe = shutil.which("codex") or shutil.which("codex.exe") or shutil.which("codex.cmd")
+    if exe:
+        return exe
+    # The Windows desktop shortcut may not inherit Codex Desktop's PATH.
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        root = Path(os.environ["LOCALAPPDATA"]) / "OpenAI" / "Codex" / "bin"
+        candidates = (p for p in root.glob("*/codex.exe") if p.is_file())
+        return str(max(candidates, key=lambda p: p.stat().st_mtime, default=""))
+    return ""
 
 def codex_timeout(default=CODEX_DEFAULT_TIMEOUT):
     try:
@@ -6107,11 +6165,12 @@ def gpt_image_2_skill_executable():
     configured = str(codex_env_value("GPT_IMAGE_2_SKILL_BIN") or "").strip()
     if configured:
         return configured
+    bundled = Path(BASE_DIR) / "CLI" / "windows" / "openai" / "bin" / "gpt-image-2-skill.exe"
     return (
         shutil.which("gpt-image-2-skill")
         or shutil.which("gpt-image-2-skill.exe")
         or shutil.which("gpt-image-2-skill.cmd")
-        or ""
+        or (str(bundled) if os.name == "nt" and bundled.is_file() else "")
     )
 
 def gpt_image_2_skill_auth_file():
@@ -6156,205 +6215,151 @@ def gpt_image_2_skill_access_token(auth_data):
                 return value
     return ""
 
-def gpt_image_2_skill_api_key(auth_data=None):
-    for key in ("GPT_IMAGE_2_SKILL_API_KEY", "OPENAI_API_KEY"):
-        value = str(codex_env_value(key) or "").strip()
-        if value:
-            return value
-    if isinstance(auth_data, dict):
-        value = str(auth_data.get("OPENAI_API_KEY") or auth_data.get("api_key") or auth_data.get("apiKey") or "").strip()
-        if value:
-            return value
-    user_profile = os.getenv("USERPROFILE", "").strip()
-    user_auth = os.path.join(user_profile, ".codex", "auth.json") if user_profile else ""
-    if user_auth:
-        user_data = gpt_image_2_skill_auth_json(user_auth)
-        value = str(user_data.get("OPENAI_API_KEY") or user_data.get("api_key") or user_data.get("apiKey") or "").strip()
-        if value:
-            return value
-    return ""
+# The saved gpt-image-2 name predates separate main and tool model controls.
+CODEX_IMAGE_PREFERRED = "gpt-image-2.6-sunburst"
+CODEX_IMAGE_MAIN_MODEL = "gpt-6.3-astra"
 
-def gpt_image_2_skill_provider_args(auth_file=""):
-    auth_data = gpt_image_2_skill_auth_json(auth_file)
-    if gpt_image_2_skill_access_token(auth_data):
-        return ["--provider", "codex", "--auth-file", auth_file] if auth_file else ["--provider", "codex"], "codex"
-    api_key = gpt_image_2_skill_api_key(auth_data)
-    if api_key:
-        return ["--provider", "openai", "--api-key", api_key], "openai"
-    return (["--provider", "codex", "--auth-file", auth_file] if auth_file else ["--provider", "codex"]), "codex"
 
-def gpt_image_2_skill_model_arg(model="", provider="openai"):
-    value = str(model or "").strip()
-    low = value.lower()
-    provider = str(provider or "").strip().lower()
-    if provider == "codex":
-        if not value or low.startswith("$imagegen") or low.startswith("gpt-image"):
-            return "gpt-5.4"
-        return value
-    if not value or low.startswith("$imagegen"):
-        return "gpt-image-2"
+def codex_image_main_model():
+    # Prefer a model advertised by this installation, without a network request.
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        models = json.loads((home / "models_cache.json").read_bytes()).get("models", [])
+        visible = [m["slug"] for m in models if isinstance(m, dict) and m.get("visibility") == "list"
+                   and re.fullmatch(r"gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*", str(m.get("slug", "")))]
+        if visible and CODEX_IMAGE_MAIN_MODEL not in visible:
+            return visible[0]
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return CODEX_IMAGE_MAIN_MODEL
+
+
+def codex_image_size(size):
+    # Never let words like "4K" in the prompt change the requested geometry.
+    value = str(size or "").strip().lower()
+    value = {"1k": "1024x1024", "2k": "2048x2048", "4k": "4096x4096"}.get(value, value)
+    if value in CHAT_RATIO_SIZE_OPTIONS:
+        value = CHAT_RATIO_SIZE_OPTIONS[value][0]
+    width, height = parse_size_pair(value)
+    if not width or not height:
+        return "auto"
+    value = normalize_gpt_image_2_size(snap_size_to_multiple(value, 16))
+    w, h = parse_size_pair(value)
+    if w * h < GPT_IMAGE2_MIN_PIXELS or max(w, h) > 3 * min(w, h):
+        return "auto"
     return value
 
-def gpt_image_2_skill_size_arg(size="", model="", prompt="", provider="openai"):
-    text = " ".join([str(size or ""), str(model or ""), str(prompt or "")]).lower()
-    size_text = str(size or "").strip()
-    if str(provider or "").strip().lower() == "codex":
-        if "1k" in text or "1024" in text:
-            return "1K"
-        if "2k" in text or "2048" in text:
-            return "2K"
-        if "4k" in text or "3840" in text:
-            return "4K"
-        width, height = parse_size_pair(size_text)
-        if 0 < max(width, height) < 1800:
-            return "1K"
-        if 1800 <= max(width, height) < 3000:
-            return "2K"
-        return "4K"
-    match = re.search(r"(\d{3,5})\s*[x×*]\s*(\d{3,5})", size_text, flags=re.I)
-    if match:
-        width = int(match.group(1))
-        height = int(match.group(2))
-        if width > 0 and height > 0:
-            return normalize_gpt_image_2_size(f"{width}x{height}")
-    ratio_match = re.fullmatch(r"\s*(\d{1,2})\s*:\s*(\d{1,2})\s*", size_text)
-    if ratio_match:
-        ratio = f"{int(ratio_match.group(1))}:{int(ratio_match.group(2))}"
-        options = CHAT_RATIO_SIZE_OPTIONS.get(ratio)
-        if options:
-            if "4k" in text or "3840" in text:
-                return options[-1]
-            if "1k" in text or "1024" in text:
-                return options[0]
-            return options[1] if len(options) > 1 else options[0]
-    if "4k" in text or "3840" in text:
-        return "4K"
-    if "1k" in text or "1024" in text:
-        return "1K"
-    return "2K"
 
-def gpt_image_2_skill_prompt_arg(prompt="", size="", provider="openai"):
-    prompt_text = str(prompt or "").strip()
-    if str(provider or "").strip().lower() != "codex":
-        return prompt_text
-    size_arg = gpt_image_2_skill_size_arg(size, "", prompt, provider)
-    size_text = str(size or "").strip()
-    width, height = parse_size_pair(size_text)
-    ratio_text = ""
+def codex_image_body(prompt, size, model, ref_paths):
+    sent_size = codex_image_size(size)
+    tool_model = str(model or "").strip().lower()
+    if not re.fullmatch(r"gpt-image-\d+\.\d+-(?:sunburst|flare)(?:-\d{4}-\d{2}-\d{2})?", tool_model):
+        tool_model = CODEX_IMAGE_PREFERRED
+    tool = {"type": "image_generation", "model": tool_model, "size": sent_size,
+            "quality": "high", "action": "edit" if ref_paths else "generate",
+            "output_format": "png", "background": "auto"}
+    content = []
+    for path in ref_paths:
+        try:
+            with Image.open(path) as src:
+                mime = Image.MIME.get(src.format)
+                src.verify()
+            if mime not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+                raise HTTPException(422, "GPT CLI 参考图请使用 PNG、JPEG、WebP 或 GIF。")
+            encoded = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise HTTPException(422, "GPT CLI 参考图已丢失或无法读取。") from exc
+        content.append({"type": "input_image", "image_url": f"data:{mime};base64,{encoded}"})
+    width, height = parse_size_pair(sent_size)
+    framing = ""
     if width and height:
-        divisor = math.gcd(width, height) or 1
-        ratio_text = f"{width // divisor}:{height // divisor}"
-    else:
-        ratio_match = re.fullmatch(r"\s*(\d{1,2})\s*:\s*(\d{1,2})\s*", size_text)
-        if ratio_match:
-            width = int(ratio_match.group(1))
-            height = int(ratio_match.group(2))
-            ratio_text = f"{width}:{height}"
-    if not ratio_text:
-        return f"{prompt_text} 画质要求：目标输出 {size_arg} 高分辨率图片。 Image quality requirement: output a {size_arg} high-resolution image."
-    orientation_zh = "横版/宽幅" if width > height else ("竖版/长幅" if height > width else "正方形")
-    orientation_en = "landscape/wide" if width > height else ("portrait/tall" if height > width else "square")
-    return (
-        f"{prompt_text} "
-        f"画质要求：目标输出 {size_arg} 高分辨率图片。"
-        f"画幅要求：必须生成 {orientation_zh} 图片，宽高比 {ratio_text}。"
-        f"请不要交换宽高，不要输出反向比例。"
-        f" Image quality requirement: output a {size_arg} high-resolution image."
-        f" Canvas requirement: generate a {orientation_en} image with aspect ratio {ratio_text}; "
-        "do not swap width and height."
-    )
+        divisor = math.gcd(width, height)
+        shape = "portrait" if width < height else ("landscape" if width > height else "square")
+        framing = (f"Use size {sent_size} pixels, {shape} {width // divisor}:{height // divisor}. "
+                   "Preserve this aspect ratio. Keep subjects within the central 80% of the frame.")
+    content.append({"type": "input_text", "text": f"{prompt.strip()}\n{framing}"})
+    return {"model": codex_image_main_model(), "store": False, "stream": True,
+            "instructions": "Use image_generation once to return a single PNG. Set quality high. " + framing,
+            "input": [{"role": "user", "content": content}], "tools": [tool],
+            "tool_choice": {"type": "image_generation"}}
 
-def parse_gpt_image_2_skill_output(stdout_text="", stderr_text=""):
-    items = []
-    for line in (stdout_text or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            items.append(json.loads(line))
-        except Exception:
-            continue
-    if not items and stdout_text:
-        try:
-            parsed = json.loads(stdout_text)
-            items = parsed if isinstance(parsed, list) else [parsed]
-        except Exception:
-            pass
-    paths = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        candidates = [
-            item.get("path"),
-            item.get("file"),
-            item.get("output"),
-            item.get("out"),
-            item.get("url"),
-        ]
-        for image in item.get("images") or []:
-            if isinstance(image, dict):
-                candidates.extend([image.get("path"), image.get("file"), image.get("url")])
-            else:
-                candidates.append(image)
-        for candidate in candidates:
-            value = str(candidate or "").strip()
-            if value:
-                paths.append(value)
-    text = stdout_text or stderr_text or ""
-    pattern = r"([A-Za-z]:\\[^\r\n\"'<>]+\.(?:png|jpe?g|webp|gif)|/[^\r\n\"'<>]+\.(?:png|jpe?g|webp|gif))"
-    paths.extend(re.findall(pattern, text, flags=re.I))
-    return items, paths
 
-def gpt_image_2_skill_failure_message(stdout_text="", stderr_text="", returncode=0):
-    combined = "\n".join([str(stdout_text or "").strip(), str(stderr_text or "").strip()]).strip()
-    if not combined:
-        return f"exit={returncode}"
-    objects = []
-    plain_lines = []
-    for line in combined.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+def codex_image_metadata(events, body, preferred):
+    # Only the image output item can attest to a particular image model. Server
+    # tool configuration, the main model and client request are distinct signals.
+    tool = body["tools"][0]
+    result = {"requested_model": preferred, "actual_model": "", "tool_model": "",
+              "main_model": body["model"], "model_status": "requested" if tool.get("model") else "auto",
+              "sent_size": tool["size"], "source_quality": ""}
+    for line in events.splitlines():
         try:
-            objects.append(json.loads(line))
-        except Exception:
-            plain_lines.append(line)
-    if not objects:
-        try:
-            parsed = json.loads(combined)
-            objects = parsed if isinstance(parsed, list) else [parsed]
-            plain_lines = []
-        except Exception:
-            pass
-    messages = []
-    progress = []
-    for item in objects:
-        if not isinstance(item, dict):
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
             continue
-        error = item.get("error")
+        if not isinstance(event, dict) or event.get("kind") != "sse":
+            continue
+        data = event.get("data")
+        if not isinstance(data, dict):
+            continue
+        response = data.get("response")
+        items = [data.get("item")]
+        if isinstance(response, dict):
+            if re.fullmatch(r"gpt-[\w.-]{1,64}", str(response.get("model") or "")):
+                result["main_model"] = response["model"]
+            for config in response.get("tools") or []:
+                if isinstance(config, dict) and config.get("type") == "image_generation":
+                    label = str(config.get("model") or "")
+                    if re.fullmatch(r"gpt-image-[\w.-]{1,64}", label):
+                        result["tool_model"] = label
+            items.extend(response.get("output") or [])
+        for item in items:
+            if not isinstance(item, dict) or item.get("type") != "image_generation_call":
+                continue
+            if item.get("quality") in ("low", "medium", "high", "xhigh", "max"):
+                result["source_quality"] = item["quality"]
+            label = str(item.get("model") or item.get("image_model") or "")
+            if re.fullmatch(r"gpt-image-[\w.-]{1,64}", label):
+                if label.endswith("-codex"):
+                    result["tool_model"] = label
+                else:
+                    result.update(actual_model=label, model_status="confirmed")
+    if not result["actual_model"] and result["tool_model"] and result["tool_model"] != preferred:
+        result["model_status"] = "auto"
+    return result
+
+
+def codex_image_error(stdout, stderr):
+    # The helper wraps the API detail in a second JSON string. Don't expose raw
+    # diagnostics, which can contain account or reference-image information.
+    try:
+        error = json.loads(stdout).get("error")
         if isinstance(error, dict):
-            msg = error.get("message") or error.get("detail") or error.get("code")
-            if msg:
-                messages.append(str(msg))
-        elif isinstance(error, str) and error.strip():
-            messages.append(error.strip())
-        if item.get("ok") is False:
-            msg = item.get("message") or item.get("detail")
-            if msg:
-                messages.append(str(msg))
-        data = item.get("data")
-        if isinstance(data, dict):
-            msg = data.get("error") or data.get("message") or data.get("status")
-            event_type = str(item.get("type") or data.get("phase") or "").strip()
-            if msg and event_type not in {"request.started", "request_started"}:
-                progress.append(f"{event_type}: {msg}" if event_type else str(msg))
-    if messages:
-        return "；".join(dict.fromkeys(messages))[:1600]
-    if plain_lines:
-        return "\n".join(plain_lines)[:1600]
-    if progress:
-        return ("只收到了进度事件，没有收到最终错误详情：" + "；".join(dict.fromkeys(progress)))[:1600]
-    return combined[:1600]
+            return " ".join(str(error.get(k) or "") for k in ("code", "message", "detail")).lower()[:4096]
+    except (ValueError, AttributeError):
+        pass
+    return (stdout or stderr).lower()[:4096]
+
+
+def finish_codex_image(path, size, meta):
+    try:
+        with Image.open(path) as pic:
+            pic.load()
+            meta["source_size"] = f"{pic.width}x{pic.height}"
+        target = parse_size_pair(size)
+        if max(target) > 8192 or target[0] * target[1] > 33_554_432:
+            raise HTTPException(422, "GPT CLI 输出尺寸过大。")
+        final = codex_postprocess_image_to_requested_size(path, size, "codex") or path
+        with Image.open(final) as pic:
+            if all(target) and pic.size != target:
+                raise HTTPException(502, "GPT CLI 成图尺寸处理失败，请检查输出目录。")
+            meta.update(requested_size=size, final_size=f"{pic.width}x{pic.height}")
+        url = codex_output_url_from_path(final)
+        if not url:
+            raise HTTPException(502, "GPT CLI 未返回可用的画布图片。")
+        return {"type": "url", "value": url}, {"images": [url], "provider": "codex",
+                "tool": "gpt-image-2-skill", "tool_provider": "codex", "gpt_cli": meta}
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(502, "GPT CLI 本次任务的图片不存在或无法读取。") from exc
 
 def codex_postprocess_image_to_requested_size(path="", requested_size="", provider=""):
     provider_text = str(provider or "").strip().lower()
@@ -6381,103 +6386,70 @@ def codex_postprocess_image_to_requested_size(path="", requested_size="", provid
         print(f"{label} 图片尺寸后处理失败：{exc}")
         return ""
 
-async def generate_codex_provider_image_via_gpt_image_2_skill(prompt, size, model, ref_paths=None):
+async def generate_codex_provider_image_via_gpt_image_2_skill(prompt, size, model, ref_paths=None, *, codex_only=False):
     exe = gpt_image_2_skill_executable()
     if not exe:
         return None
-    ref_paths = [str(path) for path in (ref_paths or []) if path and os.path.isfile(str(path))]
-    auth_file = gpt_image_2_skill_auth_file()
-    auth_data = gpt_image_2_skill_auth_json(auth_file)
-    provider_args, tool_provider = gpt_image_2_skill_provider_args(auth_file)
-    attempts = [(provider_args, tool_provider)]
-    fallback_api_key = gpt_image_2_skill_api_key(auth_data)
-    if tool_provider == "codex" and fallback_api_key:
-        attempts.append((["--provider", "openai", "--api-key", fallback_api_key], "openai"))
-    last_message = ""
-    for attempt_index, (attempt_provider_args, attempt_provider) in enumerate(attempts):
-        out_path = os.path.join(OUTPUT_OUTPUT_DIR, f"gpt_image_2_{uuid.uuid4().hex}.png")
-        mode = "edit" if ref_paths else "generate"
-        args = [
-            exe,
-            "--json",
-        ]
-        args.extend(attempt_provider_args)
-        args.extend([
-            "images",
-            mode,
-            "--prompt",
-            gpt_image_2_skill_prompt_arg(prompt, size, attempt_provider),
-            "--out",
-            out_path,
-            "--model",
-            gpt_image_2_skill_model_arg(model, attempt_provider),
-            "--format",
-            "png",
-            "--size",
-            gpt_image_2_skill_size_arg(size, model, prompt, attempt_provider),
-            "--quality",
-            "high",
-        ])
-        for path in ref_paths:
-            args.extend(["--ref-image", path])
-        if ref_paths and attempt_provider == "openai":
-            args.extend(["--input-fidelity", "high"])
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                cwd=BASE_DIR,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=codex_timeout())
-        except asyncio.TimeoutError as exc:
+    auth = gpt_image_2_skill_auth_file()
+    if not gpt_image_2_skill_access_token(gpt_image_2_skill_auth_json(auth)):
+        raise HTTPException(409, "GPT CLI 未登录，请在画布的 CLI 设置中检查 GPT CLI。")
+    body = await asyncio.to_thread(codex_image_body, prompt, size, model, ref_paths or [])
+    tool = body["tools"][0]
+    preferred = tool["model"]
+    out = Path(OUTPUT_OUTPUT_DIR) / f"gpt_image_2_{uuid.uuid4().hex}.png"
+    env = {key: value for key, value in os.environ.items() if "API_KEY" not in key.upper()
+           and key.upper() not in {"OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_THREAD_ID", "CODEX_SESSION_ID"}}
+    # A body file lets this version of the CLI set the image tool's own model.
+    # Keep reference data off the command line and remove it on every exit path.
+    with tempfile.TemporaryDirectory(prefix="canvas-image-") as work:
+        source = Path(work) / "request.json"
+        args = [exe, "--json", "--json-events", "--provider", "codex", "--auth-file", auth,
+                "request", "create", "--body-file", str(source), "--request-operation",
+                "responses", "--out-image", str(out), "--expect-image"]
+        for attempt in range(2):
+            await asyncio.to_thread(source.write_text, json.dumps(body, ensure_ascii=False), encoding="utf-8")
             try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-            raise HTTPException(status_code=504, detail="GPT Image 2 Skill 执行超时。可设置 CODEX_CLI_TIMEOUT 增大等待时间。") from exc
-        except FileNotFoundError:
-            return None
-        out_text, err_text = codex_decode_output(stdout, stderr)
-        if proc.returncode != 0:
-            message = gpt_image_2_skill_failure_message(out_text, err_text, proc.returncode)
-            last_message = f"{attempt_provider}: {message}"
-            auth_failed = bool(re.search(r"\b401\b|unauthori[sz]ed|access[_ -]?token|api[_ -]?key", message, re.I))
-            if attempt_provider == "codex" and attempt_index + 1 < len(attempts) and auth_failed:
-                continue
-            if auth_failed:
+                proc = await asyncio.create_subprocess_exec(
+                    *args, cwd=work, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except FileNotFoundError:
                 return None
-            raise HTTPException(status_code=502, detail=f"GPT Image 2 Skill 调用失败：{last_message[:1200]}")
-        parsed, reported_paths = parse_gpt_image_2_skill_output(out_text, err_text)
-        candidate_paths = []
-        if os.path.isfile(out_path):
-            candidate_paths.append(out_path)
-        candidate_paths.extend([path for path in reported_paths if path and os.path.isfile(path)])
-        urls = []
-        for path in candidate_paths:
-            processed_path = codex_postprocess_image_to_requested_size(path, size, attempt_provider)
-            url = codex_output_url_from_path(processed_path or path)
-            if url:
-                urls.append(url)
-        if not urls:
-            status_text = (out_text or err_text or "")[:1200]
-            raise HTTPException(status_code=502, detail=f"GPT Image 2 Skill 已返回，但没有在输出目录发现图片：{status_text}")
-        return {"type": "url", "value": urls[0]}, {
-            "images": urls,
-            "text": out_text,
-            "provider": "codex",
-            "tool": "gpt-image-2-skill",
-            "tool_provider": attempt_provider,
-            "raw": parsed or {"stdout": out_text, "stderr": err_text},
-        }
-    raise HTTPException(status_code=502, detail=f"GPT Image 2 Skill 调用失败：{last_message[:1200]}")
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=codex_timeout())
+            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise HTTPException(504, "GPT CLI 生图超时，未自动重试。") from exc
+            if proc.returncode == 0:
+                meta = codex_image_metadata(stderr, body, preferred)
+                return await asyncio.to_thread(finish_codex_image, str(out), size, meta)
+            message = codex_image_error(*codex_decode_output(stdout, stderr))
+            if re.search(r"\b401\b|unauthori[sz]ed|access[_ -]?token|api[_ -]?key", message):
+                raise HTTPException(401, "GPT CLI 登录已失效，请重新登录 Codex。未切换到 API。")
+            if re.search(r"\b429\b|rate.limit|usage limit|quota", message):
+                raise HTTPException(429, "GPT CLI 账号额度不足或请求受限，请稍后再试。")
+            # Only a pre-generation rejection of the image model can be retried.
+            # Never duplicate a possibly billable generation after a network failure.
+            if (not attempt and not out.exists() and "http 400" in message
+                    and (preferred in message or "tools[0].model" in message)
+                    and re.search(r"unsupported|not supported|unknown (?:parameter|model)|model_not_found|invalid model", message)):
+                tool.pop("model")
+                continue
+            if "model_not_found" in message or "not supported when using codex" in message:
+                raise HTTPException(400, "当前登录不支持所选模型，请刷新 Codex 模型列表。")
+            if "invalid_command" in message:
+                raise HTTPException(400, "GPT CLI 生图组件不支持当前命令，请更新画布自带的 GPT Image 2 组件。")
+            raise HTTPException(502, "GPT CLI 生图失败，请检查网络、登录和提示词。未切换到 API。")
+
 
 async def codex_prepare_local_media(ref_url):
     text = str(ref_url or "").strip()
     if not text:
         return "", []
-    if text.startswith(("/output/", "/assets/")):
+    if text.startswith(("/output/", "/assets/", "/api/storage-files/")):
         path = output_file_from_url(text)
         if path:
             return path, []
@@ -6562,10 +6534,15 @@ def codex_models_payload(raw=None):
         "raw": raw or {},
     }
 
-async def generate_codex_provider_image(prompt, size, model, reference_images=None, provider=None):
-    ref_paths, temp_paths = await codex_reference_paths(reference_images)
+async def generate_codex_provider_image(prompt, size, model, reference_images=None, provider=None, *, codex_only=False):
+    if codex_only:
+        ref_paths = [str(_drama_cli_reference(ref["url"])) for ref in reference_images or []]
+        temp_paths = []
+    else:
+        ref_paths, temp_paths = await codex_reference_paths(reference_images)
     try:
-        skill_result = await generate_codex_provider_image_via_gpt_image_2_skill(prompt, size, model, ref_paths)
+        skill_result = await generate_codex_provider_image_via_gpt_image_2_skill(
+            prompt, size, model, ref_paths, codex_only=codex_only)
         if skill_result:
             return skill_result
         raise HTTPException(status_code=400, detail="未找到 GPT Image 2 helper，OpenAI CLI 生图已禁用 $imagegen 回退。请先安装 gpt-image-2-skill 后再生成图片。")
@@ -6575,6 +6552,53 @@ async def generate_codex_provider_image(prompt, size, model, reference_images=No
                 os.remove(path)
             except Exception:
                 pass
+
+# All short-drama projects and tabs share five single-image GPT CLI slots.
+DRAMA_GPT_CLI_SLOTS = asyncio.Semaphore(5)
+DRAMA_GPT_CLI_SIZES = {
+    "1:1": ("1024x1024", "2048x2048", "4096x4096"),
+    "16:9": ("1280x720", "2048x1152", "3840x2160"),
+    "9:16": ("720x1280", "1152x2048", "2160x3840"),
+}
+
+
+def _drama_cli_provider(payload):
+    # Recheck at execution time too. A queued task can outlive a platform edit.
+    provider = get_api_provider_exact(payload.provider_id)
+    if not is_codex_provider(provider) or payload.model not in (provider.get("image_models") or []):
+        raise HTTPException(422, "请选择画布 CLI 设置中已启用的 GPT CLI 和图片模型。")
+    if payload.n != 1 or payload.operation or not payload.prompt.strip():
+        raise HTTPException(422, "请使用 GPT CLI 线路提交单张图片及有效提示词。")
+    levels = ("1k", "2k", "4k")
+    sizes = DRAMA_GPT_CLI_SIZES.get(payload.aspect_ratio)
+    if not sizes or payload.resolution not in levels or payload.size != sizes[levels.index(payload.resolution)]:
+        raise HTTPException(422, "GPT CLI 输出尺寸与所选比例或分辨率不匹配。")
+    if len(payload.reference_images) > ONLINE_IMAGE_REFERENCE_MAX:
+        raise HTTPException(422, "GPT CLI 参考图数量超过上限。")
+    for ref in payload.reference_images:
+        if not is_image_reference(ref.model_dump()):
+            raise HTTPException(422, "GPT CLI 仅支持图片参考。")
+        _drama_cli_reference(ref.url)
+    if not gpt_image_2_skill_executable():
+        raise HTTPException(409, "请先安装画布 GPT CLI 配套的 GPT Image 2 生图组件。")
+    if not gpt_image_2_skill_access_token(gpt_image_2_skill_auth_json(gpt_image_2_skill_auth_file())):
+        raise HTTPException(409, "GPT CLI 未检测到登录，请先登录 Codex。")
+    return provider
+
+
+def _drama_cli_reference(url):
+    if not url.startswith(("/api/storage-files/", "/output/", "/assets/")):
+        raise HTTPException(422, "GPT CLI 仅支持画布中的本地参考图，请先导入图片。")
+    path = output_file_from_url(url)
+    if not path:
+        raise HTTPException(422, "GPT CLI 找不到参考图，请重新导入。")
+    resolved = Path(path).resolve()
+    roots = (ASSETS_DIR, OUTPUT_DIR, OUTPUT_OUTPUT_DIR, OUTPUT_INPUT_DIR, LOCAL_UPLOAD_DIR)
+    if (not resolved.is_file() or resolved.suffix.lower() not in STORAGE_IMAGE_EXTS or
+            not any(resolved.is_relative_to(Path(root).resolve()) for root in roots if root)):
+        raise HTTPException(422, "GPT CLI 参考图不在画布图片目录中。")
+    return resolved
+
 
 def codex_chat_prompt(payload, history_messages=None):
     parts = []
@@ -15252,11 +15276,13 @@ async def runninghub_upload_asset(payload: RunningHubUploadAssetRequest):
 async def codex_status():
     exe = codex_cli_executable()
     image2_exe = gpt_image_2_skill_executable()
+    image_login_available = bool(gpt_image_2_skill_access_token(gpt_image_2_skill_auth_json(gpt_image_2_skill_auth_file())))
     if not exe:
         return {
             "installed": False,
             "logged_in": False,
             "image2_helper_installed": bool(image2_exe),
+            "image_login_available": image_login_available,
             "image2_helper_path": image2_exe,
             "message": "未找到 OpenAI Codex CLI，请先安装。",
         }
@@ -15271,15 +15297,17 @@ async def codex_status():
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
         out_text, err_text = codex_decode_output(stdout, stderr)
         ok = proc.returncode == 0
-        helper_message = "GPT Image 2 helper 已安装，OpenAI CLI 生图会使用 GPT Image 2。" if image2_exe else "未找到 GPT Image 2 helper，OpenAI CLI 生图不可用；已禁用 Codex 内置 $imagegen 回退。"
+        helper_message = ("已检测到生图组件，默认优先请求 GPT-Image-2.6 Sunburst，实际模型以生成记录为准。"
+                          if image2_exe else "未找到 GPT Image 2 生图组件。")
         return {
             "installed": ok,
             "logged_in": None,
             "version": out_text or err_text,
             "path": exe,
             "image2_helper_installed": bool(image2_exe),
+            "image_login_available": image_login_available,
             "image2_helper_path": image2_exe,
-            "message": f"OpenAI Codex CLI 已安装。{helper_message} 登录状态会在首次执行 codex exec 时由 CLI 校验。" if ok else (err_text or out_text or "Codex CLI 检测失败"),
+            "message": f"OpenAI Codex CLI 已安装。{helper_message} 登录状态在调用时验证。" if ok else (err_text or out_text or "Codex CLI 检测失败"),
             "raw": {"stdout": out_text, "stderr": err_text, "returncode": proc.returncode},
         }
     except Exception as exc:
@@ -15288,6 +15316,7 @@ async def codex_status():
             "logged_in": False,
             "path": exe,
             "image2_helper_installed": bool(image2_exe),
+            "image_login_available": image_login_available,
             "image2_helper_path": image2_exe,
             "message": f"Codex CLI 检测失败：{exc}",
         }
@@ -16335,11 +16364,16 @@ async def fetch_upstream_models(provider_id: str):
     return await fetch_models_from_upstream(provider.get("base_url") or "", api_key, provider_protocol(provider), provider.get("image_request_mode") or "openai")
 
 async def build_online_image_result(payload: OnlineImageRequest):
-    provider = get_api_provider(payload.provider_id)
+    if payload.codex_only:
+        provider = _drama_cli_provider(payload)
+    elif payload.provider_id == "codex":
+        provider = get_api_provider_exact(payload.provider_id)
+    else:
+        provider = get_api_provider(payload.provider_id)
     default_model = (provider.get("image_models") or [IMAGE_MODEL])[0]
     model = TRAINING_CAMP_T8_MODEL if provider["id"] == TRAINING_CAMP_PROVIDER_ID else selected_model(payload.model, default_model)
     request_size = snap_size_to_multiple(payload.size, 16)
-    refs = [ref.dict() for ref in payload.reference_images if ref.url]
+    refs = [ref.model_dump() for ref in payload.reference_images if ref.url]
     image_refs = image_references(refs)
     count = max(1, min(8, int(payload.n or 1)))
     operation = str(payload.operation or "").strip().lower()
@@ -16350,6 +16384,15 @@ async def build_online_image_result(payload: OnlineImageRequest):
             raise HTTPException(status_code=400, detail="请先选择要放大的图片")
         count = 1
     async def generate_one():
+        if is_codex_provider(provider):
+            # This helper has already saved the file locally. Keep its assigned output URL.
+            item, raw = await generate_codex_provider_image(
+                payload.prompt, request_size, model, image_refs, provider, codex_only=payload.codex_only)
+            url = item["value"]
+            image_item = image_output_meta(url)
+            if raw.get("gpt_cli"):
+                image_item["gpt_cli"] = raw["gpt_cli"]
+            return [url], [image_item], raw
         if operation == "upscale":
             image_data, raw_item = await generate_jimeng_upscale_image(image_refs, payload.resolution_type)
         else:
@@ -16402,6 +16445,9 @@ async def build_online_image_result(payload: OnlineImageRequest):
         "params": {"provider_id": provider["id"], "model": model, "size": request_size, "requested_size": payload.size, "quality": payload.quality, "n": count, "reference_images": refs},
         "raw_usage": raw.get("usage") if isinstance(raw, dict) else None,
     }
+    if is_codex_provider(provider) and raw.get("gpt_cli"):
+        result["gpt_cli"] = raw["gpt_cli"]
+        result["params"]["quality"] = "high"
     save_to_history(result)
     if GLOBAL_LOOP:
         asyncio.run_coroutine_threadsafe(manager.broadcast_new_image(result), GLOBAL_LOOP)
@@ -16409,6 +16455,8 @@ async def build_online_image_result(payload: OnlineImageRequest):
 
 @app.post("/api/online-image")
 async def online_image(payload: OnlineImageRequest, request: Request):
+    if payload.codex_only:
+        raise HTTPException(422, "请使用画布图片任务提交 GPT CLI 请求。")
     normalize_training_camp_canvas_references(payload, request)
     return await build_online_image_result(payload)
 
@@ -16865,9 +16913,19 @@ async def run_canvas_image_task(task_id: str, payload: OnlineImageRequest):
                 "updated_at": time.time(),
             })
 
+async def _run_drama_cli_task(task_id, payload):
+    # Only mark a task running after it has a slot. API and GPU queues are independent.
+    async with DRAMA_GPT_CLI_SLOTS:
+        await run_canvas_image_task(task_id, payload)
+
+
 @app.post("/api/canvas-image-tasks")
 async def create_canvas_image_task(payload: OnlineImageRequest, request: Request):
-    normalize_training_camp_canvas_references(payload, request)
+    if payload.codex_only:
+        _check_drama_cli_origin(request)
+        _drama_cli_provider(payload)
+    else:
+        normalize_training_camp_canvas_references(payload, request)
     task_id = f"canvas_img_{uuid.uuid4().hex}"
     with CANVAS_TASK_LOCK:
         CANVAS_TASKS[task_id] = {
@@ -16881,14 +16939,27 @@ async def create_canvas_image_task(payload: OnlineImageRequest, request: Request
             "provider_id": payload.provider_id,
             "model": payload.model,
         }
-    asyncio.create_task(run_canvas_image_task(task_id, payload))
+        if payload.codex_only:
+            CANVAS_TASKS[task_id]["_owner"] = AUTH_USER_CONTEXT.get()
+    runner = _run_drama_cli_task if payload.codex_only else run_canvas_image_task
+    asyncio.create_task(runner(task_id, payload))
     return {"task_id": task_id, "status": "queued"}
+
+
+def _check_drama_cli_origin(request):
+    origin = request.headers.get("origin")
+    if (not request.client or request.client.host not in {"127.0.0.1", "::1"}
+            or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or ((request.method != "GET" or origin is not None) and
+                origin != f"{request.url.scheme}://{request.url.netloc}")):
+        raise HTTPException(403, "GPT CLI 仅允许从这台电脑的 localhost 画布调用。")
+
 
 @app.get("/api/canvas-image-tasks/{task_id}")
 async def get_canvas_image_task(task_id: str):
     with CANVAS_TASK_LOCK:
         task = dict(CANVAS_TASKS.get(task_id) or {})
-    if not task:
+    if not task or ("_owner" in task and task.pop("_owner") != AUTH_USER_CONTEXT.get()):
         raise HTTPException(status_code=404, detail="画布任务不存在，可能服务已重启或任务已过期")
     return task
 

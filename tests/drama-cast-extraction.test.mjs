@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+function load(files = ['engine-skills', 'engine-bible', 'engine-plan']) {
+    const context = vm.createContext({});
+    for (const name of files) {
+        vm.runInContext(readFileSync(new URL('../static/js/drama-engine/' + name + '.js', import.meta.url), 'utf8'), context);
+    }
+    return context.DramaEngine;
+}
+
+const plain = obj => JSON.parse(JSON.stringify(obj));
+const card = (id, name, fields = {}) => ({
+    id, kind:'character', name, characterName:name, gender:'女', versions:[], adopted:'', ...fields,
+});
+const create = ({name, characterName, gender, voice, aliases, kind}) =>
+    ({...card('new-' + name, name), kind, characterName, gender, voice, aliases});
+const first = card('prior', '少女', {
+    aliases:['走廊里的少女'], voice:'原有声线', voiceAudio:{url:'/assets/input/voice.wav'},
+    versions:[{id:'chosen', url:'/assets/input/actor.png'}], adopted:'chosen',
+});
+const revealed = {kind:'character', name:'林雪', gender:'女', aliases:['少女', '走廊里的少女'], baseCharacter:'少女'};
+
+test('the ordinary extraction call carries temporary names as evidence without reusing a generic alias globally', async () => {
+    const engine = load();
+    engine.skills.getAssetPlanningInstructions = async () => '';
+    engine.skills.resolveAssetPromptRule = () => 'test';
+    const episode = {id:'e2', title:'第二集', adaptedScript:'人物揭名。'};
+    const project = {episodes:[episode], assets:[first], bible:{characters:[first]}};
+    const prior = plain(project);
+    let calls = 0;
+    const result = await engine.bible.buildOrMergeProjectBible({
+        episode, project, newAsset:create,
+        llm:async system => {
+            calls++;
+            assert.match(system, /首次揭示人物真名/);
+            return {assets:[revealed]};
+        },
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(project, prior);
+    for (const list of [result.bible.characters, result.assets]) {
+        assert.equal(list.length, 2);
+        assert.equal(list[0].name, '少女');
+        assert.equal(list[0].adopted, 'chosen');
+        assert.equal(list[0].voice, first.voice);
+        assert.ok(list[0].identityHints.includes('走廊里的少女'));
+        assert.equal(list[1].name, '林雪');
+        assert.deepEqual(plain(list[1].identityHints), ['少女','走廊里的少女']);
+        assert.deepEqual(plain(list[1].aliases || []), []);
+    }
+    assert.equal(result.bible.characters[1].baseCharacter, '');
+    assert.equal(result.assets[1].characterName, '林雪');
+    assert.equal(engine.plan.findAssetByName(result.assets,'character','林雪').id, 'new-林雪');
+    assert.equal(engine.plan.findAssetByName(result.assets,'character','少女').id, 'prior');
+});
+
+test('existing name cards keep selected images, voice, decisions and earlier hints on repeated scans', () => {
+    const {plan, bible} = load();
+    const prior = card('named', '林雪', {
+        voice:'固定声线', voiceAudio:{url:'/assets/input/voice.wav'}, identityHints:['原称'],
+        versions:first.versions, adopted:'chosen', castLink:{sourceId:'prior',mode:'same'},
+    });
+    const data = {characters:[{...revealed, voice:'新声线', aliases:['少女','少女',null,42,{}]}]};
+    let assets = [prior];
+    let book = {characters:[prior]};
+    for (let i=0;i<2;i++) {
+        assets = plan.mergeExtractedAssets(assets, data, create);
+        book = bible.mergeBibleIncremental(book, data);
+    }
+    for (const list of [assets,book.characters]) {
+        assert.equal(list.length, 1);
+        const entry = list[0];
+        for (const key of ['voice','voiceAudio','versions','adopted','castLink']) assert.deepEqual(plain(entry[key]),prior[key]);
+        assert.deepEqual(plain(entry.identityHints),['原称','少女']);
+    }
+});
+
+test('temporary cards and names remain distinct in either order, including the standalone planner', () => {
+    for (const files of [['engine-bible','engine-plan'], ['engine-plan']]) {
+        const {plan} = load(files);
+        for (const name of ['少年','男孩','女孩','小女孩','巷子里的少年','走廊里的少女']) {
+            const source = card('prior', name, {aliases:['林雪'],characterName:'林雪'});
+            const named = card('named', '林雪', {aliases:[name]});
+            for (const [a,b] of [[source,named],[named,source]]) {
+                const result = plan.mergeExtractedAssets([a], {characters:[{...b, baseCharacter:a.name}]}, create);
+                assert.equal(result.length, 2);
+                assert.equal(result[1].characterName, b.name);
+                assert.ok(result[1].identityHints.includes(a.name));
+                assert.ok(!result[1].aliases?.includes(a.name));
+            }
+        }
+    }
+});
+
+test('multiple possible aliases never pick a card by iteration order', () => {
+    const {plan,bible} = load();
+    const people = [card('a','张宁',{aliases:['红叶']}),card('b','许颖',{aliases:['红叶']})];
+    assert.equal(plan.findAssetByName(people, 'character','红叶'), null);
+    for (const aliases of [['红叶'],['张宁','许颖'],['许颖','张宁']]) {
+        const row = {name:'林雪',aliases};
+        const book = bible.mergeBibleIncremental({characters:people},{characters:[row]});
+        for (const list of [book.characters,plan.mergeExtractedAssets(people,{characters:[row]},create),
+            plan.mergeExtractedAssets(people,book,create)]) {
+            assert.equal(list.length,3);
+            assert.deepEqual(plain(list[2].identityHints),aliases);
+            assert.deepEqual(plain(list[2].aliases || []),[]);
+        }
+    }
+});
+
+test('unique non-generic aliases still match while conflicting gender and separate looks remain separate', () => {
+    const {plan,bible} = load();
+    const people = [card('a','许颖',{aliases:['红叶']})];
+    for (const row of [{name:'红叶'},{name:'许颖',aliases:['红叶']}]) {
+        const book = bible.mergeBibleIncremental({characters:people},{characters:[row]});
+        assert.equal(book.characters.length,1);
+        const cards = plan.mergeExtractedAssets(people, {characters:[row]}, create);
+        assert.equal(cards.length,1);
+        assert.equal(cards[0].id,'a');
+    }
+    for (const row of [{name:'新名字',aliases:['红叶']}, {name:'红叶',gender:'男'}, {name:'许颖（童年）',aliases:['红叶'],baseCharacter:'许颖'}]) {
+        assert.equal(bible.mergeBibleIncremental({characters:people},{characters:[row]}).characters.length,2);
+        assert.equal(plan.mergeExtractedAssets(people,{characters:[row]},create).length,2);
+    }
+});
+
+test('a project-specific temporary label is not promoted to a permanent alias or applied to scenes', () => {
+    const engine = load();
+    engine.castContinuity = {temporary:name => name==='神秘来客'};
+    const prior = card('prior','神秘来客');
+    const data = {characters:[{name:'林雪',aliases:['神秘来客']}], scenes:[{name:'剧场',aliases:['神秘来客']}]};
+    const book = engine.bible.mergeBibleIncremental({characters:[prior]},data);
+    const cards = engine.plan.mergeExtractedAssets([prior],book,create);
+    assert.equal(cards.length,3);
+    assert.deepEqual(plain(cards[1].identityHints),['神秘来客']);
+    assert.deepEqual(plain(cards[2].aliases),['神秘来客']);
+});

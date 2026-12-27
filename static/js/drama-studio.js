@@ -22,6 +22,13 @@ let autoSelectionOutline = '';
 let autoActivity = null, autoSetup = false, autoProblemsOnly = false, autoClock = null, autoEstimate = '';
 let planning = null;
 const PLAN_REQUEST_TIMEOUT = 150000;
+// Keep GPT prompts and resumable tasks. The explicit flag also distinguishes CLI jobs after a provider is removed.
+function isLegacyGptCliRoute(route){
+    return route?.providerId === 'gpt-cli' && route.modelId === 'image_generation';
+}
+function isGptCliRoute(route){
+    return route?.codexOnly === true || isLegacyGptCliRoute(route);
+}
 const IMAGE_LIMITS = [1,2,3,5];
 const VIDEO_LIMITS = [1,3,5,10];
 function imageLimit(providerId,count = config.imageLimits?.[providerId]){
@@ -31,11 +38,15 @@ function apiImageProvider(kind = 'image'){
     const route = effectiveConfig(kind);
     return route && (route.providerKind === 'api' || route.providerKind === 'gpt-image') ? route.providerId : '';
 }
+// GPT CLI scheduling is independent of API limits and of the saved task fingerprint.
+function gptCliLimit(count = config.gptCliConcurrency){
+    return [1,2,3,4,5].includes(Number(count)) ? Number(count) : 5;
+}
 function imageConcurrency(fallback = 1,kind = 'image'){
-    const provider = apiImageProvider(kind);
-    if(provider) return imageLimit(provider);
     const route = effectiveConfig(kind);
+    if(isGptCliRoute(route)) return gptCliLimit();
     if(route?.providerKind === 'comfyui') return 1;
+    if(route?.providerId && (route.providerKind === 'api' || route.providerKind === 'gpt-image')) return imageLimit(route.providerId);
     return generationConcurrency(fallback);
 }
 function withImageLimit(settings,provider,count){
@@ -141,6 +152,14 @@ function slimProjectForLocalCache(proj){
             segments: Array.isArray(ep?.segments) ? ep.segments.map(seg => {
                 if(!seg || typeof seg !== 'object' || seg.cameraReviewPending) return seg;
                 const { storyboardData, ...rest } = seg;
+                if(!storyboardData) return rest;
+                // 精简副本仅保留已审的交接信息。完整待审首稿由上方分支原样保留。
+                delete rest.cameraHandoff;
+                if(storyboardData.handoff && !seg.archived && !seg.deletedAt){
+                    const {handoff,sceneId,sceneAxis,blocking,endState} = storyboardData;
+                    rest.cameraHandoff = {handoff,sceneId:storyboardData.shots?.at?.(-1)?.sceneId || sceneId || seg.sceneId,
+                        sceneAxis,blocking,endState:endState || seg.endState};
+                }
                 return rest;
             }) : ep?.segments,
         })) : proj.episodes,
@@ -712,6 +731,9 @@ function refreshActions(){
     if($('manageEpisodes')) $('manageEpisodes').disabled = busy || (project.episodes?.length || 0) <= 1;
     $('openFullAuto').disabled = busy && !autoWorking;
     $('viewFullAutoProgress').disabled = busy && !autoWorking;
+    // runFullAuto renders while run() still owns the busy flag.
+    if($('resumeFullAuto')) $('resumeFullAuto').disabled = busy;
+    if($('resumeOnlyEpisode')) $('resumeOnlyEpisode').disabled = busy;
     if($('fullAutoDialog').open){
         if($('autoRunView').hidden) renderAutoScope();
         else $('autoDialogStart').disabled = busy;
@@ -810,6 +832,13 @@ function refreshActions(){
         !inFlight && canRebuildReferences ? '参考图或内容已更新：可直接点「生成视频」，或点「核对参考图并生成」先对齐提示词再生成。' : '');
     $('videoGenerationStatus').hidden = !statusHint;
     set('videoGenerationStatus',statusHint);
+    const speechHint = $('telaSpeechHint');
+    if(speechHint){
+        const hint = stage === 'segments' && segment && (isTelaVideoRoute() || isColabTelaVideoRoute())
+            ? telaSpeechWarning(value('videoPrompt'), Number(value('segmentSeconds')), segment.dialogue) : '';
+        speechHint.textContent = hint;
+        speechHint.hidden = !hint;
+    }
     $('chenyuSlots').querySelectorAll('select,button').forEach(control=>{ control.disabled = !scriptOK || busy || inFlight; });
     $('makeStoryboard').disabled = !canEditSegment || !segment || Boolean(videoWork);
     const localSelection = episode?.segments.filter(item=>pickedSegments.has(item.id)) || [];
@@ -1486,6 +1515,9 @@ function isCaptionOrNarratorSpeaker(name){
 }
 function characterKey(name){ return anchorText(name.normalize('NFKC')).toLowerCase(); }
 function characterIdentity(asset){ return characterKey(asset.characterName || asset.name); }
+function distinctCast(a,b){
+    return Boolean(a?.castDistinct?.includes(b?.id) || b?.castDistinct?.includes(a?.id));
+}
 function legacyCharacterName(asset){
     return /^(?<name>[^()]+?)(?:\([^()]+\)|·[^·]+造型)$/u.exec(asset.name.normalize('NFKC').trim())?.groups.name.trim();
 }
@@ -1577,7 +1609,8 @@ function checkCharacterLooks(ids,assets,segment){
         groups.get(key).push(asset);
     }
     for(const looks of groups.values()){
-        if(looks.length>1 && !separateLookBeats(looks,segment)){
+        const shared = looks.filter(a=>looks.some(b=>a !== b && !distinctCast(a,b)));
+        if(shared.length>1 && !separateLookBeats(shared,segment)){
             throw new Error('本段同时引用了同一角色的多个造型，未能确认各自独立出镜。请核对对应造型或按剧情阶段拆段。');
         }
     }
@@ -1602,48 +1635,158 @@ function baseCharacterLook(asset){
 function characterIdentityReference(asset,assets = project?.assets || []){
     if(asset?.kind !== 'character') return null;
     const identity = characterIdentity(asset);
+    const linked = asset.castLink && assets.find(a=>a.id===asset.castLink.sourceId && localMedia(activeVersion(a)?.url));
     const peers = assets.filter(item=>item?.kind === 'character' && item.id !== asset.id &&
-        characterIdentity(item) === identity && localMedia(activeVersion(item)?.url));
-    if(!peers.length) return null;
+        !distinctCast(item,asset) && characterIdentity(item) === identity && localMedia(activeVersion(item)?.url));
+    if(!linked && !peers.length) return null;
     // 优先使用无额外阶段修饰的基础人物主造型图作为图生图锁脸基准，防止连环转绘导致人脸漂移。
-    const preferred = peers.find(baseCharacterLook) ||
+    const preferred = linked || peers.find(baseCharacterLook) ||
         peers.find(item=>!isBathingLookAsset(item)) || peers[0];
     const ver = activeVersion(preferred);
     if(!localMedia(ver?.url)) return null;
     return {asset:preferred.id,version:ver.id,url:ver.url,role:'character',name:preferred.name,ageShift:isAgeShiftLookAsset(asset)};
 }
-function mergeCharacterAssetInto(sourceId,targetId){
-    if(!sourceId || !targetId || sourceId === targetId) return false;
+function confirmCastChoice(row,episode,manual){
+    const dialog = $('castReviewDialog');
+    if(!dialog?.showModal) return Promise.resolve(null);
+    const {target,candidates} = row;
+    set('castHeading','确认跨集人物 · '+target.name);
+    set('castSummary','第 '+(project.episodes.indexOf(episode)+1)+' 集的「'+target.name+'」是否是往集人物？选择同一人可复用定妆图和声线。未确认前不会派发新图。');
+    const body = $('castCards');
+    body.replaceChildren();
+    const card = (item,caption,explanation,pic)=>{
+        const box = node('div',null,'cast-card');
+        box.append(node('strong',caption+' · '+item.name));
+        if(pic){
+            const img = document.createElement('img');
+            img.src = pic.url;
+            img.alt = item.name+'的已采用定妆图';
+            box.append(img);
+        }
+        if(explanation) box.append(node('small',explanation,'muted'));
+        box.append(node('small',clean(item.description || '',120) || '暂无人物说明'));
+        box.append(node('small',item.voice ? '声线 · '+clean(item.voice,120) : '暂无声线描述','muted'));
+        body.append(box);
+        return box;
+    };
+    const api = cleanEngine().castContinuity;
+    const current = api.picture(target);
+    card(target,'本集',current ? '已采用定妆图' : '尚未选择定妆图',current);
+    set('castPause',autoWorking ? '暂停制作，稍后确认' : '取消');
+    set('castDifferent',current ? '不同人物，保留当前设置' : '不同人物，按新角色处理');
+    $('castDifferent').hidden = manual && Boolean(target.castLink);
+    return new Promise(resolve=>{
+        let settled = false;
+        const finish = value=>{
+            if(settled) return;
+            settled = true;
+            if(dialog.open) dialog.close();
+            resolve(value);
+        };
+        for(const {source,episodeNumber,reason,picture} of candidates){
+            const box = card(source,'第 '+episodeNumber+' 集',reason,picture);
+            const option = (title,mode,disabled)=>{
+                const button = node('button',title);
+                button.type = 'button';
+                button.disabled = disabled || Boolean(pendingImage(source));
+                button.onclick = ()=>finish({mode,sourceId:source.id});
+                box.append(button);
+            };
+            if(pendingImage(source)){
+                box.append(node('small','原角色有在途图片，请先核对回执。','muted'));
+                continue;
+            }
+            const protectedImage = current && current.url!==picture?.url && project.episodes.some(e=>e.segments.some(s=>
+                s.assets.includes(target.id) && (s.adopted || s.task || s.requestKey || s.outputs?.length)));
+            if(picture && !protectedImage) option('同一人，沿用「'+source.name+'」定妆图和声线','same',false);
+            if(current || source.voice || source.voiceAudio?.url) option(current ? '保留已选图，沿用「'+source.name+'」声线' :
+                '另做新造型图，只沿用「'+source.name+'」声线','look',false);
+            if(!picture) box.append(node('small','往集没有可复用的定妆图。请先选图或明确选择新造型。','muted'));
+        }
+        $('castDifferent').onclick = ()=>finish({mode:'different'});
+        $('castClose').onclick = $('castPause').onclick = ()=>finish(null);
+        dialog.oncancel = e=>{e.preventDefault();finish(null);};
+        dialog.showModal();
+    });
+}
+// 新拆段、重新识别和旧项目出图使用同一份绑定规则，始终保留已回填的版本和任务。
+function reconcileEpisodeAssets(state,episodeId){
+    return cleanEngine()?.castContinuity?.reconcileEpisode?.(state,episodeId).project || state;
+}
+async function resolveEpisodeCast(episode,{onlyId='',manual=false,onReview}={}){
+    const api = cleanEngine()?.castContinuity;
+    const index = project.episodes.findIndex(e=>e.id===episode?.id);
+    if(index<0) throw new Error('制作中的分集已变化，请重新选择。');
+    episode = project.episodes[index];
+    if(!api){
+        if($('castReviewDialog')?.showModal && project.assets.length) throw new Error('未加载跨集资产核对功能，请刷新页面。');
+        return true;
+    }
+    const revised = reconcileEpisodeAssets(project,episode.id);
+    if(revised !== project){
+        commit(revised);
+        episode = project.episodes[index];
+        if(stage==='assets') renderAssets();
+        void syncProjectBibleWorkspace(project);
+        if(onlyId && !episode.segments.some(s=>s.assets?.includes(onlyId))){
+            message('本集已复用原有资产，请核对更新后的引用。');
+            return false;
+        }
+    }
+    if(index<1 || !project.assets.some(a=>a.kind==='character' && episode.segments.some(s=>s.assets?.includes(a.id)))) return true;
+    const normalized = api.uniqueCast(episode,project.assets);
+    if(normalized!==episode){
+        commit({...project,episodes:project.episodes.map(e=>e.id===episode.id ? normalized : e)});
+        episode = normalized;
+        if(stage==='assets') renderAssets();
+        if(onlyId && !episode.segments.some(s=>s.assets?.includes(onlyId))) return false;
+    }
+    const rows = api.proposals(project,episode,{manualId:manual ? onlyId : ''})
+        .filter(row=>!onlyId || row.target.id===onlyId);
+    if(manual && !rows.length) throw new Error('没有可关联的往集人物，或当前角色已有图片任务。');
+    for(const row of rows){
+        if(autoWorking && pauseBatch) return false;
+        const current = project.episodes.find(e=>e.id===episode.id);
+        const source = row.candidates[0].source;
+        if(!row.automatic) onReview?.(row.target);
+        const before = project, activity = autoActivity;
+        const decision = row.automatic ? {mode:'same',sourceId:source.id} :
+            await confirmCastChoice(row,current,manual);
+        if(!decision || (autoWorking && pauseBatch)) return false;
+        if(project!==before || autoActivity!==activity) throw new Error('项目已变更，暂未提交图片，请重新核对。');
+        const updated = api.apply(project,episode.id,row,decision,uid);
+        commit(updated);
+        const original = project.assets.find(x=>x.id===decision.sourceId);
+        const result = decision.mode==='different' ? '已确认「'+row.target.name+'」为独立人物' :
+            '「'+row.target.name+'」已沿用「'+original.name+'」的'+(decision.mode==='same'?'定妆图和声线':'声线');
+        if(autoActivity) addAutoLog(autoActivity,result);
+        message(result);
+        if(stage==='assets') renderAssets();
+        void syncProjectBibleWorkspace(project);
+    }
+    return true;
+}
+async function linkCurrentCast(){
+    const asset = selectedAsset();
+    if(!asset || asset.kind!=='character') return;
+    if(assetDirty()) throw new Error('请先保存人物定义。');
+    await resolveEpisodeCast(selectedEpisode(),{onlyId:asset.id,manual:true});
+}
+
+function mergeEpisodeAsset(episodeId,sourceId,targetId){
+    if(!episodeId || !sourceId || !targetId || sourceId === targetId) return false;
+    const episode = project.episodes.find(ep=>ep.id === episodeId);
     const source = project.assets.find(a=>a.id === sourceId);
     const target = project.assets.find(a=>a.id === targetId);
-    if(!source || !target) return false;
-    const targetSpeaker = target.characterName || target.name;
-    const nextAssets = project.assets.filter(a=>a.id !== sourceId);
-    const episodes = project.episodes.map(ep=>{
-        let epTouched = false;
-        const segments = ep.segments.map(seg=>{
-            const hasSource = seg.assets.includes(sourceId);
-            const hasSpeaker = (seg.dialogue || []).some(line=>characterKey(line.speaker) === characterKey(source.name));
-            if(!hasSource && !hasSpeaker) return seg;
-            epTouched = true;
-            const ids = [];
-            for(const id of seg.assets){
-                const mapped = id === sourceId ? targetId : id;
-                if(!ids.includes(mapped)) ids.push(mapped);
-            }
-            const versions = {...(seg.versions || {})};
-            delete versions[sourceId];
-            const chenyuRefs = Array.isArray(seg.chenyuRefs)
-                ? [...new Set(seg.chenyuRefs.map(id=>id === sourceId ? targetId : id))]
-                : seg.chenyuRefs;
-            const dialogue = (seg.dialogue || []).map(line=>characterKey(line.speaker) === characterKey(source.name)
-                ? {...line,speaker:targetSpeaker} : line);
-            return trackLegacyInputs(seg,{...seg,assets:ids,versions,chenyuRefs,dialogue},nextAssets);
-        });
-        return epTouched ? {...ep,assetsConfirmed:false,segments} : ep;
-    });
-    commit({...project,assets:nextAssets,episodes});
-    if(activeAsset === sourceId) activeAsset = targetId;
+    if(!episode || !source || !target || source.kind !== target.kind || pendingImage(source) || pendingImage(target) ||
+        distinctCast(source,target)) return false;
+    const remap = cleanEngine()?.castContinuity?.remapSegment;
+    if(!remap) throw new Error('请刷新页面，重新加载资产合并功能。');
+    const ids = new Map([[sourceId,targetId]]);
+    const segments = episode.segments.map(segment=>remap(segment,ids,project.assets));
+    if(!segments.some((s,i)=>s !== episode.segments[i])) return false;
+    updateEpisode(episode,{assetsConfirmed:false,segments});
+    if(activeEpisode === episode.id && activeAsset === sourceId) activeAsset = targetId;
     return true;
 }
 function auditEpisodeAssetsForReview(episode = selectedEpisode(),assets = project.assets){
@@ -1654,7 +1797,7 @@ function auditEpisodeAssetsForReview(episode = selectedEpisode(),assets = projec
     const seenNames = new Map();
     for(const asset of epAssets){
         const name = clean(asset.name,80);
-        if(!name) continue;
+        if(!name || pendingImage(asset)) continue;
         if(asset.kind === 'character' && /^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|对方)$/u.test(name)){
             warnings.push({assetId:asset.id,assetName:name,title:'代词误建为角色',reason:'「'+name+'」为人称代词，建议移除或合并到主角。',defaultAction:'remove'});
             continue;
@@ -1663,6 +1806,7 @@ function auditEpisodeAssetsForReview(episode = selectedEpisode(),assets = projec
         if(seenNames.has(key)){
             const existingTargetId = seenNames.get(key);
             const existingTarget = assets.find(a=>a.id === existingTargetId);
+            if(distinctCast(asset,existingTarget)) continue;
             warnings.push({assetId:asset.id,assetName:name,title:'同名重复资产',reason:'本集存在同名重复项，建议合并或移除。',targetId:existingTargetId,targetName:existingTarget?.name || name,defaultAction:'merge'});
         } else {
             seenNames.set(key,asset.id);
@@ -2190,10 +2334,10 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
             ...ep,synopsis:planned.synopsis || ep.synopsis,estimatedSeconds:planned.estimatedSeconds,
             segments:planned.segments,partsDone:1,partsTotal:1,planSceneCheckpoint:null,planFailure:null,
         } : ep);
-        commit({...project,assets:mergePlanningAssets(planProject.assets,planned.assets,project.assets),episodes,generatedOutline:outline,
+        commit(reconcileEpisodeAssets({...project,assets:mergePlanningAssets(planProject.assets,planned.assets,project.assets),episodes,generatedOutline:outline,
             questions:[...new Set([...(project.questions || []),...(planned.questions || [])])],
             nextPart:episodes.reduce((s,e)=>s+(e.partsDone || 0),0),
-            totalParts:episodes.reduce((s,e)=>s+(e.partsTotal || 1),0),planStale:false});
+            totalParts:episodes.reduce((s,e)=>s+(e.partsTotal || 1),0),planStale:false},fixed.id));
         void syncProjectBibleWorkspace(project);
         renderPlan();
         refreshActions();
@@ -2286,7 +2430,7 @@ function characterPeers(asset,assets = project?.assets || []){
     if(!asset || asset.kind !== 'character') return [];
     const identity = characterIdentity(asset);
     if(!identity) return [];
-    return assets.filter(item=>item?.kind === 'character' && characterIdentity(item) === identity)
+    return assets.filter(item=>item?.kind === 'character' && !distinctCast(item,asset) && characterIdentity(item) === identity)
         .sort((a,b)=>{
             const aBase = characterKey(a.name) === identity ? 1 : 0;
             const bBase = characterKey(b.name) === identity ? 1 : 0;
@@ -2538,8 +2682,10 @@ function saveAssetDefinition(){
     // 若用户修改了人物性别/实体形态，同步传播到同角色所有衍生造型并回写全剧资产圣经，一次修正全局生效
     if(revised.kind === 'character'){
         const identity = characterIdentity(revised);
-        const siblingChanged = project.assets.some(item=>item.kind === 'character' && item.id !== revised.id &&
-            characterIdentity(item) === identity && ((item.gender || '') !== (revised.gender || '') || (item.entityType || 'physical') !== (revised.entityType || 'physical')));
+        const sibling = item=>item.kind === 'character' && item.id !== revised.id && !distinctCast(item,revised) &&
+            characterIdentity(item) === identity;
+        const siblingChanged = project.assets.some(item=>sibling(item) &&
+            ((item.gender || '') !== (revised.gender || '') || (item.entityType || 'physical') !== (revised.entityType || 'physical')));
         let nextBible = project.storyBible;
         if(nextBible?.characters?.length){
             const roleName = revised.characterName || legacyCharacterName(revised) || revised.name;
@@ -2551,7 +2697,7 @@ function saveAssetDefinition(){
             )};
         }
         if(siblingChanged || nextBible !== project.storyBible){
-            const syncedAssets = project.assets.map(item=>item.kind === 'character' && item.id !== revised.id && characterIdentity(item) === identity
+            const syncedAssets = project.assets.map(item=>sibling(item)
                 ? {...item,gender:revised.gender || undefined,entityType:revised.entityType === 'voice_only' ? 'voice_only' : undefined}
                 : item);
             commit({...project,assets:syncedAssets,storyBible:nextBible});
@@ -2559,11 +2705,12 @@ function saveAssetDefinition(){
     }
     return selectedAsset();
 }
-function addVersion(url,asset = selectedAsset(),sourceKind = ''){
+function addVersion(url,asset = selectedAsset(),sourceKind = '',cliRecord){
     if(!localMedia(url)) throw new Error('没有可用的本地图片输出。');
     const existing = asset.versions.find(version=>version.url === url);
     const imageTask = sourceKind === 'generated' ? asset.imageTask : null;
-    const version = existing || {id:uid(),url,sourceKind,createdAt:Date.now(),...(imageTask?.route ? {generation:imageTask.route} : {}),
+    const generation = cliRecord ? {...imageTask?.route,gpt_cli:cliRecord} : imageTask?.route;
+    const version = existing || {id:uid(),url,sourceKind,createdAt:Date.now(),...(generation ? {generation} : {}),
         ...(imageTask?.style ? {style:imageTask.style} : {}),
         ...(imageTask?.evidenceKey ? {evidenceKey:imageTask.evidenceKey} : {}),
         ...(imageTask?.identityChecked ? {identityChecked:true} : {}),
@@ -2889,6 +3036,12 @@ function renderAssets(){
     if($('assetEntityType')) $('assetEntityType').value = asset.kind === 'character' ? normalizeAssetEntityType(asset.entityType) : 'physical';
     if($('assetAliases')) $('assetAliases').value = (asset.aliases || []).join('、');
     const character = asset.kind === 'character';
+    if($('castControls')){
+        const prior = project.assets.find(a=>a.id===asset.castLink?.sourceId);
+        $('castControls').hidden = !character || project.episodes.findIndex(e=>e.id===episode.id)<1 || !episode.segments.some(s=>s.assets.includes(asset.id));
+        $('linkCast').disabled = Boolean(autoWorking || pendingImage(asset));
+        set('castStatus',prior ? '已关联「'+prior.name+'」 · '+(asset.castLink.mode==='same' ? '共用定妆图和声线' : '保留本集造型，沿用声线') : '跨集复用定妆图和声线');
+    }
     $('characterFields').hidden = !character;
     $('characterAudio').hidden = !character;
     const audio = $('voiceSample');
@@ -2909,6 +3062,7 @@ function renderAssets(){
         return display;
     }));
     const adopted = activeVersion(asset);
+    renderAssetCliRecords(asset,adopted);
     $('referenceAppearance').hidden = !adopted;
     $('referenceAppearanceText').value = storedAppearance(adopted);
     $('previewAssetImage').hidden = !adopted;
@@ -2923,11 +3077,55 @@ function renderAssets(){
     $('libraryLabel').hidden = true;
     renderImageService();
 }
+function renderCliRecord(prefix,title,record){
+    const details = $(prefix+'CliRecord');
+    details.hidden = !record;
+    if(!record) return;
+    const confirmed = record.model_status === 'confirmed' && clean(record.actual_model,120);
+    const automatic = record.model_status === 'auto';
+    const state = confirmed ? '已确认' : automatic ? '服务端自动选择' : record.requested_model ? '已请求，未确认' : '未确认';
+    set(prefix+'CliSummary',title+' · '+state);
+    const lines = [];
+    if(record.requested_model) lines.push('优先请求模型  '+record.requested_model);
+    lines.push('实际生图模型  '+(confirmed ? confirmed+'（已确认）' : automatic ? '服务端自动选择' : '服务端未确认'));
+    if(record.tool_model) lines.push('服务端工具 '+record.tool_model+(confirmed ? '' : '，具体版本未回传'));
+    if(record.main_model) lines.push('Codex 主模型  '+record.main_model);
+    if(record.source_quality) lines.push('原图画质  '+record.source_quality);
+    for(const [key,label] of [['requested_size','请求尺寸'],['sent_size','发送尺寸'],['source_size','原图尺寸'],['final_size','最终尺寸']]){
+        const size = clean(record[key],30);
+        if(size) lines.push(label+'  '+size.replace(/^(\d+)x(\d+)$/i,'$1 × $2'));
+    }
+    if(record.source_size && record.final_size && record.source_size !== record.final_size){
+        lines.push('最终图片已调整尺寸，可能经过缩放或裁切。');
+    }
+    set(prefix+'CliText',lines.join('\n'));
+}
+function renderAssetCliRecords(asset,adopted){
+    const entries = asset.versions.map((version,index)=>({
+        id:version.id,label:'版本 '+(index+1),record:version.generation?.gpt_cli,
+    })).filter(item=>item.record).reverse();
+    const select = $('assetCliVersion');
+    select.replaceChildren(...entries.map(item=>choice(item.label+(item.id === adopted?.id ? ' · 已采用' : ''),item.id)));
+    $('assetCliVersionField').hidden = entries.length < 2;
+    if(entries.some(item=>item.id === adopted?.id)) select.value = adopted.id;
+    select.onchange = ()=>{
+        const item = entries.find(entry=>entry.id === select.value);
+        renderCliRecord('asset','GPT CLI 生图记录 · '+item?.label,item?.record);
+    };
+    select.onchange();
+}
+function renderStoryboardCliRecord(segment){
+    const generation = segment.storyboardGeneration;
+    const record = segment.storyboard && generation?.url === segment.storyboard ? generation.gpt_cli : null;
+    renderCliRecord('storyboard','分镜图 GPT CLI 生成记录',record);
+}
 function renderImageService(){
     const route = effectiveConfig('image');
     const provider = providerList.find(item=>item.id === route?.providerId);
     let label = '待设定';
-    if(route?.providerKind === 'gpt-image') label = 'GPT 生图节点 · '+(provider?.name || route.providerId)+' · '+route.modelId;
+    if(isLegacyGptCliRoute(route)) label = 'GPT CLI · 请重新保存生成线路';
+    else if(isGptCliRoute(route)) label = 'GPT CLI · 优先请求 GPT-Image-2.6 Sunburst · '+(route.resolution || '1k').toUpperCase()+' · '+gptCliLimit()+' 路生图';
+    else if(route?.providerKind === 'gpt-image') label = 'GPT 生图节点 · '+(provider?.name || route.providerId)+' · '+route.modelId;
     else if(route?.providerKind === 'api') label = (provider?.name || '外部 API')+' · '+route.modelId;
     else if(isDramaAuto3WayRoute(route)) label = '本地 ComfyUI · 短剧三流自动匹配（场景/物品 MOSS · '+(is3dComicStyle(project?.style) ? '3D漫剧人物' : '真人人物')+'）';
     else if(route?.name) label = '本地 ComfyUI · '+(DRAMA_COMFY_PRESETS[route.name]?.label || route.name);
@@ -3416,7 +3614,9 @@ async function extractEpisodeAssets(episode,rules,{targetIds,onProgress,canPause
         episode,project,settings:'\n画风：'+project.style+'；画幅：'+project.ratio,context:'',llm,message,newAsset,
     });
     const episodes = project.episodes.map(ep=>ep.id === episode.id ? {...ep,segments:res.segments} : ep);
-    commit({...project,assets:res.assets,episodes});
+    commit(reconcileEpisodeAssets({...project,assets:res.assets,episodes,bible:res.bible || project.bible,
+        questions:[...new Set([...(project.questions || []),...(res.questions || [])])]},episode.id));
+    void syncProjectBibleWorkspace(project);
     if(res.droppedAssetIds?.length) message('重新识别完成，并清理了 ' + res.droppedAssetIds.length + ' 项多余资产。');
     return [];
 }
@@ -3698,8 +3898,8 @@ async function uploadAsset(file){
     message(activeVersion(selectedAsset())?.id === version ? '参考图已上传并采用。' : '候选图已上传，可在对应段落选用。');
 }
 function withoutContinuity(segment){
-    return segment.endState || segment.storyboardData || segment.cameraReviewPending
-        ? {...segment,endState:'',storyboardData:null,cameraReviewPending:undefined} : segment;
+    return segment.endState || segment.storyboardData || segment.cameraHandoff || segment.cameraReviewPending
+        ? {...segment,endState:'',storyboardData:null,cameraHandoff:undefined,cameraReviewPending:undefined} : segment;
 }
 function withSegment(revised,episodeId = activeEpisode,compiled = false){
     commit({...project,episodes:project.episodes.map(episode => episode.id === episodeId
@@ -3727,7 +3927,7 @@ function segmentBasis(segment,assets = project.assets){
 }
 function phonePromptNeedsRewrite(){ return false; }
 function trackLegacyInputs(before,revised,assets = project.assets,compiled = false){
-    const hasState = !compiled && (revised.endState || revised.storyboardData || revised.cameraReviewPending);
+    const hasState = !compiled && (revised.endState || revised.storyboardData || revised.cameraHandoff || revised.cameraReviewPending);
     if(!hasState && !revised.prompt && !revised.outputs?.length) return revised;
     const changed = segmentBasis(before) !== segmentBasis(revised,assets) ||
         (assets !== project.assets && before.assets.some(id=>{
@@ -4400,6 +4600,7 @@ function renderVideoPreview(seg){
     $('storyboard').hidden = !storyboardUrl || Boolean(output);
     if(storyboardUrl) $('storyboard').src = storyboardUrl;
     else $('storyboard').removeAttribute('src');
+    renderStoryboardCliRecord(seg);
     const player = $('movie');
     player.hidden = !output;
     if(output && player.getAttribute('src') !== output.url) player.src = output.url;
@@ -4467,17 +4668,20 @@ async function cacheScenePhotoLayouts(pictures,vpEng,planner){
     }
 }
 async function preparePromptInputs(episode,draft,vpEng,planner,allowWithoutImages){
-    const projectId = project.id;
+    const projectId = project.id, activity = autoActivity;
     const original = episode.segments.find(item=>item.id === draft.id);
+    const originalPrompt = original?.prompt;
     const pictures = videoReferences(draft,!allowWithoutImages);
     if(pictures.length) checkVideoPictureCapacity(pictures,effectiveConfig('video'));
     const initialKey = pictureKey(pictures);
     const stale = ()=>{ throw new Error('本段内容或参考图片已变化，已保留最新内容，请重新编排。'); };
-    function current(){
-        if(pauseBatch && autoWorking) throw new Error('全自动已暂停。');
+    function current({saving = false} = {}){
+        // “当前步骤后暂停”拦截新请求，已完成的首稿仍须通过原段落及参考图校验后落盘。
+        if(!saving && pauseBatch && autoWorking) throw new Error('全自动已暂停。');
+        if(project?.id !== projectId || autoActivity !== activity) stale();
         const ep = project.episodes.find(item=>item.id === episode.id);
         const seg = ep?.segments.find(item=>item.id === draft.id);
-        if(project.id !== projectId || !seg || !original || seg.source !== original.source || seg.prompt !== original.prompt ||
+        if(!seg || !original || seg.source !== original.source || seg.prompt !== originalPrompt ||
             seg.seconds !== original.seconds || seg.sceneId !== original.sceneId ||
             seg.holdFinalFrame !== original.holdFinalFrame || seg.finalFrameDescription !== original.finalFrameDescription ||
             JSON.stringify(seg.assets) !== JSON.stringify(original.assets) ||
@@ -4499,8 +4703,10 @@ async function preparePromptInputs(episode,draft,vpEng,planner,allowWithoutImage
         s === prev ? {...withoutContinuity(s),prompt:''} : s)} : ep;
     return {episode:context,segment,references:segmentReferenceBindings(segment,refs),allowWithoutImages,
         latest:()=>{
-            const latest = current().seg;
-            if(segmentBasis(latest) !== basis) stale();
+            const {ep,seg:latest} = current({saving:true});
+            if(segmentBasis(latest) !== basis || latest.archived || latest.deletedAt ||
+                latest.task || latest.requestKey || videoWorkFor(latest,episode.id) ||
+                (activity && (!scriptApproved(ep) || promptEditing === latest.id))) stale();
             return latest;
         }};
 }
@@ -4521,7 +4727,7 @@ function saveComposedPrompt(input,composed){
             ({id,kind,name,englishName,voice,subject,voiceOnlyInSegment})),
     } : undefined;
     withSegment({...updated,prompt:composed.prompt,endState:composed.endState ?? composed.storyboard?.endState ?? '',
-        cameraReviewPending,
+        cameraReviewPending,cameraHandoff:undefined,
         storyboardData:board && checks.length ? {...board,checks} : board || null,promptStyle:project.style,promptPictures:pictures,promptBindingVersion:1,
         promptDialogueOverride:false,promptBasis:segmentBasis(updated),promptReferenceReview:referenceReviewKey(pictures),
         promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},input.episode.id,true);
@@ -4537,7 +4743,14 @@ function cameraRequest(episodeId,automatic = autoWorking){
             !project.episodes.some(ep=>ep.id === episodeId)){
             throw Object.assign(new Error('已中止本次分镜编排。'),{name:'AbortError'});
         }
-        return llm(...args);
+        try { return await llm(...args); }
+        catch(error){
+            // 强制中止不能走导演核对的普通失败回退，否则待核对标记会被清掉。
+            if(automatic && pauseBatch && error?.planStopped === true){
+                throw Object.assign(new Error(error.message),{name:'AbortError',planStopped:true});
+            }
+            throw error;
+        }
     };
 }
 function savePromptQuestions(composed){
@@ -4549,11 +4762,12 @@ function cameraReviewSaver(episodeId,id,allowWithoutImages){
     const saved = project.episodes.find(ep=>ep.id === episodeId)?.segments.find(s=>s.id === id);
     if(!saved) throw new Error('待核对的段落已移除。');
     // 首稿可能已调整本段的场景或引用。审核只接受这次落盘的版本，不再用编排前的快照。
-    const stamp = s=>JSON.stringify([s.prompt,s.endState,s.storyboardData,s.cameraReviewPending,segmentBasis(s),s.sceneId,s.versions,s.holdFinalFrame,
+    const stamp = s=>JSON.stringify([s.prompt,s.endState,s.storyboardData,s.cameraHandoff,s.cameraReviewPending,segmentBasis(s),s.sceneId,s.versions,s.holdFinalFrame,
         s.finalFrameDescription,s.adopted,s.outputs?.length,referenceReviewKey(videoReferences(s,false))]);
     const draftKey = stamp(saved);
     return result=>{
-        if(!result?.prompt || pauseBatch || autoActivity !== activity || project?.id !== projectId) return;
+        if(!result?.prompt || autoActivity !== activity || project?.id !== projectId) return;
+        if(pauseBatch && (result.cameraPending !== false || !result.storyboard?.shots?.length)) return;
         const episode = project.episodes.find(ep=>ep.id === episodeId);
         const current = episode?.segments.find(s=>s.id === id);
         if(!current || !scriptApproved(episode) || current.archived || current.deletedAt || current.task || current.requestKey ||
@@ -4574,6 +4788,28 @@ function resumeCameraReview(batch,episode,segment,request,llmOptions,allowWithou
         llm:request,llmOptions,message,cameraDirection:true,enforceMinCuts:true};
     if(!batch?.resume?.(ctx,pending.plan,result,cameraReviewSaver(episode.id,segment.id,allowWithoutImages))){
         throw new Error('保存的镜头方案与本段不匹配，已保留首稿。请重新编排本段。');
+    }
+}
+// 每段先落盘首稿和方案。暂停后只恢复待审步骤，下一段读取本段复核后的落点。
+async function writeBatchPrompt(segment,episode,{allowWithoutImages=false,onReview}={}){
+    const projectId = project.id, activity = autoActivity;
+    const stopped = ()=>pauseBatch || project?.id !== projectId || autoActivity !== activity;
+    if(stopped()) return;
+    const resume = segment.cameraReviewPending && segment.prompt && !promptChanged(segment);
+    const request = cameraRequest(episode.id,true), llmOptions = videoPromptOptions();
+    const cameraBatch = cleanEngine()?.videoPrompt?.createCameraBatch?.({
+        episode,segments:[segment],project,llm:request,llmOptions,message,
+    });
+    if(resume) resumeCameraReview(cameraBatch,episode,segment,request,llmOptions,allowWithoutImages);
+    else if(!await writePrompt(segment,episode,{allowWithoutImages,cameraBatch,cameraRequest:request,llmOptions})) return;
+    if(stopped()) return;
+    if(!resume) onReview?.();
+    if(stopped()) return;
+    await cameraBatch.flush();
+    if(!stopped() && project.episodes.find(ep=>ep.id===episode.id)?.segments.find(s=>s.id===segment.id)?.cameraReviewPending){
+        // 用户开始改稿、换图或生成时，过期的核对回包不能覆盖首稿，也不能继续按它派发。
+        if(allowWithoutImages && onReview) return false;
+        throw new Error('该段仍待导演核对，已保留首稿。');
     }
 }
 async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
@@ -4914,8 +5150,8 @@ async function openConfig(){
         if(workflows.status === 'fulfilled') workflowList = workflows.value.workflows || [];
         if(providers.status === 'fulfilled') useStudioProviders(providers.value);
         showGenerationRoute();
-        if(value('generationRoute') === 'comfyui') void checkComfyAutoConnect();
-        if((value('generationRoute') === 'comfyui' ? workflows : providers).status === 'rejected'){
+        const mode = value('generationRoute');
+        if(mode !== 'gpt-cli' && (mode === 'comfyui' ? workflows : providers).status === 'rejected'){
             set('configStatus','加载所选线路失败，可切换线路或重新打开设置。');
         }
     } catch(error){ set('configStatus',error.message); }
@@ -4929,6 +5165,88 @@ const gptImageSizes = {
     '16:9':{'1k':'1280x720','2k':'2048x1152','4k':'3840x2160'},
     '1:1':{'1k':'1024x1024','2k':'2048x2048','4k':'4096x4096'},
 };
+const gptCliRestartHint = '画布服务尚未加载新版 GPT CLI 检测，请重启画布服务并刷新页面。';
+const gptCliSetupHint = '请在「CLI 设置 → GPT CLI」中启用平台并保存生图模型，然后重新检测。';
+let gptCliReady = false;
+function isGptCliProvider(item){
+    return item?.id && item.enabled !== false && item.protocol === 'codex';
+}
+function gptCliModels(provider){
+    if(!isGptCliProvider(provider) || !Array.isArray(provider.image_models)) return [];
+    return provider.image_models.filter(model=>typeof model === 'string' && model.trim() && model.trim().toLowerCase() !== '$imagegen');
+}
+function renderGptCliModels(preferred){
+    const provider = providerList.find(item=>item.id === value('gptCliProvider'));
+    const models = gptCliModels(provider);
+    const select = $('gptCliModel');
+    select.replaceChildren(...models.map(model=>choice(model === 'gpt-image-2' ? 'gpt-image-2（旧配置名）' : provider.model_names?.[model] || model,model)));
+    select.disabled = models.length < 2;
+    if(models.includes(preferred)) select.value = preferred;
+    else if(models.includes('gpt-image-2')) select.value = 'gpt-image-2';
+}
+function syncGptCliSize(){
+    const size = ratio => gptImageSizes[ratio][value('gptCliResolution')].replace('x',' × ');
+    const ratio = Object.hasOwn(gptImageSizes,project?.ratio) ? project.ratio : '9:16';
+    set('gptCliSize',value('workflowKind') === 'storyboard'
+        ? '项目 '+ratio+' · '+size(ratio)
+        : '人物、场景 '+size('16:9')+' · 常规物品 '+size('1:1'));
+}
+async function checkGptCliStatus(preferred = effectiveConfig(value('workflowKind'))){
+    const request = ++configRequest;
+    const active = ()=>request === configRequest && value('generationRoute') === 'gpt-cli';
+    gptCliReady = false;
+    $('saveConfig').disabled = true;
+    $('gptCliRetry').disabled = true;
+    $('gptCliProviderField').hidden = true;
+    $('gptCliProvider').replaceChildren();
+    $('gptCliModel').replaceChildren();
+    $('gptCliModel').disabled = true;
+    set('configStatus','');
+    set('gptCliStatus','正在读取 GPT CLI 设置…');
+    try {
+        const options = {cache:'no-store',signal:AbortSignal.timeout(20000)};
+        const data = await api('/api/providers',options);
+        if(!active()) return;
+        useStudioProviders(data);
+        const providers = providerList.filter(item=>gptCliModels(item).length);
+        if(!providers.length){
+            set('gptCliStatus',gptCliSetupHint);
+            return;
+        }
+        const previous = isGptCliRoute(preferred) ? preferred : null;
+        const provider = providers.find(item=>item.id === previous?.providerId) ||
+            providers.find(item=>item.id === 'codex') || providers[0];
+        $('gptCliProviderField').hidden = providers.length < 2;
+        $('gptCliProvider').replaceChildren(...providers.map(item=>choice(item.name || item.id,item.id)));
+        $('gptCliProvider').value = provider.id;
+        renderGptCliModels(previous?.modelId);
+        if(isLegacyGptCliRoute(previous)){
+            set('configStatus','旧版 GPT CLI 线路需要重新保存，才能使用画布的 CLI 设置。');
+        } else if(previous && (previous.providerId !== provider.id || previous.modelId !== value('gptCliModel'))){
+            set('configStatus','原 GPT CLI 平台或模型已不可用，请确认当前选择后重新保存。');
+        }
+        set('gptCliStatus','正在检测 Codex 和生图工具…');
+        const status = await api('/api/codex/status',options);
+        if(!active()) return;
+        if(status.installed !== true) set('gptCliStatus','未找到可用的 Codex CLI，请安装后重新检测。');
+        else if(status.image2_helper_installed !== true) set('gptCliStatus','未找到 GPT Image 2 生图工具，请安装 gpt-image-2-skill 后重新检测。');
+        else if(typeof status.image_login_available !== 'boolean') set('gptCliStatus',gptCliRestartHint);
+        else if(!status.image_login_available) set('gptCliStatus','未检测到登录凭据，请在 GPT CLI 中使用 ChatGPT 登录后重新检测。');
+        else {
+            gptCliReady = true;
+            set('gptCliStatus','已检测到生图工具和 Codex 登录凭据，生成时验证登录是否有效。');
+        }
+    } catch(error){
+        if(!active()) return;
+        set('gptCliStatus',error.status === 404 ? gptCliRestartHint :
+            error.name === 'TimeoutError' ? '检测 GPT CLI 超时，请重新检测。' : '检测 GPT CLI 失败，请重新检测。'+error.message);
+    } finally {
+        if(active()){
+            $('saveConfig').disabled = !gptCliReady;
+            $('gptCliRetry').disabled = false;
+        }
+    }
+}
 const t8TextToImageModels = new Set([
     'zhenzhen-image-g2-t2i', 'zhenzhen-image-g-v2-lowprice', 'zhenzhen-image-g-v2.5-lowprice',
 ]);
@@ -4953,11 +5271,14 @@ function showGenerationRoute(){
     const previous = effectiveConfig(value('workflowKind'));
     const gpt = $('generationRoute').querySelector('[value="gpt-image"]');
     if(gpt) gpt.hidden = gpt.disabled = value('workflowKind') === 'video';
+    const cli = $('generationRoute').querySelector('[value="gpt-cli"]');
+    if(cli) cli.hidden = cli.disabled = value('workflowKind') === 'video';
     const tela = $('generationRoute').querySelector('[value="tela"]');
     if(tela) tela.hidden = tela.disabled = value('workflowKind') !== 'video';
     const colabTela = $('generationRoute').querySelector('[value="colab-tela"]');
     if(colabTela) colabTela.hidden = colabTela.disabled = value('workflowKind') !== 'video';
-    $('generationRoute').value = isColabTelaVideoRoute(previous) ? 'colab-tela'
+    $('generationRoute').value = isGptCliRoute(previous) && value('workflowKind') !== 'video' ? 'gpt-cli'
+        : isColabTelaVideoRoute(previous) ? 'colab-tela'
         : isTelaVideoRoute(previous) ? 'tela' : (previous?.providerKind || 'comfyui');
     renderGenerationRoute();
 }
@@ -5050,9 +5371,18 @@ function fillTelaPresetFields(modelId){
     if($('telaRefModifier')) $('telaRefModifier').value = preset.ref_modifier || 'match';
     const isRef = modelId === 'tela-ref2va-int8';
     $('telaQuickPika').hidden = !isRef;
-    set('configStatus',isRef
-        ? 'Ref2VA 参考图模式：传入本段 0～8 张参考图（--ref :match）与提示词；建议挂 H3 Turbo LoRA 并将步数设为 8 步以大幅提速。'
-        : 'FL2VA 已验证基线：8 步 Turbo 文生视频 + 同步音频，自动从本机模型目录读权重，单 GPU 串行生成。');
+    syncTelaSamplingHint();
+}
+function syncTelaSamplingHint(){
+    const knots = value('telaKnots').trim();
+    const steps = knots ? Math.max(0, knots.split(',').filter(k=>k.trim()).length-1) : Number(value('telaSteps'));
+    const current = (knots ? '时间表优先，' : '') + (steps ? steps+' 步' : '默认步数') + ' · '+value('telaSampler').toUpperCase();
+    const ref = value('telaModel') === 'tela-ref2va-int8';
+    const pika = ref && /pika_h3_flex_ref2va_v1_bf16[.]safetensors$/i.test(value('telaLora'));
+    const guide = pika ? 'Pika Flex 推荐使用「填入 Pika Flex 6 步」的专用时间表、LCM、CFG 1、Shift 12/3。'
+        : ref ? 'Ref2VA 支持 0～8 张参考图。请按所选 Ref2VA 加速 LoRA 的配方设置采样器和步数。'
+        : 'FL2VA 文生视频支持同步音频。请使用匹配的 FL2VA LoRA。';
+    set('configStatus',current+'。'+guide);
 }
 function applyTelaQuickTurbo(){
     const modelId = value('telaModel') || 'tela-ref2va-int8';
@@ -5066,8 +5396,8 @@ function applyTelaQuickTurbo(){
     };
     const isRef = modelId === 'tela-ref2va-int8';
     const turboLora = isRef
-        ? pick([/minimax_h3_turbo_v4_step600_ema_pruned_comfyui/i, /minimax_h3.*turbo/i, /turbo.*h3/i])
-        : pick([/minimax_h3_fl2v_turbo_8step/i, /minimax_h3_turbo_v4/i, /minimax_h3.*turbo/i]);
+        ? pick([/minimax_h3_turbo_v4_step600_ema_pruned_comfyui/i])
+        : pick([/minimax_h3_fl2v_turbo_8step/i]);
     if(!turboLora){
         set('configStatus','未在本地 loras 目录扫描到 H3 Turbo LoRA，请手动从 LoRA 1 下拉列表选择。');
         return;
@@ -5075,6 +5405,7 @@ function applyTelaQuickTurbo(){
     if($('telaLora')) $('telaLora').value = turboLora;
     if($('telaLoraWeight')) $('telaLoraWeight').value = '1.0';
     if($('telaLoraMode')) $('telaLoraMode').value = 'fold';
+    if($('telaSampler')) $('telaSampler').value = 'euler';
     if($('telaSteps')) $('telaSteps').value = '8';
     if($('telaKnots')) $('telaKnots').value = isRef ? '' : '1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0';
     if($('telaCfg')) $('telaCfg').value = '1.0';
@@ -5093,11 +5424,11 @@ function applyTelaPikaPreset(){
     $('telaLoraMode').value = 'fold';
     $('telaSampler').value = 'lcm';
     $('telaCfg').value = '1.0';
-    $('telaShift').value = '6/3';
+    $('telaShift').value = '12/3';
     $('telaSteps').value = '6';
     $('telaKnots').value = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';
     $('telaSpark').value = 'on';
-    set('configStatus','已填入 Pika Flex 6 步、LCM、CFG 1 和 Spark。保存生成线路后生效。');
+    set('configStatus','已填入 Pika Flex 6 步时间表、LCM、CFG 1、Shift 12/3 和 Spark。保留第二 LoRA，保存后生效。');
 }
 async function installTelaRelease(){
     const button = $('installTelaRelease');
@@ -5141,12 +5472,14 @@ function syncTelaDramaSize(){
     set('telaFrameSize',width+' × '+height+' · '+ratio);
 }
 async function loadTelaBackendConfig(){
+    const request = configRequest;
     const previous = effectiveConfig('video');
     if($('telaDoctorOutput')) $('telaDoctorOutput').hidden = true;
     set('configStatus','正在读取本机 Tela 配置与模型权重…');
     $('saveConfig').disabled = true;
     try {
         const data = await api('/api/tela/config');
+        if(request !== configRequest) return;
         telaBackendState = data;
         const install = $('installTelaRelease');
         install.hidden = !data.managed_version || !['localhost','127.0.0.1','[::1]'].includes(location.hostname);
@@ -5167,6 +5500,7 @@ async function loadTelaBackendConfig(){
         fillTelaPresetFields(modelId);
         $('saveConfig').disabled = false;
     } catch(error){
+        if(request !== configRequest) return;
         set('configStatus','无法读取本机 Tela 配置（如刚更新代码请重启 启动服务.bat）：'+error.message);
         $('saveConfig').disabled = false;
     }
@@ -5287,11 +5621,13 @@ function collectColabTelaBackendPayload(){
     return payload;
 }
 async function loadColabTelaBackendConfig(){
+    const request = configRequest;
     const previous = effectiveConfig('video');
     set('configStatus','正在读取远程 Colab Pro 配置…');
     $('saveConfig').disabled = true;
     try {
         const data = await api('/api/colab-tela/config');
+        if(request !== configRequest) return;
         colabTelaBackendState = data;
         const cfg = data.config || {};
         if($('colabTelaServerUrl')) $('colabTelaServerUrl').value = cfg.server_url || '';
@@ -5331,6 +5667,7 @@ async function loadColabTelaBackendConfig(){
         set('configStatus','远程 Colab Pro（H3 Ref2VA）：上传 0–8 张参考图至远程 L4/A100 GPU 渲染并自动回传成片，不占用本地显卡。');
         $('saveConfig').disabled = false;
     } catch(error){
+        if(request !== configRequest) return;
         set('configStatus','无法读取远程 Colab Pro 配置（如刚更新代码请重启 启动服务.bat）：'+error.message);
         $('saveConfig').disabled = false;
     }
@@ -5415,6 +5752,7 @@ function applyColabTelaPikaPreset(){
 function renderGenerationRoute(){
     const mode = value('generationRoute');
     const gpt = mode === 'gpt-image';
+    const cli = mode === 'gpt-cli';
     const isTela = mode === 'tela';
     const isColabTela = mode === 'colab-tela';
     const external = mode === 'api' || gpt;
@@ -5424,9 +5762,19 @@ function renderGenerationRoute(){
     if($('telaGeneration')) $('telaGeneration').hidden = !isTela;
     if($('colabTelaGeneration')) $('colabTelaGeneration').hidden = !isColabTela;
     $('gptImageControls').hidden = !gpt;
+    $('gptCliGeneration').hidden = !cli;
     $('setupT8').hidden = true;
     if($('apiImageConcurrencyField')) $('apiImageConcurrencyField').hidden = !external || value('workflowKind') === 'video';
     $('apiVideoConcurrencyField').hidden = mode !== 'api' || value('workflowKind') !== 'video';
+    if(cli){
+        const previous = effectiveConfig(value('workflowKind'));
+        $('gptCliResolution').value = isGptCliRoute(previous) ? previous.resolution || '1k' : '1k';
+        $('gptCliConcurrencyField').hidden = value('workflowKind') !== 'image';
+        $('gptCliConcurrency').value = String(gptCliLimit());
+        syncGptCliSize();
+        void checkGptCliStatus();
+        return;
+    }
     if(isTela){
         ++configRequest;
         void loadTelaBackendConfig();
@@ -5719,7 +6067,9 @@ function finishGenerationConfig(kind,mapping){
     let settings = config;
     if(kind === 'video' && mapping.providerKind === 'api'){
         settings = withVideoLimit(settings,mapping.providerId,value('apiVideoConcurrency'));
-    } else if(kind !== 'video' && (mapping.providerKind === 'api' || mapping.providerKind === 'gpt-image') && $('apiImageConcurrency')){
+    } else if(kind === 'image' && isGptCliRoute(mapping)){
+        settings = {...settings,gptCliConcurrency:gptCliLimit(value('gptCliConcurrency'))};
+    } else if(kind !== 'video' && !isGptCliRoute(mapping) && (mapping.providerKind === 'api' || mapping.providerKind === 'gpt-image') && $('apiImageConcurrency')){
         settings = withImageLimit(settings,mapping.providerId,value('apiImageConcurrency'));
     }
     const updated = {...settings,[kind]:mapping};
@@ -5740,6 +6090,14 @@ function finishGenerationConfig(kind,mapping){
 async function saveConfig(){
     const kind = value('workflowKind');
     const mode = value('generationRoute');
+    if(mode === 'gpt-cli'){
+        if(kind === 'video') throw new Error('GPT CLI 仅用于资产图和分镜图。');
+        if(!gptCliReady) throw new Error('请先完成 GPT CLI 设置及登录检测。');
+        const providerId = value('gptCliProvider'), modelId = value('gptCliModel');
+        if(!gptCliModels(providerList.find(item=>item.id === providerId)).includes(modelId)) throw new Error(gptCliSetupHint);
+        finishGenerationConfig(kind,{providerKind:'gpt-image',codexOnly:true,providerId,modelId,resolution:value('gptCliResolution'),quality:'high'});
+        return;
+    }
     if(mode === 'colab-tela'){
         if(kind !== 'video') throw new Error('远程 Colab Pro（Tela）线路用于段落视频生成。');
         const payload = collectColabTelaBackendPayload();
@@ -6120,19 +6478,27 @@ function renderChenyuRefs(segment){
     $('chenyuSlots').replaceChildren(...slots,reset,clear);
 }
 async function submitGptImage(mapping,prompt,options){
+    const cli = isGptCliRoute(mapping);
     const provider = providerList.find(item=>item.id === mapping.providerId);
-    if(mapping.providerId === 't8' && !provider?.has_key) throw new Error('请先在 API 设置中启用 T8 图片并保存 API Key。');
-    if(!gptImageModels(provider).includes(mapping.modelId)) throw new Error('这个 GPT 生图平台或模型已停用，请重新选择图片线路。');
+    if(isLegacyGptCliRoute(mapping)) throw Object.assign(new Error('请在生成线路中重新选择并保存 GPT CLI。'),{status:400});
+    if(cli && !gptCliModels(provider).includes(mapping.modelId)){
+        throw Object.assign(new Error('原 GPT CLI 平台或模型已不可用，请重新设置 GPT CLI 生成线路。'),{status:400});
+    }
+    if(!cli && mapping.providerId === 't8' && !provider?.has_key) throw new Error('请先在 API 设置中启用 T8 图片并保存 API Key。');
+    if(!cli && !gptImageModels(provider).includes(mapping.modelId)) throw new Error('这个 GPT 生图平台或模型已停用，请重新选择图片线路。');
     const sizes = gptImageSizes[options.ratio] || gptImageSizes['1:1'];
     const resolution = Object.hasOwn(sizes,mapping.resolution) ? mapping.resolution : '1k';
     const size = sizes[resolution];
-    const route = {providerId:mapping.providerId,modelId:mapping.modelId,size,quality:isT8ImageProvider(provider) ? 'auto' : mapping.quality || 'auto'};
+    const quality = cli ? 'high' : isT8ImageProvider(provider) ? 'auto' : mapping.quality || 'auto';
+    const route = {providerId:mapping.providerId,modelId:mapping.modelId,size,quality};
+    if(cli) route.codexOnly = true;
     const response = await api('/api/canvas-image-tasks',post({
+        ...(cli ? {codex_only:true} : {}),
         provider_id:route.providerId,model:route.modelId,prompt,size,
         aspect_ratio:options.ratio,resolution,quality:route.quality,n:1,
-        reference_images:options.refs.map(ref=>({url:ref.url,name:ref.name,kind:'image',role:'reference_image'})),
+        reference_images:(options.refs || []).map(ref=>({url:ref.url,name:ref.name,kind:'image',role:'reference_image'})),
     }));
-    if(!response.task_id) throw new Error('GPT 生图节点没有返回任务编号。');
+    if(!response.task_id) throw new Error((cli ? 'GPT CLI' : 'GPT 生图节点')+'没有返回任务编号。');
     return {id:response.task_id,node:'gpt-image',route};
 }
 async function submit(kind, prompt, options){
@@ -6147,6 +6513,7 @@ async function submit(kind, prompt, options){
     const isTela = kind === 'video' && isTelaVideoRoute(mapping);
     const isColabTela = kind === 'video' && isColabTelaVideoRoute(mapping);
     const providerKind = (isTela || isColabTela) ? 'api' : (mapping.providerKind || 'comfyui');
+    if(providerKind === 'comfyui' && !comfyConnectionState?.connected) await checkComfyAutoConnect('',true);
     const route = isColabTela
         ? {providerKind:'api',providerId:'colab-tela',modelId:'tela-ref2va-int8'}
         : isTela
@@ -6203,28 +6570,45 @@ async function submit(kind, prompt, options){
     if(kind === 'video') return videoTaskFromJob(job,options.snapshot,seed);
     return {id:job.jobId,unified:true,seed:job.params?.seed ?? seed};
 }
+// The generic result.model is a platform alias, never proof of the image model actually used.
+async function pollImage(task,onProgress){
+    let cliRecord;
+    const url = await poll(task,'image',state=>{
+        onProgress?.(state);
+        const data = state?.result?.gpt_cli;
+        if(!isGptCliRoute(task.route) || state?.status !== 'succeeded' || !data || typeof data !== 'object') return;
+        const fields = ['requested_model','actual_model','model_status','tool_model','main_model','source_quality',
+            'requested_size','sent_size','source_size','final_size'];
+        cliRecord = Object.fromEntries(fields.filter(key=>typeof data[key] === 'string').map(key=>[key,clean(data[key],120)]));
+    });
+    return {url,cliRecord};
+}
 async function poll(task,kind,onProgress){
     const readStatus = path=>retryAutoRequest(()=>api(path,autoWorking
         ? {cache:'no-store',signal:AbortSignal.timeout(15000)} : undefined));
     if(task.node === 'gpt-image'){
         const path = '/api/canvas-image-tasks/'+encodeURIComponent(task.id);
-        for(let i=0;i<450;i++){
+        const cli = isGptCliRoute(task.route);
+        const label = cli ? 'GPT CLI' : 'GPT 生图节点';
+        // CLI requests may run for an hour. Leave room for handoff and saving the result.
+        const polls = cli ? 2200 : 450;
+        for(let i=0;i<polls;i++){
             let progress;
             try { progress = await readStatus(path); }
             catch(error){
-                if(error.status === 404) throw Object.assign(new Error('GPT 生图节点已找不到原任务，确认后可重新生成。'),{terminal:true});
+                if(error.status === 404) throw Object.assign(new Error(label+'已找不到原任务，确认后可重新生成。'),{terminal:true});
                 throw error;
             }
             onProgress?.(progress);
-            if(progress.status === 'failed') throw Object.assign(new Error(progress.error || 'GPT 生图失败。'),{terminal:true});
+            if(progress.status === 'failed') throw Object.assign(new Error(progress.error || label+'生成失败。'),{terminal:true});
             if(progress.status === 'succeeded'){
                 const url = (progress.result?.images || []).find(localMedia);
-                if(!url) throw Object.assign(new Error('GPT 生图节点没有返回可用的本地图片。'),{terminal:true});
+                if(!url) throw Object.assign(new Error(label+'没有返回可用的本地图片。'),{terminal:true});
                 return url;
             }
             await new Promise(resolve=>setTimeout(resolve,1800));
         }
-        throw new Error('GPT 生图仍在运行，可以稍后继续查看进度。');
+        throw new Error(label+'仍在运行，可以稍后继续查看进度。');
     }
     if(task.unified){
         const path = '/api/drama/generation-jobs/' + encodeURIComponent(task.id);
@@ -6367,7 +6751,7 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
                     }
                     if(mapping.providerKind === 'gpt-image') await publishProduction();
                     task = await submit('image',request.prompt,{mapping,ratio:request.ratio,refs:request.refs || [],seed:request.seed,negativePrompt:request.negativePrompt || '',idempotencyKey:request.key,
-                        target:{kind:'asset',targetId:asset.id,label:request.label}});
+                        episodeId:episode.id,target:{kind:'asset',targetId:asset.id,label:request.label}});
                 } catch(error){
                     if(error.status && error.status < 500 && ![408,429].includes(error.status)){
                         const fresh = project.assets.find(item=>item.id === asset.id) || asset;
@@ -6385,14 +6769,15 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
         }
         update('active','查询进度');
         const statuses = {queued:'排队中',running:'生成中',restorable:'取回图片',succeeded:'保存图片'};
-        url = await poll(task,'image',state=>{
+        const image = await pollImage(task,state=>{
             const label = statuses[state?.status];
             if(label) update('active',label);
         });
+        url = image.url;
         const freshAfterPoll = project.assets.find(item=>item.id === asset.id) || asset;
         const identityIssue = task.identityIssue || '';
         asset = identityIssue ? {...freshAfterPoll,imageTask:{...task,identityIssue}} : freshAfterPoll;
-        addVersion(url,asset,'generated');
+        addVersion(url,asset,'generated',image.cliRecord);
     } catch(error){
         const freshErr = project.assets.find(item=>item.id === asset.id) || asset;
         if(error.terminal && freshErr.imageTask) withAsset({...freshErr,imageTask:null});
@@ -6420,12 +6805,22 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
 async function generateImage(){
     const episode = selectedEpisode();
     if(!scriptApproved(episode)) throw new Error('请先确认本集剧本。');
-    const asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
+    let asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
     if(!asset) throw new Error('请先选择资产。');
+    if(!pendingImage(asset)){
+        const previous = asset;
+        // 在项目范围选中其他集的资产时，按首次引用它的分集核对。
+        const uses = ep=>ep.segments.some(s=>!s.archived && !s.deletedAt && s.assets?.includes(asset.id));
+        const owner = uses(episode) ? episode : project.episodes.find(uses);
+        if(owner && !await resolveEpisodeCast(owner,{onlyId:asset.id})) return;
+        asset = project.assets.find(item=>item.id===previous.id);
+        if(!asset || (asset.castLink!==previous.castLink && activeVersion(asset))) return;
+        if(asset.castLink && activeVersion(asset) && !confirm('这个人物已沿用往集定妆图或声线。确定要单独生成一个新版本吗？')) return;
+    }
     if(phoneOnlyInEpisode(asset,episode) && !asset.imageTask) throw new Error('这项人物在本集只提供电话声音，无需生成参考图。');
     pauseBatch = false;
     message(asset.imageTask ? '正在查看「'+asset.name+'」的生图进度…' : '正在准备「'+asset.name+'」的参考图…');
-    await generateAssetReference(asset,episode,true);
+    await generateAssetReference(asset,selectedEpisode(),true);
     message('资产图已保存到参考图版本。');
 }
 function generationConcurrency(value,maximum = 5){
@@ -6455,22 +6850,41 @@ async function runGenerationBatch(items,limit,start,stopOnError = false){
     return {completed,failures};
 }
 async function dispatchAssetImages(episode,queue,concurrency,onStart,onSettled){
+    const api = queue.some(a=>a.kind==='character' && !pendingImage(a)) && cleanEngine()?.castContinuity;
+    if(api){
+        const fresh = project.episodes.find(e=>e.id===episode.id) || episode;
+        const unresolved = api.proposals(project,fresh);
+        for(const item of queue){
+            const current = project.assets.find(a=>a.id===item.id);
+            if(item.kind!=='character' || pendingImage(current)) continue;
+            if(!current || current.castLink?.mode==='same' || unresolved.some(row=>row.target.id===item.id)){
+                throw new Error('「'+item.name+'」需核对跨集人物或已关联的定妆图，未提交新图。');
+            }
+        }
+    }
     for(const asset of queue) setAssetImageState(asset.id,'queued','等待生成');
     // 若同批队列中既有某角色的基础主造型、又有其衍生换装/浴袍造型，则将衍生造型放入第 2 波，确保第 1 波主造型落图后第 2 波自动走图生图锁脸！
-    const queuedBaseIdentities = new Set(queue
-        .filter(baseCharacterLook)
-        .map(characterIdentity));
+    const queuedBases = queue.filter(baseCharacterLook);
     const wave1 = [];
     const wave2 = [];
     for(const asset of queue){
         const isDerivedWaitingBase = asset.kind === 'character' &&
             !baseCharacterLook(asset) &&
-            queuedBaseIdentities.has(characterIdentity(asset)) &&
+            queuedBases.some(base=>!distinctCast(base,asset) && characterIdentity(base) === characterIdentity(asset)) &&
             !characterIdentityReference(asset);
         (isDerivedWaitingBase ? wave2 : wave1).push(asset);
     }
-    const limit = apiImageProvider() ? concurrency : 1;
+    // A saved local job can still be in the queue after switching image providers.
+    const route = effectiveConfig('image');
+    const hasLocal = queue.some(a=>(a.imageTask?.mapping || a.imageRequest?.mapping || a.imageTask?.route || route)?.providerKind === 'comfyui');
+    const remote = route?.providerKind === 'api' || route?.providerKind === 'gpt-image';
+    const limit = hasLocal || !remote ? 1 : Math.min(generationConcurrency(concurrency),imageConcurrency(concurrency));
     const runWave = (items,offset)=>runGenerationBatch(items,limit,(asset,idx)=>{
+        if(episode.id && !episode.segments?.length){
+            // 等待并发空位时若拆段已完成，重读本集最终引用，跳过已合并或已取消的预派单。
+            const latest = project.episodes.find(ep=>ep.id === episode.id);
+            if(!latest || (latest.segments.length && !confirmedImageQueue(latest).some(a=>a.id === asset.id))) return;
+        }
         onStart(asset,offset+idx);
         const previous = activeVersion(asset)?.id;
         return {completion:trackAutoActivity('image',asset.name,()=>generateAssetReference(asset,episode),()=>{
@@ -6507,6 +6921,7 @@ async function batchAssetImages(){
     let result, queue, recognition;
     try {
         recognition = await prepareEpisodeAssets(selectedEpisode(),{canPause:true});
+        if(pauseBatch || !await resolveEpisodeCast(selectedEpisode())) return;
         const episode = selectedEpisode();
         queue = confirmedImageQueue(episode);
         const batchLimit = imageConcurrency(3);
@@ -6538,8 +6953,8 @@ async function makeStoryboard(){
     const task = await submit('storyboard',styleDirective()+'为以下剧本片段生成一张关键镜头画面，按参考图维持人物外观和场景。画面取景优先体现主要动作，无字幕。\n'+visibility+scene,{
         ratio:project.ratio,refs,target:{kind:'storyboard',targetId:seg.id,label:seg.title},episodeId:activeEpisode,
     });
-    const storyboard = await poll(task,'image');
-    withSegment({...seg,storyboard});
+    const {url:storyboard,cliRecord} = await pollImage(task);
+    withSegment({...seg,storyboard,storyboardGeneration:cliRecord ? {url:storyboard,gpt_cli:cliRecord} : undefined});
     renderSegments();
     await publishProduction();
     message('分镜图已回填到当前段落。');
@@ -6617,6 +7032,7 @@ function prepareSegmentVideo(segment,allowDraftSave = false,episode = null,{dire
     const routeKey = JSON.stringify([mapping?.providerKind,mapping?.providerId,mapping?.modelId,mapping?.name]);
     const retrySameInput = seg.requestKey && original?.prompt &&
         (original.routeKey ? original.routeKey === routeKey : Boolean(original.chenyu) === chenyu);
+    if(!direct && !retrySameInput && seg.cameraReviewPending) throw new Error('首稿尚待导演核对，请继续编排或使用直接生成。');
     if(!direct && !retrySameInput && legacyVoiceoverNeedsRewrite(seg)) throw new Error('原稿含早期版本未处理的心声或画外音，请先重写本段提示词。');
     if(!direct && !retrySameInput && (referenceRewriteNeeded(seg) || uncheckedReferenceImages(seg).length)) throw new Error('请核对本段当前参考图并重写视频提示词。');
     if(!direct && !retrySameInput && promptChanged(seg)) throw new Error('参考内容已改，请先重写或重新保存本段提示词。');
@@ -6773,13 +7189,19 @@ async function startBackgroundVideo({direct = false,forceReview = false} = {}){
     const key = videoWorkKey(project.id,activeEpisode,activeSegment);
     if(busy || videoWorks.has(key)) return;
     const segment = selectedSegment();
-    const needsRebuild = Boolean(segment && !segment.task && !segment.requestKey && (forceReview || referenceRewriteNeeded(segment) ||
+    const needsRebuild = Boolean(segment && !segment.task && !segment.requestKey && (forceReview || segment.cameraReviewPending || referenceRewriteNeeded(segment) ||
         phonePromptNeedsRewrite(segment) || promptStyleNeedsRewrite(segment) || speechNeedsRewrite(segment) || !videoPromptBody(segment.prompt)));
     if(!direct && needsRebuild){
         if(segmentDirty() && !confirm('核对参考图并重排将更新当前提示词。是否继续？')) return;
         let ready = false;
         const allowWithoutImages = !videoSegmentReady(selectedEpisode(),segment);
-        await run(async()=>{ await writePrompt(null,null,{allowWithoutImages}); ready = true; });
+        await run(async()=>{
+            if(segment.cameraReviewPending && !segmentDirty()){
+                pauseBatch = false;
+                await writeBatchPrompt(segment,selectedEpisode(),{allowWithoutImages});
+            } else await writePrompt(null,null,{allowWithoutImages});
+            ready = true;
+        });
         if(!ready || key !== videoWorkKey(project.id,activeEpisode,activeSegment)) return;
     }
     generateVideo(null,'',{direct:direct || !videoSegmentReady(selectedEpisode(),selectedSegment())}).catch(error=>{
@@ -6847,8 +7269,12 @@ async function* readyVideoQueue(queue,autoEp,flow){
     }
 }
 async function runPipelinedVideos(queue,{episodeId,label,progress = null,onLocation = null,useAutoActivity = false,flow = null} = {}){
-    const autoEp = ()=>project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
-    const latest = id=>autoEp()?.segments.find(item=>item.id === id);
+    const autoEp = ()=>{
+        const episode = project.episodes.find(item=>item.id === episodeId);
+        if(!episode) throw new Error('制作中的分集已变化，请重新选择。');
+        return episode;
+    };
+    const latest = id=>autoEp().segments.find(item=>item.id === id);
     const provider = apiVideoProvider();
     const limit = videoConcurrency();
     const readyForVideo = [];
@@ -6909,15 +7335,7 @@ async function runPipelinedVideos(queue,{episodeId,label,progress = null,onLocat
                     }
                     at('编排提示词','prompt');
                     if(!useAutoActivity) message(label+' · 正在编排第 '+(position+1)+'/'+ep.segments.length+' 段视频提示词…');
-                    if(segment.cameraReviewPending && segment.prompt && !promptChanged(segment)){
-                        const request = cameraRequest(ep.id), llmOptions = videoPromptOptions();
-                        const batch = requireCleanEngine('videoPrompt').videoPrompt.createCameraBatch?.({
-                            episode:ep,segments:[segment],project,llm:request,llmOptions,message,
-                        });
-                        resumeCameraReview(batch,ep,segment,request,llmOptions,false);
-                        await batch.flush();
-                    } else await writePrompt(segment,autoEp());
-                    if(!pauseBatch && latest(item.id)?.cameraReviewPending) throw new Error('该段仍待导演核对，已保留首稿。');
+                    await writeBatchPrompt(segment,autoEp(),{onReview:()=>at('导演核对','prompt')});
                 }
                 if(pauseBatch) break;
                 readyForVideo.push({item,recovering:false});
@@ -7032,7 +7450,7 @@ async function batch(kind){
     const chenyu = usesChenyuVideo();
     const selected = episode.segments.filter(item=>pickedSegments.has(item.id));
     const ids = (selected.length ? selected : episode.segments).filter(item=>!videoWorkFor(item) && (kind === 'prompt'
-        ? !item.task && !item.requestKey && (selected.length || !item.prompt || promptChanged(item))
+        ? !item.task && !item.requestKey && (selected.length || promptWorkPending(item))
         : item.task || item.requestKey || (item.prompt && (!promptChanged(item) || activeVideoPromptPlanner() &&
             (referenceRewriteNeeded(item) || phonePromptNeedsRewrite(item) || promptStyleNeedsRewrite(item) || speechNeedsRewrite(item))) &&
             (!chenyu || chenyuReferences(item).length <= CHENYU_REFERENCE_LIMIT) && (selected.length || videoNeedsWork(item))))).map(item=>item.id);
@@ -7046,10 +7464,12 @@ async function batch(kind){
             activeSegment = id; promptEditing = '';
             renderSegments();
             message('正在处理第 ' + (index+1) + '/' + ids.length + ' 段…');
-            if(kind === 'prompt') return {completion:writePrompt()};
             const segment = selectedSegment();
-            if(!segment.task && !segment.requestKey && (referenceRewriteNeeded(segment) ||
-                phonePromptNeedsRewrite(segment) || promptStyleNeedsRewrite(segment) || speechNeedsRewrite(segment))) await writePrompt();
+            if(kind === 'prompt') return {completion:writeBatchPrompt(segment,selectedEpisode())};
+            if(!segment.task && !segment.requestKey && (segment.cameraReviewPending || referenceRewriteNeeded(segment) ||
+                phonePromptNeedsRewrite(segment) || promptStyleNeedsRewrite(segment) || speechNeedsRewrite(segment))){
+                await writeBatchPrompt(segment,selectedEpisode());
+            }
             return pauseBatch ? null : {completion:generateVideo()};
         };
         const result = kind === 'video' ? await runVideoBatch(ids,dispatch) : await runGenerationBatch(ids,1,dispatch);
@@ -7094,9 +7514,9 @@ function canChangeBoundary(segment){
 }
 function rewriteSegmentStructure(segment,revised){
     return {...segment,...revised,blocking:directorPath(revised.source,revised.blocking || segment.blocking),
-        directorNarration:undefined,presence:undefined,plannedBeats:undefined,cameraReviewPending:undefined,
+        directorNarration:undefined,presence:undefined,plannedBeats:undefined,cameraReviewPending:undefined,cameraHandoff:undefined,
         prompt:'',promptPictures:undefined,promptReferenceReview:undefined,promptPhoneBasis:undefined,promptBasis:'',
-        promptDialogueOverride:false,legacyPromptChanged:false,storyboard:null,storyboardData:null,endState:'',lastError:''};
+        promptDialogueOverride:false,legacyPromptChanged:false,storyboard:null,storyboardGeneration:undefined,storyboardData:null,endState:'',lastError:''};
 }
 function saveSegmentStructure(episode,segments){
     updateEpisode(episode,{segments,estimatedSeconds:segments.reduce((sum,item)=>sum+(item.naturalSeconds || item.seconds),0)});
@@ -7116,6 +7536,19 @@ function dialogueAtCut(segment,cut){
         groups[from < cut ? 0 : 1].push(line);
     }
     return groups;
+}
+// Use the spoken text in the editable prompt. A dialogue turn can span several shots.
+// This is a playback risk estimate only. Never edit the prompt or block a render.
+function telaSpeechWarning(prompt,seconds,dialogue){
+    if(!Number.isFinite(seconds) || seconds <= 0) return '';
+    const lines = Array.from(String(prompt || '').matchAll(/<d>([\s\S]*?)<\/d>/giu),
+        match=>match[1].replace(/^\s*\[(?:Chinese|zh(?:-CN)?|中文)\]\s*/iu,'').trim()).filter(Boolean);
+    if(!lines.length || !lines.some(line=>/\p{Script=Han}/u.test(line))) return '';
+    const chars = lines.reduce((n,line)=>n+countSpoken(line),0);
+    const narration = Array.isArray(dialogue) && dialogue.length > 0 && dialogue.every(line=>line?.voiceover);
+    const estimate = narration ? chars/4 : chars/5+lines.length*0.2;
+    if(estimate+1 <= seconds) return '';
+    return 'Tela 配音提醒 · '+seconds+' 秒内有 '+lines.length+' 句，约 '+chars+' 字。按常用语速估算，留给停顿和收尾的时间较少，可能漏字。建议检查末句，必要时在完整台词之间拆段。';
 }
 function segmentTiming(dialogue,independentSeconds){
     const spokenChars = dialogue.reduce((sum,line)=>sum+countSpoken(line.text),0);
@@ -7316,6 +7749,45 @@ function fullAutoScopeOutdated(record = project.autoProduction){
 function fullAutoPending(record = project.autoProduction){
     return ['running','paused','failed'].includes(record?.status) && !fullAutoScopeOutdated(record);
 }
+function resumableEpisodeIndex(record = project.autoProduction){
+    if(autoWorking || !['paused','failed'].includes(record?.status) || !fullAutoPending(record)) return -1;
+    const scope = fullAutoEpisodeIds(record);
+    const id = record.currentEpisodeId;
+    if(!id || scope.length < 2 || !scope.includes(id)) return -1;
+    if(record.failures?.some(f=>f.currentEpisodeId && f.currentEpisodeId !== id)) return -1;
+    if(project.episodes.some(ep=>ep.id !== id && scope.includes(ep.id) &&
+        ep.segments?.some(s=>s.task || s.requestKey))) return -1;
+    return project.episodes.findIndex(ep=>ep.id === id);
+}
+function autoScopeLabel(ids){
+    const numbers = project.episodes.flatMap((episode,i)=>ids.includes(episode.id) ? [i+1] : []);
+    if(!numbers.length) return ids.length ? '分集已变更' : '全剧';
+    return numbers.length <= 5 ? '第 '+numbers.join('、')+' 集' : '所选 '+numbers.length+' 集';
+}
+function autoResumeLabel(record,dialog = false){
+    const ids = fullAutoEpisodeIds(record);
+    const retry = record?.status === 'failed';
+    if(ids.length > 1) return (retry ? '重试未完成项' : '继续原范围')+'（'+autoScopeLabel(ids)+'）';
+    return retry ? '重试未完成项' : dialog ? '从保存点继续' : '从暂停处继续';
+}
+function confirmResumeOnlyEpisode(){
+    const record = project.autoProduction;
+    const index = resumableEpisodeIndex(record);
+    if(busy || index < 0) return;
+    const scope = autoScopeLabel(fullAutoEpisodeIds(record));
+    if(!confirm('原来选择了'+scope+'。确定这次只继续第 '+(index+1)+' 集吗？\n其他未完成的分集会保留，之后可在「全自动」里继续。\n要连续制作原选分集，请取消并点「'+autoResumeLabel(record)+'」。')) return;
+    return resumeFullAuto(true);
+}
+function resumeFullAuto(onlyCurrent = false){
+    if(busy || autoWorking || !fullAutoPending()) return;
+    const record = project.autoProduction;
+    // A click event or the episode being viewed must never narrow a saved queue.
+    const single = onlyCurrent === true;
+    if(single && resumableEpisodeIndex(record) < 0) return;
+    const ids = single ? [record.currentEpisodeId] : fullAutoEpisodeIds(record);
+    const concurrency = imageConcurrency(record.concurrency ?? 3);
+    return run(()=>{ checkFullAutoSetup(ids); return runFullAuto(ids,concurrency,{onlyCurrent:single}); });
+}
 function renderFullAutoStatus(){
     const record = project.autoProduction;
     const outdated = fullAutoScopeOutdated(record);
@@ -7332,7 +7804,13 @@ function renderFullAutoStatus(){
     if($('resumeFullAuto')){
         $('resumeFullAuto').hidden = autoWorking || outdated || !fullAutoPending() || !['paused','failed'].includes(record?.status);
         $('resumeFullAuto').disabled = busy;
-        set('resumeFullAuto',record?.status === 'failed' ? '重试未完成项' : '从暂停处继续');
+        set('resumeFullAuto',autoResumeLabel(record));
+    }
+    if($('resumeOnlyEpisode')){
+        const index = resumableEpisodeIndex(record);
+        $('resumeOnlyEpisode').hidden = index < 0;
+        $('resumeOnlyEpisode').disabled = busy;
+        if(index >= 0) set('resumeOnlyEpisode','改为只做第 '+(index+1)+' 集…');
     }
     if($('autoReadOnlyNotice')){
         $('autoReadOnlyNotice').hidden = !autoWorking;
@@ -7343,7 +7821,8 @@ function renderFullAutoStatus(){
             : '');
     }
     $('inspectFullAuto').hidden = outdated || record?.status !== 'failed';
-    set('openFullAuto',autoWorking ? '全自动运行中' : fullAutoPending() ? '继续全自动' : '全自动');
+    set('openFullAuto',autoWorking ? '全自动运行中' : fullAutoPending() ? '继续全自动' :
+        record?.status === 'done' && record.deferredEpisodeIds?.length ? '全自动 · 剩余分集' : '全自动');
     const state = outdated || record?.status === 'running' && !autoWorking ? 'paused' : record?.status;
     $('autoProductionBar').dataset.state = state || '';
     const titles = {running:pauseBatch ? '全自动将在当前步骤后暂停' : '全自动正在运行',
@@ -7351,9 +7830,8 @@ function renderFullAutoStatus(){
         failed:record?.failures?.length ? '本次运行结束，'+record.failures.length+' 项待处理' : '全自动已中断，等待处理',
         done:'上次全自动已完成'};
     set('autoProductionTitle',outdated ? '分集已更新，请重新选择要制作的集' : titles[state] || '');
-    const ids = state === 'done' ? fullAutoEpisodeIds(record) : [];
-    const numbers = project.episodes.flatMap((episode,i)=>ids.includes(episode.id) ? [i+1] : []);
-    const scope = numbers.length && numbers.length <= 5 ? '第 '+numbers.join('、')+' 集 · ' : '';
+    const ids = fullAutoEpisodeIds(record);
+    const scope = ids.length && (state === 'done' || ids.length > 1) ? autoScopeLabel(ids)+' · ' : '';
     const attempt = Math.max(0,...autoRetries.values());
     const notice = state === 'running' ? attempt && '接口暂时不可用，正在自动重试（'+attempt+'/2）' : (record?.error || record?.failures?.[0]?.error || '');
     for(const [id,copy] of [['autoProductionDetail',!outdated && record?.detail && scope+record.detail],['autoProductionError',!outdated && notice]]){
@@ -7455,7 +7933,7 @@ function checkFullAutoSetup(episodeIds,options = null){
     }
     const needsPlanOrAssetText = plan || episodes.some(episode=>
         episode.segments.some(segment=>segmentAssetRecognitionNeeded(segment)) ||
-        (promptsOnly ? episodeBoundAssets(episode).some(asset=>asset.versions && asset.referenceMode !== 'text' && assetPromptNeedsRewrite(asset))
+        (promptsOnly ? episodeBoundAssets(episode).some(needsAutoAssetPrompt)
             : confirmedImageQueue(episode).some(asset=>!asset.imageTask && !asset.imageRequest && assetPromptNeedsRewrite(asset))));
     if(needsPlanOrAssetText && !value('planner')){
         throw new Error('请先选择文字模型（可在弹窗上方或剧本页选择）。');
@@ -7499,7 +7977,7 @@ function applyAssetReviewDecisions(episodeId,decisions = []){
     for(const item of decisions){
         if(!item?.assetId || !item.action || item.action === 'keep') continue;
         if(item.action === 'merge' && item.targetId){
-            if(mergeCharacterAssetInto(item.assetId,item.targetId)) applied++;
+            if(mergeEpisodeAsset(episodeId,item.assetId,item.targetId)) applied++;
         } else if(item.action === 'voice-only' || item.action === 'text-only'){
             const asset = project.assets.find(a=>a.id === item.assetId);
             if(asset){
@@ -7507,21 +7985,19 @@ function applyAssetReviewDecisions(episodeId,decisions = []){
                 applied++;
             }
         } else if(item.action === 'remove'){
-            const episodes = project.episodes.map(ep=>{
-                if(episodeId && ep.id !== episodeId) return ep;
-                let changed = false;
-                const segments = ep.segments.map(seg=>{
-                    if(!seg.assets.includes(item.assetId)) return seg;
-                    changed = true;
-                    const versions = {...(seg.versions || {})};
-                    delete versions[item.assetId];
-                    const chenyuRefs = Array.isArray(seg.chenyuRefs) ? seg.chenyuRefs.filter(id=>id !== item.assetId) : seg.chenyuRefs;
-                    return trackLegacyInputs(seg,{...seg,assets:seg.assets.filter(id=>id !== item.assetId),versions,chenyuRefs},project.assets);
-                });
-                return changed ? {...ep,assetsConfirmed:false,segments} : ep;
+            const episode = project.episodes.find(ep=>ep.id === episodeId);
+            if(!episode || pendingImage(project.assets.find(a=>a.id === item.assetId))) continue;
+            const segments = episode.segments.map(seg=>{
+                if(!seg.assets.includes(item.assetId) || seg.task || seg.requestKey || seg.adopted || seg.outputs?.length ||
+                    seg.archived || seg.deletedAt || seg.prompt || seg.versions?.[item.assetId]) return seg;
+                const chenyuRefs = Array.isArray(seg.chenyuRefs) ? seg.chenyuRefs.filter(id=>id !== item.assetId) : seg.chenyuRefs;
+                return trackLegacyInputs(seg,{...seg,assets:seg.assets.filter(id=>id !== item.assetId),
+                    sceneId:seg.sceneId === item.assetId ? '' : seg.sceneId,chenyuRefs},project.assets);
             });
-            commit({...project,episodes});
-            applied++;
+            if(segments.some((s,i)=>s !== episode.segments[i])){
+                updateEpisode(episode,{assetsConfirmed:false,segments});
+                applied++;
+            }
         }
     }
     if(applied && stage === 'assets') renderAssets();
@@ -7564,12 +8040,13 @@ function openAssetReviewDialog({mode = 'before-images',episode = selectedEpisode
         set('assetReviewSummary',report.warnings.length
             ? '检测到 '+report.warnings.length+' 项疑似不合理或需人工确认的资产（即将生图 '+report.imagesToGenerate+' 项）。建议先选择处理方式，再继续生图，避免浪费额度或中途报错。'
             : '未发现明显异常资产（待生图 '+report.imagesToGenerate+' 项）。以下为自动识别出的特殊角色说明：');
+        if(report.warnings.length) body.append(node('small','合并或移除仅调整本集引用。已编排、锁定原图、有任务或成片的段落保持原样，其他集和项目资产保留。','muted'));
         for(const item of report.warnings){
             const card = node('div',null,'stack');
             card.style.cssText = 'padding:10px 12px;border:1px solid rgba(245,158,11,.45);border-radius:10px;background:rgba(245,158,11,.07);gap:6px';
             card.append(node('strong','⚠ '+item.title+' · '+item.assetName),node('small',item.reason,'muted'));
             const select = node('select');
-            if(item.targetId) select.append(choice('合并回「'+item.targetName+'」（推荐，不重复生图）','merge'));
+            if(item.targetId) select.append(choice('本集改用「'+item.targetName+'」的引用','merge'));
             if(item.code === 'remote-speaker'){
                 select.append(choice('保留生图（视频中独立异地切镜出镜）','keep'));
                 select.append(choice('改纯画外音（不出人物图）','voice-only'));
@@ -7623,18 +8100,24 @@ function openAssetReviewDialog({mode = 'before-images',episode = selectedEpisode
 async function manualAuditEpisodeAssets(){
     const episode = selectedEpisode();
     if(!scriptApproved(episode)) throw new Error('请先确认本集剧本。');
-    const report = auditEpisodeAssetsForReview(episode,project.assets);
-    const res = await openAssetReviewDialog({mode:'before-images',episode,audit:report,fromFullAuto:false});
+    if(assetDirty()) throw new Error('请先保存资产定义。');
+    if(!await resolveEpisodeCast(episode)) return;
+    const report = auditEpisodeAssetsForReview(selectedEpisode(),project.assets);
+    const res = await openAssetReviewDialog({mode:'before-images',episode:selectedEpisode(),audit:report,fromFullAuto:false});
     if(res.action === 'continue' && res.decisions.length){
         const changed = applyAssetReviewDecisions(episode.id,res.decisions);
         message(changed ? '已完成 '+changed+' 项资产调整。' : '未修改资产。');
     }
 }
+function needsAutoAssetPrompt(asset){
+    return asset.versions && asset.referenceMode !== 'text' && !isDisembodiedVoiceAsset(asset) && assetPromptNeedsRewrite(asset);
+}
 async function runFullAutoAssetPromptsOnly(episodeId,label,progress){
-    const autoEp = ()=>project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
+    const autoEp = ()=>project.episodes.find(item=>item.id === episodeId);
     const episode = autoEp();
+    if(!episode) throw new Error('制作中的分集已变化，请重新选择。');
     const queue = episodeBoundAssets(episode)
-        .filter(asset=>asset.versions && asset.referenceMode !== 'text' && assetPromptNeedsRewrite(asset))
+        .filter(needsAutoAssetPrompt)
         .sort((a,b)=>{
             const rank = item=>item.kind === 'character' ? (baseCharacterLook(item) ? 0 : 1) : item.kind === 'scene' ? 2 : 3;
             return rank(a)-rank(b);
@@ -7647,7 +8130,7 @@ async function runFullAutoAssetPromptsOnly(episodeId,label,progress){
         if(!autoUserBrowsing) activeAsset = latestAsset.id;
         if(stage === 'assets') renderAssets();
         const detail = label+' · 资产提示词 '+(index+1)+'/'+queue.length+' · '+latestAsset.name;
-        progress(detail,'assets');
+        progress(detail,'assets',{detail,stage:'assets',phase:'assets',currentEpisodeId:episode.id,currentAssetId:latestAsset.id,currentSegmentId:''});
         try {
             await ensureAssetPrompt(latestAsset,autoEp());
             if(stage === 'assets') renderAssets();
@@ -7662,7 +8145,6 @@ async function runFullAutoPromptsOnly(episodeId,label,progress){
     const autoEp = ()=>project?.id === projectId && project.episodes.find(item=>item.id === episodeId);
     const stopped = ()=>pauseBatch || autoActivity !== activity || !autoEp();
     if(stopped()) return [];
-    const request = cameraRequest(episodeId,true);
     healWipedPromptsFromAdoptedOutput(autoEp());
     const episode = autoEp();
     const queue = episode.segments.filter(seg=>!segmentAssetRecognitionNeeded(seg) && promptWorkPending(seg));
@@ -7678,39 +8160,51 @@ async function runFullAutoPromptsOnly(episodeId,label,progress){
         const current = ep.segments.find(s=>s.id === id);
         if(!current || current.archived || current.deletedAt || !promptWorkPending(current)) continue;
         const resume = current.cameraReviewPending && current.prompt && !promptChanged(current);
-        const llmOptions = videoPromptOptions();
-        const cameraBatch = requireCleanEngine('videoPrompt').videoPrompt.createCameraBatch?.({
-            episode:ep,segments:[current],project,llm:request,llmOptions,message,
-        });
         const pos = ep.segments.indexOf(current)+1;
         const step = label+' · 第 '+pos+'/'+ep.segments.length+' 段 · '+current.title;
         let detail = step+(resume ? ' · 恢复导演核对' : ' · 编排提示词');
-        progress(detail,'prompt');
+        const location = detail=>({detail,stage:'segments',phase:'prompt',currentEpisodeId:episodeId,currentSegmentId:id,currentAssetId:''});
+        progress(detail,'prompt',location(detail));
         try {
-            if(stopped()) break;
-            if(resume) resumeCameraReview(cameraBatch,ep,current,request,llmOptions);
-            else if(!await writePrompt(current,ep,{allowWithoutImages:true,cameraBatch,cameraRequest:request,llmOptions})) continue;
-            if(stopped()) break;
-            detail = step+' · 导演核对';
-            if(!resume) progress(detail,'prompt');
-            if(stopped()) break;
-            await cameraBatch.flush();
-            if(!stopped() && autoEp().segments.find(s=>s.id === id)?.cameraReviewPending){
-                // 审核期间用户已修改或发起任务，放弃迟到的回包，交由全自动收尾核对。
-                break;
-            }
+            const reviewed = await writeBatchPrompt(current,ep,{allowWithoutImages:true,onReview:()=>{
+                detail = step+' · 导演核对';
+                progress(detail,'prompt',location(detail));
+            }});
+            if(reviewed === false) break;
         } catch(error){
             if(stopped()) break;
-            issues.push({error,location:{detail,stage:'segments',phase:'prompt',currentEpisodeId:episodeId,currentSegmentId:id,currentAssetId:''}});
+            issues.push({error,location:location(detail)});
             if(autoEp().segments.find(s=>s.id === id)?.cameraReviewPending) break;
         }
     }
     return issues;
 }
+function autoEpisodeFinished(ep,promptsOnly){
+    if(!ep || !scriptApproved(ep) || ep.segments.some(segmentAssetRecognitionNeeded)) return false;
+    if(promptsOnly) return !ep.segments.some(promptWorkPending) && !episodeBoundAssets(ep).some(needsAutoAssetPrompt);
+    return assetsApproved(ep) && !confirmedImageQueue(ep).length && !ep.segments.some(fullAutoNeedsVideo);
+}
 async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
-    if(draftChanged() || value('title').trim() !== project.title || value('planner') !== project.planner) saveComposer();
     const previous = fullAutoPending() ? project.autoProduction : null;
+    const savedIds = fullAutoEpisodeIds(previous);
+    const single = reviewOptions?.onlyCurrent === true;
+    if(single){
+        if(!previous || resumableEpisodeIndex(previous) < 0 || episodeIds.length !== 1 || episodeIds[0] !== previous.currentEpisodeId){
+            throw new Error('暂停位置已变更，请重新核对制作范围。');
+        }
+    } else if(previous && (savedIds.length !== episodeIds.length || savedIds.some(id=>!episodeIds.includes(id)))){
+        throw new Error('制作范围与保存点不一致，请按原选分集继续。');
+    }
+    // Snapshot the selection independently of browsing and subsequent UI changes.
+    episodeIds = [...episodeIds];
+    if(episodeIds.length && fullAutoEpisodes(episodeIds).length !== episodeIds.length){
+        throw new Error('所选分集已变更，请重新选择制作范围。');
+    }
+    if(draftChanged() || value('title').trim() !== project.title || value('planner') !== project.planner) saveComposer();
     const promptsOnly = Boolean(reviewOptions?.promptsOnly ?? previous?.promptsOnly ?? ($('autoPromptsOnly') ? $('autoPromptsOnly').checked : false));
+    const originalEpisodeIds = single ? [...savedIds] : previous?.originalEpisodeIds;
+    const deferredEpisodeIds = originalEpisodeIds?.length ? project.episodes.filter(ep=>
+        originalEpisodeIds.includes(ep.id) && !episodeIds.includes(ep.id) && !autoEpisodeFinished(ep,promptsOnly)).map(ep=>ep.id) : [];
     const reviewSuspicious = Boolean(reviewOptions?.reviewSuspicious ?? previous?.reviewSuspicious ??
         (previous ? true : $('autoReviewSuspicious')?.checked ?? true));
     const pauseBeforePrompts = promptsOnly ? false : (reviewOptions?.pauseBeforePrompts ?? previous?.pauseBeforePrompts ?? ($('autoPauseBeforePrompts') ? $('autoPauseBeforePrompts').checked : true));
@@ -7734,12 +8228,15 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
         log:[...(previous?.log || [])],videoSamples:[...(previous?.videoSamples || [])],
         usage:{writing:0,image:0,video:0,seconds:0,...previous?.usage},
     };
-    addAutoLog(activity,previous ? '从保存点继续制作' : '开始全自动 · '+(episodeIds.length ? episodeIds.length+' 集' : '全剧'));
-    const context = (detail,phase)=>({detail,phase,stage,currentEpisodeId:activeEpisode,currentSegmentId:activeSegment,
-        currentAssetId:stage === 'assets' ? activeAsset : ''});
+    addAutoLog(activity,(single ? '已确认仅继续' : previous ? '从保存点继续制作 · ' : '开始全自动 · ')+autoScopeLabel(episodeIds));
+    let processingEpisodeId = '';
+    const context = (detail,phase)=>({detail,phase,stage,currentEpisodeId:processingEpisodeId || activeEpisode,
+        currentSegmentId:autoUserBrowsing ? '' : activeSegment,
+        currentAssetId:!autoUserBrowsing && stage === 'assets' ? activeAsset : ''});
     let current = context('准备制作');
     const save = (status,location = current)=>commit({...project,autoProduction:{
         episodeIds,concurrency,videoConcurrency:videoConcurrency(concurrency),promptsOnly,reviewSuspicious,pauseBeforePrompts,
+        ...(originalEpisodeIds?.length ? {originalEpisodeIds,deferredEpisodeIds} : {}),
         approvedImageVersions:[...approvals],status,...location,failures,updated:Date.now(),usage:{...activity.usage},log:[...activity.log],
         elapsedMs:activity.elapsedMs+Date.now()-activity.started,videoSamples:[...activity.videoSamples]}});
     const progress = (detail,phase,location)=>{
@@ -7768,9 +8265,14 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
         if(!episodeIds.length) episodeIds = episodes.map(episode=>episode.id);
         for(const [index,episode] of episodes.entries()){
             if(pauseBatch) break;
+            processingEpisodeId = episode.id;
             const autoEp = ()=>project.episodes.find(item=>item.id === episode.id);
-            if(!autoUserBrowsing) chooseEpisode(episode.id);
             const label = (index+1)+'/'+episodes.length+' 集 · '+episode.title;
+            if(previous && !failures.some(issue=>issue.currentEpisodeId === episode.id) && autoEpisodeFinished(autoEp(),promptsOnly)){
+                addAutoLog(activity,label+' · 已完成，跳过');
+                continue;
+            }
+            if(!autoUserBrowsing) chooseEpisode(episode.id);
             const issues = [];
             let overlapped = false;
             try {
@@ -7780,7 +8282,7 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                     let early;
                     const knownAssets = new Set(project.assets.map(asset=>asset.id));
                     const prepare = promptsOnly || reviewSuspicious || !apiImageProvider() ? null : (ep,script)=>{
-                        const candidates = earlyImageAssets(knownAssets,script).filter(asset=>!blockedImages.has(asset.id));
+                        const candidates = earlyImageAssets(knownAssets,script,ep).filter(asset=>!blockedImages.has(asset.id));
                         if(!candidates.length || pauseBatch) return;
                         addAutoLog(activity,ep.title+' · 拆段时并行准备 '+candidates.length+' 张明确出镜的参考图');
                         early = runFullAutoImages(ep.id,label,concurrency,progress,blockedImages,{candidates})
@@ -7813,6 +8315,14 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                 for(const {item,error,step} of recognition || []){
                     issues.push({error,location:{...context(label+' · '+step,'assets'),currentEpisodeId:episode.id,currentSegmentId:item.id,currentAssetId:''}});
                 }
+                const reviewCast = async ()=>{
+                    if(!pauseBatch && !await resolveEpisodeCast(autoEp(),{onReview:target=>
+                        progress(label+' · 等待确认跨集人物「'+target.name+'」','assets')})){
+                        pauseBatch = true;
+                        addAutoLog(activity,'跨集人物尚未确认，已暂停，未提交新图');
+                    }
+                };
+                await reviewCast();
                 if(!pauseBatch){
                     if(reviewSuspicious && invokeReview){
                         const audit = auditEpisodeAssetsForReview(autoEp(),project.assets);
@@ -7832,6 +8342,7 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                             }
                         }
                     }
+                    if(!pauseBatch && reviewSuspicious && invokeReview) await reviewCast();
                     if(!pauseBatch && promptsOnly){
                         progress(label+' · 编写本集资产提示词（仅提示词模式）','assets');
                         issues.push(...await runFullAutoAssetPromptsOnly(episode.id,label,progress));
@@ -7948,6 +8459,9 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
         else if(failures.length) save('failed',failures[0]);
         else {
             const completed = fullAutoEpisodes(episodeIds);
+            if(!completed.length || completed.length !== episodeIds.length){
+                throw new Error('制作范围已变更，未能核对全部所选分集。请检查保存点。');
+            }
             const unfinished = [];
             for(const [epIdx,ep] of completed.entries()){
                 const epLabel = (epIdx+1)+'/'+completed.length+' 集 · '+ep.title;
@@ -7974,7 +8488,8 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                     ? completed.length+' 集 · '+count+' 段全部提示词已就绪（未出图和视频）'
                     : completed.length+' 集 · '+count+' 段视频可交付';
                 addAutoLog(activity,promptsOnly ? completed.length+' 集 · '+count+' 段资产与视频提示词已生成' : completed.length+' 集 · '+count+' 段成片已就绪');
-                save('done',context(doneCopy));
+                const remaining = deferredEpisodeIds.length ? ' · 原选范围另有'+autoScopeLabel(deferredEpisodeIds)+'待制作' : '';
+                save('done',context(doneCopy+remaining));
             }
         }
     } catch(error){
@@ -7993,30 +8508,42 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
     }
 }
 // 仅对本集画面中已明确、且拥有完整提示词的基础资产先发图。仅对白或内心声中提及的名字等段落绑定。
-function earlyImageAssets(knownAssets,script){
+function earlyImageAssets(knownAssets,script,episode = selectedEpisode()){
+    const api = cleanEngine()?.castContinuity;
     const lines = cleanEngine()?.script?.parseScriptLines?.(script) || [];
     // 解析器把制作说明也归入 action。抢先派单仅采信标准场头与显式动作，其他内容等正式绑定。
     const headings = lines.filter(line=>line.kind === 'heading').map(line=>line.headingInfo);
     const actions = lines.filter(line=>line.kind === 'action' && /^[△▲]/u.test(line.text) && !/[：:]/u.test(line.text))
         .map(line=>line.text.replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu,''));
     const visual = [...actions,...headings.map(info=>info.fullLabel)];
-    return project.assets.filter(asset=>{
+    const candidates = project.assets.filter(asset=>{
         if(knownAssets.has(asset.id) || !asset.name || asset.archived || asset.deletedAt || !asset.versions || asset.versions.length ||
             asset.referenceMode === 'text' || pendingImage(asset) || assetPromptNeedsRewrite(asset) ||
             isDisembodiedVoiceAsset(asset)) return false;
         if(asset.kind === 'scene'){
             if(!headings.some(info=>info.sceneName === asset.name || info.fullLabel === asset.name)) return false;
         } else if(!actions.some(text=>text.includes(asset.name))) return false;
+        if(asset.kind !== 'character' && cleanEngine()?.plan?.findMergeTarget?.(
+            project.assets.filter(other=>other.id !== asset.id),asset.name,asset.aliases,{kind:asset.kind,row:asset})) return false;
         // 跨集卡片及同名、长短名重叠的候选由正式绑定决定，避免误派付费任务。
         if(project.assets.some(other=>other.id !== asset.id && other.name?.includes(asset.name) &&
             visual.some(text=>text.includes(other.name)))) return false;
-        if(asset.kind === 'character' && (!baseCharacterLook(asset) || project.assets.some(other=>
+        if(asset.kind === 'character' && (!baseCharacterLook(asset) || asset.castLink || asset.resolvedName ||
+            asset.episodeNames?.[episode?.id]?.length || project.assets.some(other=>
             other.id !== asset.id && other.kind === 'character' && characterIdentity(other) === characterIdentity(asset)))) return false;
         return asset.kind === 'scene' || asset.kind === 'prop' || asset.kind === 'character';
     });
+    const actors = candidates.filter(asset=>asset.kind === 'character');
+    if(!actors.length) return candidates;
+    if(!api) return episode?.id === project.episodes[0]?.id ? candidates : candidates.filter(asset=>asset.kind !== 'character');
+    // 拆段尚未返回时，用整集正文和新增人物做只读筛查。这里只排除待核对项，不能据此合并或确认身份。
+    const preview = {...episode,segments:[{source:script,assets:actors.map(a=>a.id)}]};
+    const held = new Set(api.proposals(project,preview).map(row=>row.target.id));
+    return candidates.filter(a=>a.kind !== 'character' || (!api.temporary(a.name) && !held.has(a.id)));
 }
 async function runFullAutoImages(episodeId,label,concurrency,progress,blocked,{candidates,onSettled} = {}){
-    const episode = project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
+    const episode = project.episodes.find(item=>item.id === episodeId);
+    if(!episode) throw new Error('制作中的分集已变化，请重新选择。');
     const assets = candidates || confirmedImageQueue(episode);
     const queue = assets.filter(asset=>!blocked.has(asset.id));
     const location = asset=>({detail:label+' · 参考图 · '+asset.name,stage:'assets',phase:'image',
@@ -8079,7 +8606,8 @@ function healWipedPromptsFromAdoptedOutput(episode){
     return true;
 }
 async function runFullAutoVideos(episodeId,label,progress,flow = null){
-    const autoEp = ()=>project.episodes.find(item=>item.id === episodeId) || selectedEpisode();
+    const autoEp = ()=>project.episodes.find(item=>item.id === episodeId);
+    if(!autoEp()) throw new Error('制作中的分集已变化，请重新选择。');
     healWipedPromptsFromAdoptedOutput(autoEp());
     const episode = autoEp();
     const locations = new Map();
@@ -8136,7 +8664,8 @@ function renderAutoScope(){
     set('autoSelectAll',all ? '取消全选' : '全选');
     const needsOutline = fullAutoScopeOutdated() && !selectable;
     $('autoDialogStart').disabled = busy || needsOutline || selectable && !autoEpisodeSelection.size;
-    if(selectable) set('autoScopeProgress','已选 '+autoEpisodeSelection.size+'/'+project.episodes.length+' 集 · 仅制作所选分集');
+    if(selectable) set('autoScopeProgress','已选 '+autoEpisodeSelection.size+'/'+project.episodes.length+' 集 · '+
+        (autoEpisodeSelection.size ? autoScopeLabel([...autoEpisodeSelection]) : '请勾选分集'));
     else if(needsOutline) set('autoScopeProgress','请先在剧本页更新分集，再选择制作范围');
 }
 function autoEpisodeStats(episode){
@@ -8272,8 +8801,8 @@ function renderAutoRun(record){
         card.append(detail,stages);
         return card;
     }));
-    const completed = stats.filter(item=>item.total && item.videos === item.total).length;
-    set('autoScopeProgress',stats.length ? '成片已就绪 '+completed+'/'+stats.length+' 集' : '全剧 · 等待分集');
+    const completed = stats.filter(item=>item.total && (record.promptsOnly ? item.prompts : item.videos) === item.total).length;
+    set('autoScopeProgress',stats.length ? (record.promptsOnly ? '提示词已就绪 ' : '成片已就绪 ')+completed+'/'+stats.length+' 集' : '全剧 · 等待分集');
     $('autoDialogDelivery').hidden = autoWorking || (!clips && !project.assets.some(savedImagePrompt) &&
         !project.episodes.some(ep=>ep.segments.some(segment=>segment.prompt?.trim())));
     $('autoDialogDelivery').textContent = '交付';
@@ -8301,7 +8830,7 @@ function renderFullAutoDialog(){
     $('autoSelectAll').hidden = monitoring;
     const promptsOnly = Boolean($('autoPromptsOnly')?.checked);
     if($('autoPauseBeforePrompts')) $('autoPauseBeforePrompts').disabled = promptsOnly;
-    set('autoDialogStart',pending ? record.status === 'failed' ? '重试未完成项' : '从保存点继续' : (promptsOnly ? '仅生成全部提示词' : '开始全自动'));
+    set('autoDialogStart',pending ? autoResumeLabel(record,true) : (promptsOnly ? '仅生成全部提示词' : '开始全自动'));
     if(monitoring){
         $('autoDialogStart').disabled = busy;
         renderAutoRun(record);
@@ -8355,8 +8884,9 @@ function openFullAuto(viewProgress = false, episodeId = ''){
         autoSelectionOutline = selectionKey;
         autoEpisodeSelection.clear();
         const known = new Set(project.episodes.map(episode=>episode.id));
-        const previous = (fullAutoScopeOutdated() || project.autoProduction?.status === 'done')
-            ? [] : fullAutoEpisodeIds(project.autoProduction).filter(id=>known.has(id));
+        const previous = (completed ? record.deferredEpisodeIds || [] :
+            fullAutoScopeOutdated() ? [] : fullAutoEpisodeIds(record)).filter(id=>known.has(id));
+        if(completed && previous.length && $('autoPromptsOnly')) $('autoPromptsOnly').checked = Boolean(record.promptsOnly);
         // 已完成记录只描述上次范围。优先选中该范围之外仍待制作的一集。
         const lastScope = new Set(fullAutoEpisodeIds(record));
         const waiting = completed ? project.episodes.filter(ep=>!lastScope.has(ep.id) &&
@@ -8441,7 +8971,7 @@ async function runProductionQueue(id){
                 }
                 activeEpisode = episode.id; activeSegment = segment.id; promptEditing = ''; segmentFilter = 'all';
                 renderEpisodeBar(); renderSegments();
-                if(!segment.task && !segment.requestKey && (!segment.prompt || promptChanged(segment))) await writePrompt();
+                if(!segment.task && !segment.requestKey && promptWorkPending(segment)) await writeBatchPrompt(segment,episode);
                 if(pauseBatch){ storeItem(index,{status:'pending'}); return null; }
                 const completion = generateVideo(selectedSegment(),episode.id)
                     .then(()=>storeItem(index,{status:'done'}),failed);
@@ -9375,12 +9905,8 @@ function wire(){
         if(autoActivity) addAutoLog(autoActivity,'已收到暂停请求，当前步骤完成后暂停');
         renderFullAutoStatus();
     });
-    if($('resumeFullAuto')) $('resumeFullAuto').addEventListener('click',()=>{
-        if(busy || autoWorking || !fullAutoPending()) return;
-        const episodeIds = fullAutoEpisodeIds(project.autoProduction);
-        const concurrency = imageConcurrency(project.autoProduction?.concurrency ?? 3);
-        run(()=>{ checkFullAutoSetup(episodeIds); return runFullAuto(episodeIds,concurrency); });
-    });
+    $('resumeFullAuto')?.addEventListener('click',()=>resumeFullAuto());
+    $('resumeOnlyEpisode')?.addEventListener('click',confirmResumeOnlyEpisode);
     $('inspectFullAuto').addEventListener('click',()=>inspectFullAuto());
     $('autoDialogPause').addEventListener('click',()=> $('pauseFullAuto').click());
     $('autoDialogInspect').addEventListener('click',()=>{ $('fullAutoDialog').close(); inspectFullAuto(); });
@@ -9675,6 +10201,7 @@ function wire(){
     $('confirmAssets').addEventListener('click',()=>run(async()=>{
         if(!scriptApproved()) throw new Error('请先确认本集剧本。');
         if(assetDirty()) throw new Error('请先保存资产定义。');
+        if(!await resolveEpisodeCast(selectedEpisode())) return;
         const episode = selectedEpisode();
         checkEpisodeAssetBindings(episode);
         confirmEpisodeAssets(episode);
@@ -9750,6 +10277,7 @@ function wire(){
     $('foldAmbientProp').addEventListener('click',()=>run(foldPropIntoScene));
     $('identifyAssets').addEventListener('click',()=>run(identifyEpisodeAssets));
     if($('auditEpisodeAssets')) $('auditEpisodeAssets').addEventListener('click',()=>run(manualAuditEpisodeAssets));
+    $('linkCast')?.addEventListener('click',()=>run(linkCurrentCast));
     $('addAsset').addEventListener('click',openNewAsset);
     $('retryCharacterArchive').addEventListener('click',()=>retryCharacterArchives(project.id));
     $('saveToLibrary').addEventListener('click',()=>run(saveImageToLibrary));
@@ -9889,6 +10417,10 @@ function wire(){
     $('closeConfig').addEventListener('click',()=>$('workflows').close());
     $('workflowKind').addEventListener('change',showGenerationRoute);
     $('generationRoute').addEventListener('change',renderGenerationRoute);
+    $('gptCliRetry').addEventListener('click',()=>checkGptCliStatus(value('gptCliProvider')
+        ? {codexOnly:true,providerId:value('gptCliProvider'),modelId:value('gptCliModel')} : undefined));
+    $('gptCliProvider').addEventListener('change',()=>renderGptCliModels(value('gptCliModel')));
+    $('gptCliResolution').addEventListener('change',syncGptCliSize);
     $('generationProvider').addEventListener('change',()=>renderModelList());
     $('workflowName').addEventListener('change',loadWorkflowFields);
     if($('comfyAutoConnectBtn')) $('comfyAutoConnectBtn').addEventListener('click',()=>{
@@ -9907,6 +10439,7 @@ function wire(){
     $('telaMegapixels').addEventListener('input',syncTelaDramaSize);
     if($('telaQuickTurbo')) $('telaQuickTurbo').addEventListener('click',()=>applyTelaQuickTurbo());
     $('telaQuickPika').addEventListener('click',applyTelaPikaPreset);
+    for(const key of ['telaLora','telaSampler','telaSteps','telaKnots']) $(key).addEventListener('input',syncTelaSamplingHint);
     $('installTelaRelease').addEventListener('click',installTelaRelease);
     if($('telaRefreshModels')) $('telaRefreshModels').addEventListener('click',async()=>{
         try {
@@ -9993,7 +10526,6 @@ async function init(){
             if(event.key?.startsWith(prefix+'project:') && !$('projectHome').hidden) renderProjects();
         });
         await loadModels();
-        void checkComfyAutoConnect('',true);
     } catch(error){
         openHome();
         set('homeStatus',error.message);

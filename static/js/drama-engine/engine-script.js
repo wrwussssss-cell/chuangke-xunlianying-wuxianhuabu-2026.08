@@ -562,6 +562,136 @@
         return {script:normalized,droppedText,coverage,novelty,questions:[...new Set(questions)].slice(0,5)};
     }
 
+    // Segment line numbers address the adapted screenplay. Only offsets into
+    // the saved episode original may be used to quote the author's prose.
+    // Construct a view only. A uniquely quoted utterance and a contiguous action
+    // from the same passage can establish order without editing the saved script.
+    function performanceOrder(source, original) {
+        if (!original || !source || original.includes(source)) return source;
+        const chunks=source.split(/(\r?\n(?:[ \t]*\r?\n)*)/u);
+        const quotes=[...original.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)];
+        const actions=original.replace(/[“「『"][^”」』"\n]+[”」』"]/gu,m=>' '.repeat(m.length));
+        const locate=value=>{
+            const row=parseScriptLines(value);
+            if (row.length!==1) return;
+            const [r]=row;
+            if (r.kind==='dialogue') {
+                const exact=quotes.filter(m=>compact(m[1])===compact(r.dialogueText));
+                if (exact.length===1 && compact(r.dialogueText)) return {kind:r.kind,start:exact[0].index,end:exact[0].index+exact[0][0].length};
+            }
+            if (r.kind!=='action' || !value.trim().startsWith('△')) return;
+            const offsets=[];
+            for (const piece of value.match(/[\p{L}\p{N}]+/gu) || []) {
+                for (let n=0;n+5<=piece.length;n++) {
+                    const anchor=piece.slice(n,n+5);
+                    const pos=actions.indexOf(anchor);
+                    if (pos>=0 && pos===actions.lastIndexOf(anchor)) offsets.push(pos);
+                }
+            }
+            if (offsets.length>=2) return {kind:r.kind,start:Math.min(...offsets),end:Math.max(...offsets)+5};
+        };
+        const events=chunks.map((text,i)=>i%2?null:locate(text));
+        for (let i=0;i+2<chunks.length;i+=2) {
+            const a=events[i],b=events[i+2];
+            if (!a || !b || a.kind===b.kind || a.start<b.end) continue;
+            if (quotes.some(m=>m.index>b.start && m.index<a.start)) continue;
+            [chunks[i],chunks[i+2]]=[chunks[i+2],chunks[i]];
+            i+=2;
+        }
+        return chunks.join('');
+    }
+
+    function traceOriginalSource(episode, segment) {
+        const raw = typeof episode?.originalSource === 'string' ? episode.originalSource : '';
+        const source = String(segment?.source || '').trim();
+        const unresolved = status => ({originalSourceText:'', originalSourceTrace:{status}});
+        const quote = (status,start,end) => ({
+            originalSourceText:raw.slice(start,end),
+            originalSourceTrace:{status,start,end}, // JS string offsets, end exclusive
+        });
+        if (!raw.trim()) return unresolved('missing');
+        if (!source) return unresolved('unmatched');
+        const exact = raw.indexOf(source);
+        if (exact !== -1) {
+            if (raw.indexOf(source,exact+1) === -1) return quote('exact',exact,exact+source.length);
+            // A repeated line alone cannot establish which occurrence it is.
+            return unresolved('ambiguous');
+        }
+
+        // Ignore added headings and speaker labels. Anchor against unique
+        // runs in the unedited original, independent of any changed line order.
+        const parsed = parseScriptLines(source).filter(row=>row.kind!=='cast' && row.kind!=='heading');
+        const rows = parsed.map(row=>Array.from(compact(row.dialogueText || row.text)));
+        // An adapted voiceover may be entirely reworded. Only reuse its saved
+        // evidence when both the spoken line and the quoted prose still exist.
+        if (Array.isArray(episode.adaptedVoiceovers)) {
+            for (const cue of episode.adaptedVoiceovers) {
+                const evidence = cue?.sourceEvidence;
+                if (typeof evidence!=='string' || !evidence.trim() || !raw.includes(evidence)) continue;
+                if (parsed.some(row=>row.voiceover && row.speaker===cue.speaker && row.dialogueText===cue.line)) {
+                    rows.push(Array.from(compact(evidence)));
+                }
+            }
+        }
+        const width = 5;
+        const grams = new Map();
+        for (const row of rows) {
+            for (let i=0; i+width<=row.length; i++) grams.set(row.slice(i,i+width).join(''),null);
+        }
+        if (!grams.size) return unresolved('unmatched');
+        const letters = [], offsets = [];
+        for (const m of raw.matchAll(/[\p{L}\p{N}]/gu)) {
+            offsets.push(m.index);
+            letters.push(m[0]);
+            if (letters.length<width) continue;
+            const key = letters.slice(-width).join('');
+            if (grams.has(key)) grams.set(key,grams.get(key)===null ? letters.length-width : -1);
+        }
+        const positions = [...grams.values()].filter(i=>i!==null && i>=0).sort((a,b)=>a-b);
+        if (!positions.length) return unresolved([...grams.values()].includes(-1) ? 'ambiguous' : 'unmatched');
+
+        // A coincidental phrase in another scene must not pull a whole chapter
+        // into this segment. Count non-overlapping evidence in each locality.
+        const length = rows.reduce((n,row)=>n+row.length,0);
+        const gap = Math.max(96, length * 1.5);
+        const regions = [];
+        for (const pos of positions) {
+            let region = regions.at(-1);
+            if (!region || pos-region.end>gap) {
+                region = {start:pos,end:pos,score:0};
+                regions.push(region);
+            }
+            region.score += pos+width-Math.max(region.end,pos);
+            region.end = pos+width;
+        }
+        regions.sort((a,b)=>b.score-a.score);
+        const [best,next] = regions;
+        if ((next && best.score<=next.score*2) || best.end-best.start>Math.max(450,length*5)) {
+            return unresolved('ambiguous');
+        }
+        if (best.score<width*2 && best.score<length/2) return unresolved('unmatched');
+
+        // Keep original punctuation and narration around the anchors, including
+        // quoted speech before or after an action in the same paragraph.
+        const first = offsets[best.start];
+        const last = offsets[best.end-1] + letters[best.end-1].length;
+        const before = raw.slice(Math.max(0,first-160),first);
+        const after = raw.slice(last,last+160);
+        let left = Math.max(before.lastIndexOf('\n'),before.lastIndexOf('\r'));
+        let right = after.search(/[\r\n]/u);
+        if (left<0 && before.length<first) {
+            // On a single long line, keep the sentence preceding an action
+            // so a short spoken cue is not lost by cutting at its final stop.
+            const prior = [...before.matchAll(/[。！？.!?]+[”’」』"]*/gu)].at(-2);
+            left = prior ? prior.index+prior[0].length-1 : before.length-1;
+        }
+        if (right<0 && last+after.length<raw.length) {
+            const stop = after.match(/[。！？.!?]+[”’」』"]*/u);
+            right = stop ? stop.index+stop[0].length : 0;
+        }
+        return quote('anchored',first-before.length+left+1,right<0 ? raw.length : last+right);
+    }
+
     function scriptHash(source, kind, epNum = 1) {
         const text = String(source || '').trim();
         return ['aifisher-3.0.9-v3', kind || '剧本', epNum, text.length, text.slice(0, 80), text.slice(-80)].join('::');
@@ -1204,6 +1334,7 @@
     engine.cleanText = cleanText;
     engine.script = {
         scriptHash,
+        traceOriginalSource,performanceOrder,
         splitIntoChunks,
         resolveEpisodeNumber,
         parseSceneHeading,

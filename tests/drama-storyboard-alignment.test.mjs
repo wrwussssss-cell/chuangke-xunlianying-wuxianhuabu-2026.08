@@ -474,7 +474,7 @@ test('临时人物的行内台词提及异地、人物、物品，不因此挂�
     assert.ok(res.prompt.includes(text));
 });
 
-test('导演方案只给声画分离段，审镜采纳动作但不改对白、引用和末帧',async()=>{
+test('导演方案覆盖有声和无声段，审镜采纳动作但不改对白、引用和末帧',async()=>{
     const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
     const steps=[];
     const ctx=setup(async(system,input)=>{
@@ -509,7 +509,7 @@ test('导演方案只给声画分离段，审镜采纳动作但不改对白、�
     assert.match(result.prompt,/off-screen voiceover: <d>\[Chinese\]我昨天把信寄走了。/);
     assert.equal(result.endState,'小晴停下。');
     assert.deepEqual(Array.from(result.compiledRefs,a=>a.id),['lead','friend','room']);
-    assert.equal(vp.needsCameraPlan({source:'小晴：我回来了。'}),false);
+    assert.equal(vp.needsCameraPlan({source:'小晴：我回来了。'}),true);
     assert.equal(vp.needsCameraPlan({source:'△群聊文字：小晴回来了'}),true);
 });
 test('错段方案降级并留提示；镜号、声音或字段异常均整段保留首稿',async()=>{
@@ -532,7 +532,7 @@ test('错段方案降级并留提示；镜号、声音或字段异常均整段�
             return wrap(board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('阿宁转头',[line('friend','真的？')])));
         });
         const result=await vp.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        assert.equal(calls,kind==='wrong-plan'?2:3);
+        assert.equal(calls,3);
         assert.match(result.prompt,/小晴抬眼/);
         assert.doesNotMatch(result.prompt,/朝窗外望去|走吧/);
         assert.match(result.questions.join(''),expected);
@@ -655,7 +655,8 @@ test('定向修改同样经过预案、编排、审镜，站位和末镜同步�
     assert.equal(plan.soundLines[0].text,'可以入场。');
     assert.match(plan.neighbours.next.firstShot,/并肩/);
     assert.deepEqual(main.cameraPlan[0].plan,review.plan);
-    assert.equal(review.originalSourceText,ctx.segment.source);
+    assert.equal(review.originalSourceText,'');
+    assert.equal(review.originalSourceTrace.status,'missing');
     assert.deepEqual(plan.soundLines,review.soundLines);
     assert.equal(result.kind,'segment');
     assert.match(result.prompt,/人物站位：小晴在入口/);
@@ -687,5 +688,44 @@ test('审镜允许切换已绑定的异地场景，不能越过本段引用或�
             assert.match(result.questions.join(''),/资产/);
             assert.match(result.prompt,/阿宁转头/);
         }
+    }
+});
+
+test('无对白动作同样核对原稿、容量、资产和真实交接，合法重排只作用于当前段',async()=>{
+    for(const unauthorized of [false,true]){
+        const eng=createEngineSandbox(), R=eng.skills.RUNTIME_RULES, calls=[];
+        eng.bible.segmentAssetQuestions=()=>['核对所用造型'];
+        const ctx=setup(async(system,input)=>{
+            const d=userDoc(input);
+            if(system===R.CAMERA_PLAN){
+                calls.push(d.segments[0]);
+                return {segments:[{id:'now',plan:['入场','离开'],beatSeconds:[4,7]}]};
+            }
+            if(system===R.CAMERA_REVIEW){
+                calls.push(d.segments[0]);
+                return {segments:[{id:'now',changes:[],handoff:{inProgress:'仍推门',time:'日落前'},
+                    endState:'小晴推门。',recut:['小晴走近','推开门'].map(action=>({
+                        ...shot(action),visibleCharacterIds:[unauthorized?'foreign':'lead']}))}]};
+            }
+            calls.push({...d.direction.now,proposal:d.cameraPlan[0]});
+            return wrap({...board({...shot('小晴停下'),visibleCharacterIds:['lead']}),characterIds:['lead']});
+        },[]);
+        ctx.segment.source='△小晴走向出口，推门。';
+        ctx.episode.originalSource=ctx.segment.source;
+        ctx.episode.segments[0].storyboardData={handoff:{time:'日落前'},endState:'小晴看向出口。'};
+        const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        assert.equal(calls.length,3);
+        for(const d of calls){
+            assert.equal(d.originalSourceText,ctx.segment.source);
+            assert.deepEqual(d.assetQuestions,['核对所用造型']);
+            assert.equal(d.capacity.seconds,8);
+        }
+        assert.equal(calls[1].proposal.overBudget,true);
+        assert.equal(calls[2].proposal.requiredSeconds,11);
+        assert.equal(calls[2].neighbours.previous.handoff.time,'日落前');
+        assert.equal(result.storyboard.shots.length,unauthorized?1:2);
+        assert.equal(result.storyboard.handoff?.inProgress,unauthorized?undefined:'仍推门');
+        assert.equal(ctx.episode.segments.length,3);
+        assert.doesNotMatch(result.prompt,/核对所用造型|仍推门/);
     }
 });
