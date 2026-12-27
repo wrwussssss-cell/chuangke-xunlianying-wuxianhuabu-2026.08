@@ -1081,15 +1081,18 @@
 
     // Compare who said what in order. The parenthesis is direction for the
     // sound department, not part of the spoken text or the actor's identity.
+    // The sound direction can include location or delivery before the source.
+    // Use the same parser in compilation, timing and review.
+    const inlineCue = /([^\s，,。！？；;：:（）“”"\n]{1,24})(（(?=[^（）\n]*(?:画外|声源|画面中))[^（）\n]*）)[：:]\s*[“"]([^”"\n]+)[”"]/gu;
     function inlineVoices(action) {
-        return Array.from(String(action || '').matchAll(/([^\s，,。！？；;：:（）“”"\n]{1,24})（((?:画外|声源|画面中)[^）\n]*)）[：:]\s*[“"]([^”"\n]+)[”"]/gu),
-            ([,speaker,direction,text])=>({speaker,direction,text}));
+        return Array.from(String(action || '').matchAll(inlineCue),
+            ([,speaker,direction,text])=>({speaker,direction:direction.slice(1,-1),text}));
     }
 
     function sameInlineSpeech(before,after,compiled=false) {
         const lines=shots=>shots.flatMap(s=>inlineVoices(s.action));
         const original=lines(before), revised=lines(after);
-        const off=cue=>/^(?:声源在)?画外/u.test(cue.direction);
+        const off=cue=>cue.direction.match(/画面中或画外|画面中|画外/u)?.[0]==='画外';
         return original.length===revised.length && original.every((cue,i)=>
             cue.speaker===revised[i].speaker && cue.text===revised[i].text &&
             (!compiled || !off(cue) || off(revised[i])));
@@ -1108,7 +1111,8 @@
             // Some providers emit the word "voice" from the template, moving the
             // actual speaker description after the quote. Consume both styles in
             // shot order before filling missing lines, never by a cast-name mention.
-            const cuePattern = /(?:\bvoice[：:]\s*[“"]([^”"\n]+)[”"](?:[，, ]*\s*(?:voice[：:]\s*([^\s，,。！？；：（]{1,24})(（[^）\n]*）)|([^\s，,。！？；：（]{1,24})为((?:画外|画面中|声源)[^。\n]{1,90})))?|([^\s，,。！？；：\n]{1,24})(（(?:画外|声源|画面中)[^）\n]*）)[：:]\s*[“"]([^”"\n]+)[”"])[。]?/giu;
+            const voicePrefix = /\bvoice[：:]\s*[“"]([^”"\n]+)[”"](?:[，, ]*\s*(?:voice[：:]\s*([^\s，,。！？；：（]{1,24})(（[^）\n]*）)|([^\s，,。！？；：（]{1,24})为((?:画外|画面中|声源)[^。\n]{1,90})))?/;
+            const cuePattern = new RegExp('(?:'+voicePrefix.source+'|'+inlineCue.source+')[。]?','giu');
             shot.action = shot.action.replace(cuePattern,
                 (match,body,named,tag,who,description,speaker,aside,quote,offset) => {
                     const text = body || quote;
@@ -1765,7 +1769,7 @@
         const shots=board.shots.map(shot=>({
             action:shot.action.split(/音效[：:]/u)[0].replace(/“[^”]*”/gu,''),
             dialogue:[...(shot.dialogue || []),...inlineVoices(shot.action).map(cue=>({
-                text:cue.text,voiceover:!/^(?:声源在)?画面中(?!或画外)/u.test(cue.direction),
+                text:cue.text,voiceover:!/画面中(?!或画外)/u.test(cue.direction),
             }))],
         }));
         return engine.plan.shotTiming(lines,shots,ctx.segment.seconds,orderedBeatFloor(ctx.episode,ctx.segment));

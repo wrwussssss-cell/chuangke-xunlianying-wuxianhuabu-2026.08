@@ -165,3 +165,15 @@ test('换景延续同一组人时提供上个视角，单人镜头不假定二�
         assert.doesNotMatch(result.prompt,/检票口内朝外/u);
     }
 });
+
+test('声源位置说明可在画外标记之前，审核仍核对说话者与原句并只落一次',async()=>{
+    const dialogue=[{speaker:'乘客甲',text:'请稍等！',voiceover:true,mode:'voiceover'}];
+    const draft='中景，阿林和孟雨转头。乘客甲（画外，低沉男声）：“请稍等！”音效：风声。';
+    const action='近景，阿林和孟雨抬头。乘客甲（侧后方画外，低沉男声）：“请稍等！”音效：风声。';
+    for(const edit of [action,action.replace('甲','乙'),action.replace('请稍等','请进')]){
+        const {result}=await run({dialogue,draft,review:{changes:[{shot:1,action:edit}],handoff:{positions:'仍在检票口'}}});
+        assert.equal(result.prompt.split('请稍等！').length,2);
+        assert.equal(result.storyboard.shots[0].action,edit===action ? action : draft);
+        assert.equal(!!result.storyboard.handoff,edit===action);
+    }
+});
