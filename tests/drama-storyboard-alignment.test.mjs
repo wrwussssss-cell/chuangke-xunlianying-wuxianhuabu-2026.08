@@ -932,3 +932,52 @@ test('唯一引语和相邻动作跨镜倒序时请导演核对，同镜、改�
         assert.equal(result.cameraReviewStatus,'reviewed',mode);
     }
 });
+
+test('整段重排按发声顺序逐字核对，允许同一人的原句换切点，仍拒绝改人、换字和顺序颠倒',async()=>{
+    for(const mode of ['ok','speaker','word','order','direction']){
+        const e=createEngineSandbox(), R=e.skills.RUNTIME_RULES;
+        const take=(action,...lines)=>({...shot(action,lines),visibleCharacterIds:['lead','friend']});
+        const ctx=setup(async system=>{
+            if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['展厅全景']} ]};
+            if(system===R.CAMERA_REVIEW){
+                const lines=[line('lead','我昨天，',true),line(mode==='speaker'?'friend':'lead',mode==='word'?'把信收好了。':'把信寄走了。',true),
+                    line('friend','真的？',mode==='direction')];
+                if(mode==='order')lines.reverse();
+                return {segments:[{id:'now',recut:[take('手指松开',lines[0]),take('小晴停下',lines[1]),take('阿宁抬头',lines[2])],endState:'小晴停下。'}]};
+            }
+            return wrap(board(take('小晴走来',line('lead','我昨天把信寄走了。',true)),take('阿宁开口',line('friend','真的？'))));
+        });
+        const r=await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        assert.equal(r.cameraReviewStatus,mode==='ok'?'reviewed':'retained',mode+JSON.stringify(r.questions));
+        assert.equal(r.storyboard.shots.length,mode==='ok'?3:2);
+    }
+});
+
+test('未挂图人声重排允许接续同一句话，不得借换镜增加、调换或转交台词',async()=>{
+    for (const mode of ['ok','speaker','duplicate','order']){
+        const e=createEngineSandbox(),R=e.skills.RUNTIME_RULES;
+        const take=(action)=>({...shot(action),visibleCharacterIds:['lead','friend']});
+        const say=(text,role='广播员')=>role+'（声源在画外，清晰男声）：“'+text+'”';
+        const ctx=setup(async system=>{
+            if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['展柜近景']}]};
+            if(system===R.CAMERA_REVIEW){
+                const words=mode==='order'?'请离场，闭馆了。':mode==='duplicate'?'闭馆了，请离场，请离场。':'闭馆了，请离场。';
+                return {segments:[{id:'now',recut:[take('展柜熄灯。'+say(words,mode==='speaker'?'导游':'广播员')),take('小晴停下')],endState:'小晴停下。'}]};
+            }
+            return wrap(board(take('展柜光线变暗。'+say('闭馆了，')),take('门口传来脚步。'+say('请离场。'))));
+        },[{speaker:'广播员',text:'闭馆了，请离场。',voiceover:true}]);
+        ctx.segment.source='△展柜熄灯。\n广播员（画外）：闭馆了，请离场。';
+        const r=await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        assert.equal(r.cameraReviewStatus,mode==='ok'?'reviewed':'retained',mode+JSON.stringify(r.questions));
+    }
+});
+
+test('校验动作内引语时不跨分句把后续音效误判为说话内容，真正的引语仍拦截',async()=>{
+    for(const [action,ok] of [['她回头。音效：走廊的谈话声与说话声渐弱，门锁“咔”的一声关上',true],
+            ['她对着门喊道，“停一下！”',false],['她轻声说“开门”',false]]) {
+        const e=createEngineSandbox();
+        const ctx=setup(async()=>wrap(board(shot(action),shot('小晴停下'))),[]);
+        if (ok) assert.match((await e.videoPrompt.composeSegmentVideoPrompt(ctx)).prompt,/门锁“咔”/u);
+        else await assert.rejects(e.videoPrompt.composeSegmentVideoPrompt(ctx),/夹带或复述/u);
+    }
+});

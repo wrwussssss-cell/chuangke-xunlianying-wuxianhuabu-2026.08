@@ -921,7 +921,7 @@
             const actWithoutExtra = act.replace(inlineCue,'。').replace(/[：:]\s*。/gu,'。');
             if (/<\/?(?:Subject|Picture|Audio|Video|d)(?:\s|\d|>)|<[^>\n]{1,12}>\s*\(S\d+\)\s*says/iu.test(actWithoutExtra)) {
                 errors.push(`Shot ${i + 1} 的 action 禁止手写 <Subject>/(SN) says/<d> 标签，请仅通过 dialogue 数组交付台词`);
-            } else if (/(?:说|开口|问|答|喊|叫|念|嘀咕|补完最后一句|接了一句|says?)[：:]\s*(?:[^。！？\n]{2,}|$)|(?:说|问|答|喊|叫|念|嘀咕)[^。！？\n]{0,16}[“"「『][^”"」』]+[”"」』]/iu.test(actWithoutExtra)) {
+            } else if (/(?:说|开口|问|答|喊|叫|念|嘀咕|补完最后一句|接了一句|says?)[：:]\s*(?:[^。！？\n]{2,}|$)|(?:说|问|答|喊|叫|念|嘀咕)[^，,；;。！？\n]{0,16}[，,]?\s*[“"「『][^”"」』]+[”"」』]/iu.test(actWithoutExtra)) {
                 errors.push(`Shot ${i + 1} 的 action 中夹带或复述了台词（如「说：… / 开口：…」），请删除台词复述，已建卡角色台词只放进 dialogue 数组`);
             }
         });
@@ -1073,7 +1073,7 @@
         if (cursor === entries.length) shots.forEach((shot, i) => { shot.dialogue = rebuilt[i]; });
     }
 
-    function dialogueError(expected, actual) {
+    function dialogueError(expected, actual, strictDelivery = false) {
         const sequence = lines => lines.flatMap(line => Array.from(dialogueKey(line.text), char => ({
             id: line.characterId, char, off: Boolean(line.voiceover),
         })));
@@ -1081,7 +1081,7 @@
         for (let i = 0; i < Math.max(a.length, b.length); i++) {
             const reason = !a[i] ? '新增台词' : !b[i] ? '遗漏台词' :
                 a[i].id !== b[i].id ? '说话人不一致' : a[i].char !== b[i].char ? '台词文字或顺序不一致' :
-                a[i].off && !b[i].off ? '画外音标记不一致' : '';
+                (strictDelivery ? a[i].off !== b[i].off : a[i].off && !b[i].off) ? '画外音标记不一致' : '';
             if (reason) return '第 ' + (i+1) + ' 个有效字符' + reason + '，请按 requiredDialogue 原顺序逐字保留说话人和原句。';
         }
         return '';
@@ -1149,10 +1149,28 @@
             ([,speaker,direction,text])=>({speaker,direction:direction.slice(1,-1),text}));
     }
 
-    function sameInlineSpeech(before,after,compiled=false) {
+    function sameInlineSpeech(before,after,compiled=false,recutContext=null) {
         const lines=shots=>shots.flatMap(s=>inlineVoices(s.action));
         const original=lines(before), revised=lines(after);
         const off=cue=>cue.direction.match(/画面中或画外|画面中|画外/u)?.[0]==='画外';
+        if (recutContext) {
+            // Recutting can move a pause between shots. Compare each audible
+            // character with its owner, just as for the bound dialogue track.
+            const owner=label=>{
+                if (compiled || !recutContext.segment.dialogue?.some(line=>line.speaker===label)) return label;
+                const source=engine.core?.soundSource?.(label,'',recutContext.project);
+                return source?.fixed ? source.voice.split('（')[0] : label;
+            };
+            const track=cues=>cues.flatMap(cue=>{
+                const speaker=owner(cue.speaker);
+                const source=compiled && cue.direction.match(/画面中或画外|画面中|画外/u)?.[0];
+                return Array.from(dialogueKey(cue.text),char=>({speaker,char,source}));
+            });
+            const from=track(original), to=track(revised);
+            return from.length===to.length && from.every(({speaker,char,source},i)=>
+                speaker===to[i].speaker && char===to[i].char &&
+                (!source || source==='画面中或画外' || source===to[i].source));
+        }
         return original.length===revised.length && original.every((cue,i)=>
             cue.speaker===revised[i].speaker && cue.text===revised[i].text &&
             (!compiled || !off(cue) || off(revised[i])));
@@ -2252,7 +2270,7 @@
                 recut.some(s=>!s || typeof s.action!=='string' || !s.action.trim() ||
                     !Array.isArray(s.dialogue) || !Array.isArray(s.visibleCharacterIds) ||
                     /<\s*\/?(?:Subject|Picture|d)\b|\[Shot\s/iu.test(s.action))) throw new Error('本段重排缺少完整镜头或末帧');
-            if (!sameInlineSpeech(shots,recut)) throw new Error('镜头重排改变了行内人声');
+            if (!sameInlineSpeech(shots,recut,false,ctx)) throw new Error('镜头重排改变了行内人声');
             for (const shot of recut) {
                 if (shot.sceneId) checkedId(shot.sceneId,'scene');
                 for (const id of shot.visibleCharacterIds) checkedId(id,'character');
@@ -2285,14 +2303,14 @@
             throw new Error('审片改变了拍摄对象或地点');
         }
         if (revised.checks.some(note=>!result.checks?.includes(note))) throw new Error('修改引入新的连续性冲突');
-        const cues=b=>{
-            const perShot=b.shots.map(s=>s.dialogue.map(d=>[d.characterId,d.text,d.voiceover]));
-            return JSON.stringify(recut ? perShot.flat() : perShot);
-        };
-        if (cues(board)!==cues(revised.storyboard)) throw new Error('台词或声源变化');
+        const track=b=>b.shots.flatMap(s=>s.dialogue);
+        const cues=b=>JSON.stringify(b.shots.map(s=>s.dialogue.map(d=>[d.characterId,d.text,d.voiceover])));
+        if (recut ? dialogueError(track(board),track(revised.storyboard),true) : cues(board)!==cues(revised.storyboard)) {
+            throw new Error('台词或声源变化');
+        }
         // Validate the direction after source cues have been applied. An old
         // draft may still carry a generic label for an explicit voiceover.
-        if (!sameInlineSpeech(board.shots,revised.storyboard.shots,true)) throw new Error('台词或声源变化');
+        if (!sameInlineSpeech(board.shots,revised.storyboard.shots,true,recut ? ctx : null)) throw new Error('台词或声源变化');
         // A persisted draft can have pruned references. Compare against that draft,
         // not just the pre-composition input, when the review restores a reference.
         const ids=refs=>refs.filter(r=>!r.voiceOnlyInSegment).map(r=>r.id);
