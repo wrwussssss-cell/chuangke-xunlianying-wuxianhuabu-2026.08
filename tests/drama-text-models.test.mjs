@@ -40,9 +40,8 @@ test('Flash remains first, CLI is independent of image settings and Qwen A3B sta
     const h=setup();
     const data={...envData,providers:[qwen,ds,{id:'codex',protocol:'codex',image_models:[],chat_models:[actual,'gpt-image-2']}]};
     await h.load(data);
-    const named=JSON.stringify(['codex',actual]);
     for(const id of ['homePlanner','planner','autoPlannerSelect','videoPromptPlanner','autoVideoPromptPlanner']){
-        assert.deepEqual(h.dom(id).options.map(o=>o.value).filter(Boolean),[flash,local,cli,named]);
+        assert.deepEqual(h.dom(id).options.map(o=>o.value).filter(Boolean),[flash,local,cli]);
     }
     h.dom('homePlanner').value=cli;
     await h.load(data);
@@ -95,10 +94,12 @@ test('saved local Qwen choice does not become a cloud request on another compute
     assert.equal(h.requests.length,0);
 });
 test('custom CLI platform keeps the explicit model and refuses an ID reused by a non-CLI platform',async()=>{
-    const h=setup();
     const p={id:'my-local',protocol:'codex',chat_models:[actual]};
+    const selected=JSON.stringify([p.id,actual,'codex']);
+    const h=setup({planner:selected});
     await h.load({...envData,providers:[p,ds]});
-    const selected=h.dom('homePlanner').options.find(o=>o.textContent.endsWith(actual)).value;
+    assert.equal(h.dom('planner').value,selected);
+    assert.equal(h.dom('homePlanner').options.find(o=>o.textContent==='GPT CLI').value,JSON.stringify([p.id,'codex-default','codex']));
     await h.requestLLM('任务','原稿','',true,[],selected);
     assert.equal(h.requests[0].provider,p.id);
     assert.equal(h.requests[0].model,actual);

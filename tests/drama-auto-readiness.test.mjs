@@ -47,7 +47,7 @@ function fixture(segments,assets,opts={}){
             events.push((s.requestKey||s.task?'recover:':'video:')+s.id);
             if(!(opts.stale && (s.requestKey || s.task))) s.outputs.push({id:'ok',url:'/output/result.mp4'});s.requestKey=null;s.task=null;
         };
-        return {mergePlanningAssets,early:(script,known=[])=>earlyImageAssets(new Set(known),script).map(a=>a.id),
+        return {productionReviewSummary,mergePlanningAssets,early:(script,known=[])=>earlyImageAssets(new Set(known),script).map(a=>a.id),
             state:()=>project,run:(options={})=>runFullAuto(['episode'],3,{pauseBeforePrompts:false,...options})};
     })();`);
     return {...runInNewContext(use,context),events};
@@ -214,4 +214,26 @@ test('全部图已就绪时仍按同场先后完成过期回执补做',async()=>
     await h.run();
     assert.equal(h.state().autoProduction.status,'done',h.events.join(','));
     assert.deepEqual(h.events.filter(e=>e.startsWith('write:')),['write:1','write:2']);
+});
+
+test('仅提示词明确区分生成数、待复核段、精修结果与跨集备注，项目问题不算本次失败',async()=>{
+    const segments=[part('1','a',{prompt:'首稿',cameraReviewStatus:'retained'}),
+        part('2','a',{prompt:'通过',cameraReviewStatus:'reviewed'}),
+        part('3','a',{prompt:'补充',visualPlan:{missingLook:true},needsReview:true})];
+    const h=fixture(segments,[asset('a')]);
+    const {episodes}=h.state();
+    episodes[0].paceStatus='interrupted';
+    h.state().questions=['另一集的疑问','另一集的疑问'];
+    const result=h.productionReviewSummary(episodes,h.state().questions);
+    assert.deepEqual([result.reviewCount,result.paceCount,result.questionCount],[2,1,1]);
+    await h.run({promptsOnly:true});
+    const record=h.state().autoProduction;
+    assert.equal(record.status,'done',record.error);
+    assert.equal(record.reviewCount,2);
+    assert.match(record.detail,/2 段有待核对事项/);
+    assert.doesNotMatch(record.detail,/已就绪/);
+    assert.equal(h.events.some(e=>/^(start|video):/.test(e)),false);
+    assert.equal(Boolean(h.state().episodes[0].assetsConfirmed),false);
+    const clear=h.productionReviewSummary([{segments:[segments[1]],paceStatus:'accepted'}]);
+    assert.equal(clear.reviewNote,'');
 });

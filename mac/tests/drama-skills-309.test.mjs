@@ -985,7 +985,9 @@ test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ub
     }
     assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/哪怕只有一句，也不要让人物站着念/);
     assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('"blocking":"明确起始站位、机位轴线、姿态、视线和道具状态"'), 'Omt blocking must be AIFISHER verbatim 21-char definition');
-    assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('每段镜头数不少于时长除以 3 向上取整、不多于时长除以 2 向下取整'));
+    assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/每段镜头数不少于|只写有变化的部分/);
+    assert.match(R.CAMERA_PLAN,/只作节奏参考/);
+    assert.match(R.VIDEO_STORYBOARD_RUNTIME,/previous\.visualSequence/);
     assert.match(R.SEGMENTS_CONTRACT,/闪回仍是硬边界/);
     assert.match(R.SEGMENTS_CONTRACT,/假设、传闻和计划不据此新增画面/);
     assert.match(R.SEGMENTS_CONTRACT,/仪式段例外/);

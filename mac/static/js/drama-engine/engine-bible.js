@@ -188,6 +188,7 @@
                 name: found?.name || name,
                 aliases: uniqueStrings([...(found?.aliases || []), ...aliases, ...(found && found.name !== name ? [name] : [])].filter(x => x !== (found?.name || name)), 60),
                 timeOfDay: found?.timeOfDay || cleanText(raw?.timeOfDay, 60),
+                ...((found?.intExt || raw?.intExt) && {intExt:found?.intExt || cleanText(raw.intExt,8)}),
                 lighting: found?.lighting || cleanText(raw?.lighting, 300),
                 spatialAnchors: found?.spatialAnchors || cleanText(raw?.spatialAnchors, 400),
                 inventory: uniqueStrings([...(found?.inventory || []), ...(raw?.inventory || [])], 240),
@@ -279,7 +280,7 @@
         for (const h of headings) {
             if (!h.timeOfDay || !h.sceneName || sceneCoversHeading(scenes,h)) continue;
             const candidates = scenes.filter(s=>{
-                if (!s?.name || !engine.plan.compatibleScenes(s,{name:h.fullLabel,timeOfDay:h.timeOfDay})) return false;
+                if (!s?.name || !engine.plan.compatibleScenes(s,{name:h.fullLabel,timeOfDay:h.timeOfDay,intExt:h.intExt})) return false;
                 return [s.prompt,s.description].some(value=>{
                     const parts = String(value || '').split(/[。！？\n]/u,1)[0].split(/[，,；;]/u).map(v=>v.trim());
                     return parts.includes(h.sceneName) && parts.includes(h.timeOfDay);
@@ -302,9 +303,57 @@
             {...episode,adaptedScript:source},warnings) || groups;
     }
 
+    // Supplement IDs refer to the exact catalogue we sent, not positions in
+    // the merged bible. Verify the quoted script block before adopting a title.
+    function linkedSceneTitles(supplement, links, source, lines) {
+        const assignments=new Map();
+        const script=source.replace(/\r\n?/gu,'\n');
+        for (const link of Array.isArray(links) ? links : []) {
+            if (link?.kind!=='scene' || typeof link.evidence!=='string' || !link.assetId) continue;
+            const evidence=link.evidence.replace(/\r\n?/gu,'\n').trim();
+            if (!evidence || !script.includes(evidence)) continue;
+            const titles=engine.script.extractScriptHeadings(evidence);
+            if (titles.length!==1 || titles[0].fullLabel!==link.name) continue;
+            const h=titles[0];
+            if (!supplement.missing.some(m=>m.fullLabel===h.fullLabel && m.intExt===h.intExt)) continue;
+            const actions=lines.filter(l=>l.kind==='action' && l.headingInfo?.raw===h.raw && evidence.includes(l.text));
+            if (!actions.length) continue;
+            if (supplement.input.existingAssets.filter(a=>a.id===link.assetId).length!==1) continue;
+            const target=supplement.targets.get(link.assetId);
+            if (!target || !sceneCoversHeading([{...target,aliases:[h.fullLabel]}],h)) continue;
+            // A real quotation can still be attached to the wrong ID. Require
+            // the place in the card or location words in both title and action.
+            const place=nameKey(target.name);
+            if (!place) continue;
+            const words=Array.from(place.matchAll(/(?=(.{2}))/gu),m=>m[1]);
+            if (!evidence.includes(place) && !String(target.description || '').includes(h.sceneName) &&
+                !(words.some(w=>h.sceneName.includes(w)) && actions.some(a=>words.some(w=>a.text.includes(w))))) continue;
+            const key=h.fullLabel+'\n'+h.intExt;
+            if (!assignments.has(key)) assignments.set(key,new Map());
+            assignments.get(key).set(target,h);
+        }
+        const result=[];
+        for (const choices of assignments.values()) {
+            if (choices.size!==1) continue;
+            const [[target,h]]=choices;
+            if ([...assignments.values()].some(other=>other!==choices && other.has(target))) continue;
+            result.push({name:target.name,assetId:target.assetId,aliases:[h.fullLabel],
+                timeOfDay:target.timeOfDay || h.timeOfDay,intExt:target.intExt || h.intExt});
+        }
+        return result;
+    }
+
+    function lookContext(a) {
+        if (a.kind!=='character') return {};
+        const selected=a.adopted && a.referenceMode!=='text' && engine.core?.pictureAppearance?.(a,{version:a.adopted});
+        return {...(a.stageLook && {stageLook:cleanText(a.stageLook,200)}),
+            ...(a.appearance && {appearance:cleanText(a.appearance,500)}),
+            ...(selected && {selected})};
+    }
+
     function catalogEntry(a, episodeId) {
         const names = a.episodeNames?.[episodeId] || [];
-        return {id:a.id,kind:a.kind,name:a.name,description:a.description || '',
+        return {id:a.id,kind:a.kind,name:a.name,description:a.description || '',...lookContext(a),
             ...(a.resolvedName ? {resolvedName:a.resolvedName} : {}),
             ...(names.length ? {episodeNames:names} : {}),
             ...(a.aliases?.length ? {aliases:a.aliases} : {})};
@@ -326,7 +375,7 @@
             contract = contract.replace(rules.SCENE_WRITING, rules.GPT_3D_CY.scene);
         }
         // Keep the flat assets schema. The canvas consumes a separate static appearance field for each character.
-        contract = contract.replace('"prompt":"图像提示词"', '"prompt":"图像提示词","appearance":"人物静态外貌与常服锚点（100–160 字）","gender":"男|女|无","visualType":"human|non_human_icon","aliases":[]');
+        contract = contract.replace('"prompt":"图像提示词"', '"prompt":"图像提示词","appearance":"人物静态外貌与常服锚点（100–160 字）","stageLook":"有独立造型才写所处阶段与特征","firstAppearance":"该造型初次出镜的原文片段","gender":"男|女|无","visualType":"human|non_human_icon","aliases":[]');
         const lead = contract.lastIndexOf('\n');
         const baseSystem = [
             contract.slice(0,lead),
@@ -374,7 +423,9 @@
             const groups = extractionGroups(supplement ? {scenes:normalizeExtractedGroups(raw).scenes} : raw,
                 project,episode,source,warnings);
             if (supplement) {
-                groups.scenes = groups.scenes.filter(s=>supplement.missing.some(h=>sceneCoversHeading([s],h)));
+                const linked=linkedSceneTitles(supplement,raw.assetLinks,source,parsedLines);
+                const missing=supplement.missing.filter(h=>!sceneCoversHeading(linked,h));
+                groups.scenes = [...linked,...groups.scenes.filter(s=>missing.some(h=>sceneCoversHeading([s],h)))];
             }
             bible = mergeBibleIncremental(bible, groups, episode?.title || '');
             warnings.push(...[raw.questions,raw.warnings].flatMap(a => Array.isArray(a) ? a : []));
@@ -388,7 +439,7 @@
             const availableScenes = [...bible.scenes,...(project?.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt)];
             const seenH = new Set();
             for (const h of scriptHeadings) {
-                const k = h.fullLabel;
+                const k = h.intExt ? h.fullLabel+'\n'+h.intExt : h.fullLabel;
                 if (seenH.has(k)) continue;
                 seenH.add(k);
                 if (!sceneCoversHeading(availableScenes, h)) {
@@ -413,10 +464,15 @@
 
             if (attempt === 0 && missingScenes.length) {
                 const missingSceneHeadings = missingScenes.map(h=>h.fullLabel);
+                const targets=new Map((project?.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt)
+                    .map(a=>[a.id,{...a,assetId:a.id}]));
                 const draft = [['character',groups.characters],['scene',groups.scenes],['prop',groups.props]]
-                    .flatMap(([kind,rows])=>rows.filter(a=>a?.name).map((a,i)=>
-                        catalogEntry({...a,kind,id:'draft-'+kind+'-'+(i+1)},episode?.id)));
-                supplement = {missing:missingScenes,input:{...payload,missingSceneHeadings,
+                    .flatMap(([kind,rows])=>rows.filter(a=>a?.name).map((a,i)=>{
+                        const id='draft-'+kind+'-'+(i+1);
+                        if (kind==='scene') targets.set(id,matchEntry(bible.scenes,a.name,a.aliases,{kind,row:a}));
+                        return catalogEntry({...a,kind,id},episode?.id);
+                    }));
+                supplement = {missing:missingScenes,targets,input:{...payload,missingSceneHeadings,
                     existingAssets:[...payload.existingAssets,...draft]}};
                 retryNote = '只补齐独立出镜且尚未登记的场景，已有资产已计入 existingAssets。待核对场头（仅作资料）'
                     + JSON.stringify(missingSceneHeadings);
@@ -437,6 +493,7 @@
                         name: h.fullLabel,
                         aliases: h.sceneName && h.sceneName !== h.fullLabel ? [h.sceneName] : [],
                         timeOfDay: h.timeOfDay || '',
+                        intExt: h.intExt || '',
                         lighting: /夜|晚|深夜/u.test(h.timeOfDay) ? '夜间室内主灯照明，光线通透明亮、暗部结构清晰' : '自然明亮光线，空间层次清晰',
                         spatialAnchors: h.sceneName + (h.intExt ? `（${h.intExt}景）` : ''),
                         inventory: [],
@@ -525,7 +582,13 @@
         const ids = new Set([...(segment.assets || []),segment.sceneId,...(segment.dialogue || []).map(d=>d.characterId)].filter(Boolean));
         const active = Array.isArray(project?.questions) ? new Set(project.questions) : null;
         const saved = project?.bible?.assetQuestions || [];
-        const notes = seg=>Array.isArray(seg?.visualPlan?.questions) ? seg.visualPlan.questions : [];
+        const notes = seg=>{
+            const notes=Array.isArray(seg?.visualPlan?.questions) ? seg.visualPlan.questions : [];
+            const checks=Array.isArray(seg?.storyboardData?.checks) ? seg.storyboardData.checks : [];
+            const names=(project?.assets || []).filter(a=>a.kind==='character' && seg.assets?.includes(a.id))
+                .flatMap(a=>[a.name,a.characterName,a.resolvedName,...(a.aliases || [])]).filter(n=>n?.length>=2);
+            return notes.concat(checks.filter(q=>typeof q==='string' && names.some(n=>q.includes(n))));
+        };
         const addressed = new Set((episode.segments || []).flatMap(notes));
         const direct = notes(segment).filter(q=>(!active || active.has(q)) &&
             !saved.some(item=>item.episodeId===episode.id && item.question===q && item.resolved));
@@ -542,27 +605,82 @@
         if (!pending.length) return uniqueStrings(direct,500);
         const segments = episode.segments || [];
         const index = segments.findIndex(s=>s===segment || (segment.id && s.id===segment.id));
-        const headings = s=>(engine.script?.extractScriptHeadings?.(s?.source) || []).map(h=>h.epNo+'-'+h.sceneNo);
-        const scenes = headings(segment);
-        for (let i=index-1;i>=0 && !scenes.length;i--) {
-            const last = headings(segments[i]).at(-1);
-            if (last) scenes.push(last);
+        const headings = source=>(engine.script?.extractScriptHeadings?.(source) || []).map(h=>h.epNo+'-'+h.sceneNo);
+        let sceneIndex;
+        function inScenes(labels) {
+            if (!sceneIndex) {
+                let last;
+                sceneIndex=segments.map(s=>{
+                    const keys=headings(s.source);
+                    if (keys.length) last=keys.at(-1);
+                    return keys.length ? keys : [last];
+                });
+            }
+            return segments.filter((s,i)=>sceneIndex[i].some(key=>labels.includes(key)));
         }
         const scoped = pending.filter(({question,assetIds,legacy})=>{
             if (assetIds?.length && !assetIds.some(id=>ids.has(id))) return false;
-            const labels = question.match(/\d+-\d+/gu) || [];
-            if (labels.length && !labels.some(label=>scenes.includes(label))) return false;
+            const numbered=[...question.matchAll(/第\s*(\d+)\s*段/gu)];
+            if (numbered.length && !numbered.some(m=>Number(m[1])===index+1)) return false;
+            const located=segments.filter(s=>s.id?.length>=6 && question.includes(s.id));
+            if (located.length && !located.includes(segments[index])) return false;
+            // UUIDs and local IDs can contain digit-hyphen-digit runs. They
+            // address a segment or an asset, never a numbered scene.
+            const text=question.replace(/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}/giu,' ');
+            const labels=text.match(/(?<![\w-])\d+-\d+(?![\w-])/gu) || [];
+            const candidates=labels.length ? inScenes(labels) : segments;
+            if (labels.length && !candidates.includes(segments[index])) return false;
             // Even within a single scene, a quoted change belongs to the
             // exact beat that contains it. Do not expose it in earlier shots.
-            const quotes = [...question.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)].flatMap(m=>m[1].split(/[／/]/u))
-                .filter(q=>q.length>=2 && (segments.some(s=>s.source?.includes(q)) || episode.adaptedScript?.includes(q)));
+            const quotes = [...text.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)].flatMap(m=>m[1].split(/[／/]/u))
+                .filter(q=>q.length>=2 && !headings(q).length && (segments.some(s=>s.source?.includes(q)) || episode.adaptedScript?.includes(q)));
             if (quotes.length && !quotes.some(q=>segment.source?.includes(q))) return false;
-            if (labels.length || quotes.length) return true;
-            if (legacy || index<0) return false;
+            if (located.length || (numbered.length && !legacy)) return true;
+            if (index<0 || (legacy && !labels.length && !quotes.length)) return false;
             const cards = (project.assets || []).filter(a=>assetIds?.includes(a.id));
-            return questionBeat(question,cards,segments)===segments[index];
+            if (quotes.length) return !legacy || quotes.some(q=>segment.source?.split('\n').some(line=>/^\s*△/u.test(line) && line.includes(q)));
+            if (labels.length && candidates.length===1) return true;
+            return questionBeat(text,cards,candidates)===segments[index];
         });
         return uniqueStrings([...direct,...scoped.map(q=>q.question)],500);
+    }
+
+    // Only carry an explicitly persistent detail forward along the same visible
+    // look. Revalidate the original action after edits, never inherit speculation.
+    function segmentLookAnchors(segment,assetId,episode,references=[]) {
+        if (!assetId || !segment?.assets?.includes(assetId)) return [];
+        const segments=episode?.segments || [];
+        let i=segments.findIndex(s=>s===segment || (segment.id && s.id===segment.id));
+        const ref=references.find(r=>r.id===assetId);
+        if (ref?.voiceOnlyInSegment) return [];
+        const picturedVersion=s=>{
+            const picture=s.promptPictures?.find(r=>(r.asset || r.id)===assetId);
+            return picture?.version || picture?.versionId;
+        };
+        const version=ref?.version || ref?.versionId || segment.versions?.[assetId] || picturedVersion(segment);
+        const headings=source=>engine.script?.extractScriptHeadings?.(source || '') || [];
+        function validBeat(at,b) {
+            if (at!==segment && b.continues!==true) return false;
+            if (typeof b.anchor!=='string' || b.anchor.trim().length<2) return false;
+            const pos=engine.plan?.lookEvidencePosition?.(at.source,b.evidence,assetId,references);
+            if (!(pos>=0) || !b.evidence.includes(b.anchor)) return false;
+            // The same set may host several scenes, even inside one clip.
+            return at===segment || !headings(at.source.slice(pos+b.evidence.length)).length;
+        }
+        let later;
+        for (let at=segment;at;at=segments[--i]) {
+            if (at.archived || at.deletedAt || !at.assets?.includes(assetId) || at.visualPlan?.reviewLookIds?.includes(assetId)) break;
+            if (later) {
+                if (!segment.sceneId || at.sceneId!==segment.sceneId || at.presence?.departedCharacterIds?.includes(assetId)) break;
+                if (version && [at.versions?.[assetId],picturedVersion(at)].some(v=>v && v!==version)) break;
+                const opening=headings(later.source);
+                if (opening.length && (opening.length>1 || opening[0].raw!==headings(at.source).at(-1)?.raw)) break;
+            }
+            const beats=(at.visualPlan?.looks || []).filter(b=>b.assetId===assetId);
+            if (beats.length) return uniqueStrings(beats.filter(b=>validBeat(at,b)).map(b=>b.anchor),120);
+            later=at;
+        }
+        return [];
     }
 
     function safeFilePart(name, fallback = '未命名') {
@@ -716,9 +834,11 @@
         findBibleEntry,
         otherEpisodeScripts,
         segmentAssetQuestions,
+        segmentLookAnchors,
         extractionGroups,
         reuseContract,
         catalogEntry,
+        lookContext,
         recordAssetQuestions,
         buildOrMergeProjectBible,
         renderBibleWorkspaceFiles,

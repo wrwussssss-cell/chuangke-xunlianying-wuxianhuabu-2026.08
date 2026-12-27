@@ -11,7 +11,7 @@ const studioMode = location.hash === '#segments' ? 'segments' : 'script';
 let prefix = '', project = null, stage = studioMode, activeAsset = '', activeEpisode = '', activeSegment = '', busy = false;
 const assetImageStates = new Map();
 let workflowList = [], workflowDetail = null, config = {}, libraryImages = null, configRequest = 0, providerList = [];
-let cliTextChoices = new Map(), cliTextSupported = false;
+let cliTextChoices = new Set(), cliTextSupported = false;
 const nonVisionPlanners = new Set();
 let lastVisionPlanner = '';
 const activeLLMControllers = new Set();
@@ -1093,16 +1093,32 @@ function isQwenA3B(model){
 function preserveTextChoice(val){
     return isCliTextPlanner(val) || isQwenA3B(parsePlannerValue(val).model);
 }
+// Keep the full CLI model set for validating saved routes, but show only one
+// entry per picker. A project's script and video prompts can pin different models.
+function withCliTextChoice(options,saved = ''){
+    const result = options.filter(o=>!isCliTextPlanner(o.value));
+    const preferred = JSON.stringify(['codex','codex-default']);
+    const fallback = cliTextChoices.has(preferred) ? preferred : cliTextChoices.values().next().value;
+    const id = isCliTextPlanner(saved) ? saved : fallback;
+    if(!id) return result;
+    const {model} = parsePlannerValue(id);
+    const available = cliTextChoices.has(id);
+    const label = model === 'codex-default' ? 'GPT CLI' : 'GPT CLI · '+model;
+    const opt = choice(label+(available ? '' : '（不可用）'),id);
+    if(!available) opt.dataset.unavailableModel = '1';
+    result.push(opt);
+    return result;
+}
 function showSavedTextChoices(item){
     const select = $('planner');
-    for(const o of [...select.options]) if(o.dataset?.unavailableModel) o.remove();
+    const options = [...select.options].filter(o=>!o.dataset?.unavailableModel);
     for(const val of new Set([item.planner,item.videoPromptPlanner])){
-        if(!preserveTextChoice(val) || [...select.options].some(o=>o.value === val)) continue;
-        const model = parsePlannerValue(val).model;
-        const opt = choice((isCliTextPlanner(val) ? 'GPT CLI · ' : '')+(model==='codex-default' ? '本机默认' : model)+'（不可用）',val);
+        if(isCliTextPlanner(val) || !preserveTextChoice(val) || options.some(o=>o.value === val)) continue;
+        const opt = choice(parsePlannerValue(val).model+'（不可用）',val);
         opt.dataset.unavailableModel = '1';
-        select.add(opt);
+        options.push(opt);
     }
+    select.replaceChildren(...withCliTextChoice(options,item.planner));
 }
 function isPlannerAvailable(plannerValue){
     if(!plannerValue || typeof plannerValue !== 'string') return false;
@@ -1150,13 +1166,14 @@ function syncVideoPromptPlannerUI(){
     const followText = '跟随文字模型（当前：'+baseLabel+'）';
     const rawOptions = $('planner')?.options ? [...$('planner').options].filter(o=>o.value) : [];
     const targetVideoPlanner = project?.videoPromptPlanner || '';
-    const validVideoPlanner = targetVideoPlanner && rawOptions.some(o=>o.value === targetVideoPlanner) ? targetVideoPlanner : '';
+    const videoOptions = withCliTextChoice(rawOptions,targetVideoPlanner);
+    const validVideoPlanner = targetVideoPlanner && videoOptions.some(o=>o.value === targetVideoPlanner) ? targetVideoPlanner : '';
     for(const id of ['videoPromptPlanner','autoVideoPromptPlanner']){
         const el = $(id);
         if(!el || typeof el.replaceChildren !== 'function') continue;
         el.replaceChildren(
             choice(followText,''),
-            ...rawOptions.map(o=>choice(o.textContent,o.value))
+            ...videoOptions.map(o=>choice(o.textContent,o.value))
         );
         el.value = validVideoPlanner;
     }
@@ -1171,6 +1188,9 @@ function syncVideoPromptPlannerUI(){
 }
 function setProjectPlanner(nextVal,{silent = false} = {}){
     const val = nextVal || '';
+    if(isCliTextPlanner(project?.planner) && val !== project.planner){
+        showSavedTextChoices({...project,planner:val});
+    }
     if($('planner')) $('planner').value = val;
     if($('autoPlannerSelect')) $('autoPlannerSelect').value = val;
     if(project && project.planner !== val){
@@ -1200,17 +1220,16 @@ function useStudioProviders(data){
     // Text does not need an image helper or a saved API platform. Keep virtual
     // CLI choices separate from the writable platform list and image routes.
     cliTextSupported = typeof data.drama_codex_available === 'boolean';
-    cliTextChoices = new Map();
+    cliTextChoices = new Set();
     if(data.drama_codex_available !== true) return;
     const configured = data.providers.filter(p=>p.protocol === 'codex');
     const targets = configured.length ? configured.filter(isGptCliProvider) : [{id:'codex'}];
     for(const p of targets){
-        const title = targets.length > 1 ? 'GPT CLI · '+(p.name || p.id) : 'GPT CLI';
         const models = new Set(['codex-default',...(data.drama_codex_models || []),...(p.chat_models || [])]);
         for(const model of models){
             if(typeof model!=='string' || !model.trim() || /^(?:gpt-image|\$imagegen)/i.test(model)) continue;
             const id = JSON.stringify(p.id==='codex' ? [p.id,model] : [p.id,model,'codex']);
-            cliTextChoices.set(id,title+' · '+(model==='codex-default' ? '本机默认' : model));
+            cliTextChoices.add(id);
         }
     }
 }
@@ -1228,8 +1247,7 @@ async function loadModels(){
             }));
         const dsFlashOnly = allOptions.filter(item => item.providerId === 'deepseek' && /^deepseek-flash$/iu.test(item.model));
         const qwen = allOptions.filter(item=>isQwenA3B(item.model));
-        const options = (dsFlashOnly.length ? [...dsFlashOnly,...qwen] : allOptions).map(item => item.option);
-        for(const [id,label] of cliTextChoices) options.push(choice(label,id));
+        const options = withCliTextChoice((dsFlashOnly.length ? [...dsFlashOnly,...qwen] : allOptions).map(item => item.option));
         const homePlanner = $('homePlanner');
         const selected = homePlanner.value;
         homePlanner.replaceChildren(...(options.length
@@ -2388,7 +2406,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
                 const nextEpisodes = project.episodes.map((ep,i)=>i === epIdx ? {
                     ...ep,originalSource:adapted.originalSource,adaptedScript:adapted.script,
                     adaptationDraft:undefined,initialScript:adapted.initialScript,adaptedVoiceovers:adapted.adaptedVoiceovers,
-                    paced:Boolean(adapted.paced),
+                    paced:Boolean(adapted.paced),paceStatus:adapted.paceStatus,paceIssue:adapted.paceIssue,
                     adaptedSourceHash:adapted.hash,droppedText:adapted.droppedText,
                     synopsis:ep.synopsis || adapted.summary || '',partsTotal:1,partsDone:0,
                 } : ep);
@@ -3999,7 +4017,7 @@ async function uploadAsset(file){
 }
 function withoutContinuity(segment){
     return segment.endState || segment.storyboardData || segment.cameraHandoff || segment.cameraReviewPending
-        ? {...segment,endState:'',storyboardData:null,cameraHandoff:undefined,cameraReviewPending:undefined} : segment;
+        ? {...segment,endState:'',storyboardData:null,cameraHandoff:undefined,cameraReviewPending:undefined,cameraReviewStatus:undefined,needsReview:false} : segment;
 }
 function withSegment(revised,episodeId = activeEpisode,compiled = false){
     commit({...project,episodes:project.episodes.map(episode => episode.id === episodeId
@@ -4630,8 +4648,8 @@ function renderSegments(){
     set('continuity',[seg.start && '起始 · '+seg.start,seg.end && '末帧 · '+seg.end,
         ...(seg.ambient || []).map(item=>'场景陈设 · '+item.name+'：'+item.description)].filter(Boolean).join('\n'));
     const changed = promptChanged(seg);
-    set('promptState',changed ? '内容已改，待重写' : seg.cameraReviewPending ? '初稿已保存，待导演核对' : seg.prompt ? '已保存' : '待编排');
-    $('promptState').classList.toggle('changed',changed);
+    set('promptState',changed ? '内容已改，待重写' : seg.cameraReviewPending ? '初稿已保存，待导演核对' : seg.prompt ? (seg.needsReview ? '已保存，待核对' : '已保存') : '待编排');
+    $('promptState').classList.toggle('changed',changed || Boolean(seg.needsReview));
     const checks = !changed && seg.prompt && Array.isArray(seg.storyboardData?.checks) ? seg.storyboardData.checks : [];
     $('promptChecks').hidden = !checks.length;
     set('promptChecksTitle','本段有 '+checks.length+' 项需核对');
@@ -4858,6 +4876,8 @@ function saveComposedPrompt(input,composed){
     } : undefined;
     withSegment({...updated,prompt:composed.prompt,endState:composed.endState ?? composed.storyboard?.endState ?? '',
         cameraReviewPending,cameraHandoff:undefined,
+        cameraReviewStatus:cameraReviewPending ? 'pending' : composed.cameraReviewStatus,
+        needsReview:Boolean(checks.length || cameraReviewPending || current.visualPlan?.missingLook),
         storyboardData:board && checks.length ? {...board,checks} : board || null,promptStyle:project.style,promptPictures:pictures,promptBindingVersion:1,
         promptDialogueOverride:false,promptBasis:segmentBasis(updated),promptReferenceReview:referenceReviewKey(pictures),
         promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},input.episode.id,true);
@@ -7663,7 +7683,7 @@ function canChangeBoundary(segment){
 }
 function rewriteSegmentStructure(segment,revised){
     return {...segment,...revised,blocking:directorPath(revised.source,revised.blocking || segment.blocking),
-        directorNarration:undefined,presence:undefined,visualPlan:undefined,plannedBeats:undefined,cameraReviewPending:undefined,cameraHandoff:undefined,
+        directorNarration:undefined,presence:undefined,visualPlan:undefined,plannedBeats:undefined,cameraReviewPending:undefined,cameraHandoff:undefined,cameraReviewStatus:undefined,needsReview:false,
         prompt:'',promptPictures:undefined,promptReferenceReview:undefined,promptPhoneBasis:undefined,promptBasis:'',
         promptDialogueOverride:false,legacyPromptChanged:false,storyboard:null,storyboardGeneration:undefined,storyboardData:null,endState:'',lastError:''};
 }
@@ -7978,7 +7998,7 @@ function renderFullAutoStatus(){
     const titles = {running:pauseBatch ? '全自动将在当前步骤后暂停' : '全自动正在运行',
         paused:record?.status === 'running' ? '全自动已中断，可继续' : '全自动已暂停',
         failed:record?.failures?.length ? '本次运行结束，'+record.failures.length+' 项待处理' : '全自动已中断，等待处理',
-        done:'上次全自动已完成'};
+        done:record?.reviewCount || record?.paceCount ? '上次生成结束，有待核对事项' : '上次全自动已完成'};
     set('autoProductionTitle',outdated ? '分集已更新，请重新选择要制作的集' : titles[state] || '');
     const ids = fullAutoEpisodeIds(record);
     const scope = ids.length && (state === 'done' || ids.length > 1) ? autoScopeLabel(ids)+' · ' : '';
@@ -8340,6 +8360,18 @@ function autoEpisodeFinished(ep,promptsOnly){
     if(promptsOnly) return !ep.segments.some(promptWorkPending) && !episodeBoundAssets(ep).some(needsAutoAssetPrompt);
     return assetsApproved(ep) && !confirmedImageQueue(ep).length && !ep.segments.some(fullAutoNeedsVideo);
 }
+function productionReviewSummary(episodes,questions=[]){
+    const reviewCount = episodes.reduce((sum,ep)=>sum+ep.segments.filter(seg=>seg.needsReview ||
+        seg.storyboardData?.checks?.length || seg.visualPlan?.missingLook ||
+        ['retained','missing','unplanned','pending'].includes(seg.cameraReviewStatus)).length,0);
+    const paceCount = episodes.filter(ep=>ep.paceStatus === 'interrupted' || ep.paceStatus === 'retained').length;
+    // Project notes are historical and may cover other episodes. Never count them as failed tasks.
+    const questionCount = new Set((questions || []).filter(q=>typeof q==='string' && q.trim())).size;
+    const reviewNote = (reviewCount ? ' · '+reviewCount+' 段有待核对事项' : '') +
+        (paceCount ? ' · '+paceCount+' 集节奏精修未采用，已保留初稿' : '') +
+        (questionCount ? ' · 全项目核对记录 '+questionCount+' 条（见剧本页）' : '');
+    return {reviewCount,paceCount,questionCount,reviewNote};
+}
 async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
     const previous = fullAutoPending() ? project.autoProduction : null;
     const savedIds = fullAutoEpisodeIds(previous);
@@ -8643,12 +8675,13 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                 save('failed',failures[0]);
             } else {
                 const count = completed.reduce((total,episode)=>total+episode.segments.length,0);
+                const {reviewCount,paceCount,questionCount,reviewNote} = productionReviewSummary(completed,project.questions);
                 const doneCopy = promptsOnly
-                    ? completed.length+' 集 · '+count+' 段全部提示词已就绪（未出图和视频）'
+                    ? completed.length+' 集 · '+count+(reviewNote ? ' 段提示词已生成' : ' 段全部提示词已就绪')+'（未出图和视频）'
                     : completed.length+' 集 · '+count+' 段视频可交付';
                 addAutoLog(activity,promptsOnly ? completed.length+' 集 · '+count+' 段资产与视频提示词已生成' : completed.length+' 集 · '+count+' 段成片已就绪');
                 const remaining = deferredEpisodeIds.length ? ' · 原选范围另有'+autoScopeLabel(deferredEpisodeIds)+'待制作' : '';
-                save('done',context(doneCopy+remaining));
+                save('done',{...context(doneCopy+reviewNote+remaining),reviewCount,paceCount,questionCount});
             }
         }
     } catch(error){
@@ -8967,7 +9000,7 @@ function renderAutoRun(record){
         detail.dataset.episode = episode.id;
         detail.open = expanded.has(episode.id);
         const title = node('summary',episodeLabel(episode,project.episodes.indexOf(episode)));
-        title.append(node('small',issues.length ? issues.length+' 项待处理' : total ? videos+'/'+total+' 段成片' : '待拆段'));
+        title.append(node('small',issues.length ? issues.length+' 项待处理' : total ? record.promptsOnly ? prompts+'/'+total+' 段提示词' : videos+'/'+total+' 段成片' : '待拆段'));
         detail.append(title,node('p','参考素材 '+ready+'/'+assets+' · 提示词 '+prompts+'/'+total+' · 视频 '+videos+'/'+total,'auto-episode-detail'));
         const stages = node('ol',null,'auto-stages');
         for(const [key,label,done] of phases){
@@ -8985,7 +9018,7 @@ function renderAutoRun(record){
         return card;
     }));
     const completed = stats.filter(item=>item.total && (record.promptsOnly ? item.prompts : item.videos) === item.total).length;
-    set('autoScopeProgress',stats.length ? (record.promptsOnly ? '提示词已就绪 ' : '成片已就绪 ')+completed+'/'+stats.length+' 集' : '全剧 · 等待分集');
+    set('autoScopeProgress',stats.length ? (record.promptsOnly ? '提示词已生成 ' : '成片已就绪 ')+completed+'/'+stats.length+' 集' : '全剧 · 等待分集');
     $('autoDialogDelivery').hidden = autoWorking || (!clips && !project.assets.some(savedImagePrompt) &&
         !project.episodes.some(ep=>ep.segments.some(segment=>segment.prompt?.trim())));
     $('autoDialogDelivery').textContent = '交付';
@@ -8997,7 +9030,7 @@ function renderFullAutoDialog(){
     const pending = fullAutoPending(record);
     const monitoring = pending || !autoSetup && record?.status === 'done' && !fullAutoScopeOutdated(record);
     const heading = !monitoring ? '全自动制作' : autoWorking ? pauseBatch ? '全自动 · 暂停中' : '全自动 · 运行中' :
-        ({done:'全自动 · 已完成',failed:'全自动 · 待处理',paused:'全自动 · 已暂停',running:'全自动 · 可继续'})[record.status];
+        ({done:record.reviewCount || record.paceCount ? '全自动 · 已生成，待核对' : '全自动 · 已完成',failed:'全自动 · 待处理',paused:'全自动 · 已暂停',running:'全自动 · 可继续'})[record.status];
     set('fullAutoHeading',heading);
     set('autoDialogStatus',monitoring ? (autoWorking && !pauseBatch && !autoRetries.size ?
         '收起后继续运行，可在页面自由浏览已生成的图片、提示词与播放视频；发现异常可随时暂停，修改后再从暂停处继续。' : fullAutoSummary()) : fullAutoScopeOutdated() ?
@@ -9616,7 +9649,7 @@ function addPromptDelivery(body,episodes,picked,scope){
 }
 
 function openDelivery(episodeIds = null){
-    const body = openSegmentActions(episodeIds ? '全自动 · 交付' : '段落交付');
+    const body = openSegmentActions(episodeIds ? '全自动 · 交付' : '视频项目交付');
     const selected = deliverySegments(false,episodeIds);
     const all = episodeIds ? selected : deliverySegments(true);
     const episodes = episodeIds ? fullAutoEpisodes(episodeIds) : project.episodes;
@@ -10659,7 +10692,6 @@ function wire(){
         } catch(error){ set('configStatus','恢复默认预设失败：'+error.message); }
     });
     $('saveConfig').addEventListener('click',async()=>{ try { await saveConfig(); } catch(error){ set('configStatus',error.message); } });
-    $('openVideos').addEventListener('click',()=>window.open('/static/video-library.html','_blank','noopener'));
     window.addEventListener('message', event=>{
         if(event.origin !== location.origin || event.source !== window.parent || !project) return;
         if(event.data?.type === 'providers-changed') loadModels();

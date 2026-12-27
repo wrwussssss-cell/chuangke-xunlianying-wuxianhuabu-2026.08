@@ -536,6 +536,7 @@ test('错段方案降级并留提示；镜号、声音或字段异常均整段�
         assert.match(result.prompt,/小晴抬眼/);
         assert.doesNotMatch(result.prompt,/朝窗外望去|走吧/);
         assert.match(result.questions.join(''),expected);
+        assert.equal(result.cameraReviewStatus,kind==='wrong-plan'?'unplanned':'retained');
     }
 });
 
@@ -786,7 +787,8 @@ test('重排按首稿实际镜数范围复核一次，更新收尾后不再沿�
         if(system===R.CAMERA_REVIEW){
             const row=data.segments[0];
             assert.equal(row.capacity.shotRange.max,4);
-            assert.equal(row.proposal.overShotLimit,true);
+            assert.equal(row.proposal.overShotLimit,undefined);
+            assert.equal(row.capacity.shotRange.advisory,true);
             assert.ok(row.capacity.performanceSeconds>0);
             if(!attempts++)return {segments:[{id:'now',recut:Array(5).fill(shot('转身'))}]};
             assert.equal(row.storyboard.shots.length,3);
@@ -829,5 +831,100 @@ test('整段重排与只更新交接时，末帧和物件都经过相同校验',
         assert.match(r.prompt,/左手拿表/u);
         assert.match(r.questions.join(''),/末镜持物手/u);
         assert.equal(r.storyboard.handoff,undefined);
+    }
+});
+
+test('批处理里新增或改过的段落按当前原文和时长单独规划，落稿后都有明确复核结果',async()=>{
+    for (const mismatch of ['id','source','seconds']){
+        const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
+        const planned=[],reviewed=[],composed=[];
+        const ctx=setup(async(system,input)=>{
+            const data=userDoc(input);
+            if (system===R.CAMERA_PLAN) {
+                planned.push(...data.segments);
+                return {segments:[{id:'now',plan:['推门。']}]};
+            }
+            if (system===R.CAMERA_REVIEW){
+                reviewed.push(...data.segments);
+                return {segments:[{id:'now',changes:[]}]};
+            }
+            composed.push(...data.cameraPlan);
+            return wrap(board(...['钥匙转动','门把压下','小晴推门','阿宁转身','小晴停步'].map(x=>shot(x))));
+        },[]);
+        ctx.segment.source='△小晴推门，阿宁转身，小晴停步。';
+        ctx.segment.seconds=7;
+        const snapshot={...ctx.segment,[mismatch]:mismatch==='seconds'?15:'old'};
+        const batch=vp.createCameraBatch({...ctx,segments:[snapshot]});
+        const draft=await vp.composeSegmentVideoPrompt({...ctx,cameraBatch:batch,cameraDirection:true});
+        assert.equal(draft.cameraPending,true);
+        let saved;
+        batch.record(ctx.segment.id,draft,r=>{saved=r;});
+        await batch.flush();
+        assert.equal(planned.length,1);
+        assert.equal(planned[0].sourceText,ctx.segment.source);
+        assert.equal(planned[0].capacity.seconds,7);
+        assert.equal(planned[0].capacity.shotRange.advisory,true);
+        assert.equal(composed.length,1);
+        assert.equal(composed[0].id,'now');
+        assert.equal(reviewed.length,1);
+        assert.equal(reviewed[0].storyboard.shots.length,5);
+        assert.equal(saved.cameraPending,false);
+        assert.equal(saved.cameraReviewStatus,'reviewed');
+        assert.equal(saved.storyboard.shots.length,5);
+    }
+});
+
+test('同景连续段复核沿用实际场头，时段分歧可见，换景与多场不强行套用',async()=>{
+    for (const mode of ['same','different','multiple','synonym']){
+        const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
+        const seen=[];
+        const ctx=setup(async(system,msg)=>{
+            const d=userDoc(msg);
+            if (system===R.CAMERA_PLAN || system===R.CAMERA_REVIEW){
+                seen.push(d.segments[0].scriptHeading);
+                if (system===R.CAMERA_PLAN) return {segments:[{id:'now',plan:['看画']}]};
+                return {segments:[{id:'now',changes:[],handoff:{time:mode==='synonym'?'午后':'清晨'}}]};
+            }
+            seen.push(d.direction.now.scriptHeading);
+            return wrap(board(shot('阿宁抬头看画')));
+        },[]);
+        ctx.episode.segments[0]={id:'prev',sceneId:mode==='different'?'else':'room',source:'1-2、展厅 下午 内\n△两个人走进来。'};
+        ctx.segment.source=(mode==='multiple'?'1-3、办公室 上午 内\n△她起身。\n1-4、展厅 下午 内\n':'')+'△阿宁抬头看画。';
+        const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        const expected=['different','multiple'].includes(mode)?undefined:'1-2、展厅 下午 内';
+        assert.deepEqual(seen,[expected,expected,expected]);
+        assert.equal(result.questions.some(q=>q.includes('交接时段')),mode==='same');
+        assert.equal(result.cameraReviewStatus,'reviewed');
+    }
+});
+
+test('唯一引语和相邻动作跨镜倒序时请导演核对，同镜、改正、弱证据、回忆不作误判',async()=>{
+    const act='船长解开系在岸上的缆绳',speech='启航！';
+    const original='“'+speech+'”'+act+'。';
+    for(const mode of ['reverse','same','normal','repeated','flashback','fixed','no-source']){
+        const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
+        const visibleCharacterIds=['lead','friend'];
+        const history=[],talk={...shot('小晴开口',[line('lead',speech)]),visibleCharacterIds},action={...shot(act),visibleCharacterIds};
+        const ctx=setup(async(system,input)=>{
+            const data=userDoc(input);
+            if(system===R.CAMERA_PLAN){
+                history.push(data.segments[0]);
+                return {segments:[{id:'now',plan:['回应','动身']}]};
+            }
+            if(system===R.CAMERA_REVIEW){
+                history.push(data.segments[0]);
+                return {segments:[{id:'now',changes:[],...(mode==='fixed' && {recut:[talk,action],endState:'小晴停下。'})}]};
+            }
+            history.push(data.direction.now);
+            return wrap(board(...(mode==='same'?[{...action,dialogue:talk.dialogue}]:mode==='normal'?[talk,action]:[action,talk])));
+        },[{speaker:'小晴',text:speech}]);
+        ctx.segment.source='小晴：'+speech+'\n△'+(mode==='flashback'?'闪回：':'')+act+'。';
+        ctx.episode.originalSource=mode==='no-source'?'':original+(mode==='repeated'?'“'+speech+'”':'');
+        const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        const applicable=mode==='reverse' || mode==='fixed';
+        assert.equal(history.length,3,mode);
+        assert.equal(history[2].checks.some(s=>s.includes('跨镜声画顺序')),applicable,mode);
+        assert.equal(result.questions.some(s=>s.includes('跨镜声画顺序')),mode==='reverse',mode+JSON.stringify(result.questions));
+        assert.equal(result.cameraReviewStatus,'reviewed',mode);
     }
 });

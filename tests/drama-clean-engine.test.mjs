@@ -325,11 +325,13 @@ test('3D 漫剧路由 04A/04C + 情绪特写表演档（paceMode=performance）�
         },
     });
 
-    // 10 秒段超 5 镜触发自动重试，压缩到 3 镜通过（纯 AIFISHER 5–15 秒动态镜数预算）
+    // 七个不同视点有独立用途，10 秒也不应为了公式重写。
+    const moments=['全景，陆小满立在窗边','侧拍，陆小满抬眼','主观，镜框泛光','近景，陆小满眨眼',
+        '俯拍，手指收紧','正面特写，嘴角微颤','远景，陆小满低头停住'];
     const segDlg = planned.segments[0].dialogue?.[0];
     const shots = count => Array.from({ length: count }, (_, idx) => ({
         sceneId: '殡仪馆告别厅 日 内',
-        action: '近景，稳定机位正对陆小满，她指尖微收。音效：布料轻响。',
+        action: moments[idx]+'。音效：布料轻响。',
         dialogue: idx === 0 && segDlg ? [{ characterId: segDlg.speaker, text: segDlg.text, voiceover: Boolean(segDlg.voiceover) }] : [],
     }));
     let calls = 0;
@@ -339,18 +341,15 @@ test('3D 漫剧路由 04A/04C + 情绪特写表演档（paceMode=performance）�
         references: [{ id: project.assets.find(a => a.kind === 'scene').id, subject: 1, kind: '场景', name: '殡仪馆告别厅 日 内' }],
         project,
         llm: async (_, user) => {
-            if (++calls === 1) {
-                return { blocking: '白天告别厅内，日光从高窗洒入，陆小满立于大厅中央左侧。', shots: shots(7), endState: '陆小满低头停住。' };
-            }
-            assert.match(user, /上限 5 镜/u);
-            return { blocking: '白天告别厅内，日光从高窗洒入，陆小满立于大厅中央左侧。', shots: shots(3), endState: '陆小满低头停住。' };
+            calls++;
+            return { blocking: '白天告别厅内，日光从高窗洒入，陆小满立于大厅中央左侧。', shots: shots(7), endState: '陆小满低头停住。' };
         },
     });
-    assert.equal(calls, 2);
-    assert.equal((res.body.match(/^\[Shot /gmu) || []).length, 3);
+    assert.equal(calls, 1);
+    assert.equal((res.body.match(/^\[Shot /gmu) || []).length, 7);
 });
 
-test('常规对话档 12 秒超 6 镜重试，收拢到 4 镜通过', async () => {
+test('12 秒内重复同一无声画面 8 次需修正，保留普通节奏参考', async () => {
     const engine = loadCleanEngine();
     const segment = { id: 'p1', title: '出门前', seconds: 12, paceMode: 'dialogue', source: '林青拿起信，走到门边。', dialogue: [] };
     const episode = { title: '第一集', segments: [segment] };

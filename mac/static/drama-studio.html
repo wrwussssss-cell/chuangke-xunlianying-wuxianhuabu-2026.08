@@ -185,7 +185,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 .project-context{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:16px}
 .project-identity{display:flex;align-items:center;gap:10px;min-width:0}
 .project-identity h2{font-size:18px;line-height:1.3}
-.project-identity button,#projectTools button{font-size:12px;white-space:nowrap}
+.project-identity button,#projectTools button,#openDelivery{font-size:12px;white-space:nowrap}
 .stage-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;justify-self:start;min-width:0}
 .stage-nav .stage{display:grid;gap:1px;text-align:left;padding:6px 12px;border-color:transparent;background:transparent}
 .stage-nav .stage small{margin-left:0;font-size:11px;font-weight:400}
@@ -321,7 +321,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 </head>
 <body>
 <main>
-<header id="studioHomeHeader" class="bar"><div><h1>剧本短剧制作</h1><p class="muted">从原稿、参考资产到可生成视频的段落。</p></div><div id="studioTools" class="actions"><button id="configure" type="button">生成线路</button><button id="openVideos" type="button">打开视频归档</button></div></header>
+<header id="studioHomeHeader" class="bar"><div><h1>剧本短剧制作</h1><p class="muted">从原稿、参考资产到可生成视频的段落。</p></div><div id="studioTools" class="actions"><button id="configure" type="button">生成线路</button></div></header>
 <section id="projectHome" class="stack" aria-label="剧本项目库" hidden>
 <form id="quickProject" class="panel stack project-composer">
     <div class="bar"><h2>新建剧本项目</h2><div class="actions"><button id="homeImport" type="button">导入原稿</button><button class="primary" type="submit">创建项目</button></div></div>
@@ -351,7 +351,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <header class="project-context">
   <div class="project-identity"><button id="backToProjects" type="button">← 项目库</button><div><h2 id="activeProjectTitle">剧本项目</h2><small id="activeProjectMeta"></small></div></div>
   <nav class="stage-nav" aria-label="制作阶段"><button id="tab-script" class="stage" type="button" aria-selected="true"><strong>1 · 剧本</strong><small id="scriptPhase"></small></button><button id="tab-assets" class="stage" type="button" aria-selected="false"><strong>2 · 资产</strong><small id="assetPhase"></small></button><button id="tab-segments" class="stage" type="button" aria-selected="false"><strong>3 · 段落</strong><small id="segmentPhase"></small></button></nav>
-  <div class="actions"><button id="openFullAuto" class="primary" type="button">全自动</button><div id="projectTools"></div></div>
+  <div class="actions"><button id="openFullAuto" class="primary" type="button">全自动</button><div id="projectTools"></div><button id="openDelivery" type="button">视频项目交付</button></div>
 </header>
 <small id="projectSyncStatus" class="muted" role="status" hidden></small>
 <div id="autoProductionBar" class="bar gate" hidden><div id="autoProductionStatus" role="status" aria-atomic="true"><strong id="autoProductionTitle"></strong><p id="autoProductionDetail" hidden></p><small id="autoProductionError" hidden></small><small id="autoReadOnlyNotice" style="display:block;color:#ff7b7b;margin-top:4px;font-weight:500" hidden></small></div><div class="actions"><button id="viewFullAutoProgress" type="button">查看进度</button><button id="pauseFullAuto" type="button" hidden>当前步骤后暂停</button><button id="resumeFullAuto" class="primary" type="button" hidden>从暂停处继续</button><button id="resumeOnlyEpisode" type="button" title="保留已有进度，只做完暂停所在的这一集" hidden>仅继续本集</button><button id="inspectFullAuto" type="button" hidden>查看中断位置</button></div></div>
@@ -449,7 +449,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     <div class="actions"><div id="segmentEpisodeSelect"></div><div id="segmentFilters" class="actions" aria-label="按段落状态筛选"></div></div>
     <div class="actions"><div class="view-switch actions"><button id="stripView" type="button" aria-pressed="true">逐段</button><button id="wallView" type="button" aria-pressed="false">镜头墙</button></div><button id="clearSelection" type="button" hidden>清除勾选</button><button id="removedSegments" type="button" hidden>已删除段落</button></div>
   </div>
-  <div class="actions segment-batch"><label class="inline-model-picker" style="display:inline-flex;align-items:center;gap:6px;font-size:12px">视频提示词模型<select id="videoPromptPlanner" style="width:auto;max-width:220px"></select></label><button id="refreshPromptModels" type="button" title="从 API 设置刷新最新可用文字模型">刷新模型</button><button id="batchPrompt" type="button">逐段编排本集</button><button id="batchVideo" type="button">生成本集视频</button><button id="produceEpisode" class="primary" type="button">制作本集</button><button id="pauseBatch" type="button" hidden>当前任务后暂停</button><button id="openAuto" type="button">多集制作</button><button id="openTasks" type="button">任务记录</button><button id="openDelivery" type="button">交付</button></div>
+  <div class="actions segment-batch"><label class="inline-model-picker" style="display:inline-flex;align-items:center;gap:6px;font-size:12px">视频提示词模型<select id="videoPromptPlanner" style="width:auto;max-width:220px"></select></label><button id="refreshPromptModels" type="button" title="从 API 设置刷新最新可用文字模型">刷新模型</button><button id="batchPrompt" type="button">逐段编排本集</button><button id="batchVideo" type="button">生成本集视频</button><button id="produceEpisode" class="primary" type="button">制作本集</button><button id="pauseBatch" type="button" hidden>当前任务后暂停</button><button id="openAuto" type="button">多集制作</button><button id="openTasks" type="button">任务记录</button></div>
   <p id="segmentGate" class="gate" role="status" hidden></p>
   <div id="segmentEditor" class="segment-workspace" hidden>
     <aside class="segment-panel reference-rail stack"><div class="bar"><h3>本段参考</h3><small id="refCount"></small></div><input id="segmentRefImageFile" type="file" accept="image/*" hidden><div id="references"></div>
@@ -841,5 +841,5 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <script src="/static/js/drama-engine/engine-plan.js?v=2026.12.27.1.1798350234"></script>
 <script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.27.1.1798350234"></script>
 <script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.27.1.1798350234"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.27.1.1798367235"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.27.2.1798384196"></script>
 </body></html>

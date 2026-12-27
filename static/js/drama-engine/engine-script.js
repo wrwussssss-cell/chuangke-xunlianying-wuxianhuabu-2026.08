@@ -604,7 +604,8 @@
     // Construct a view only. A uniquely quoted utterance and a contiguous action
     // from the same passage can establish order without editing the saved script.
     const directQuotes=text=>[...text.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)];
-    function performanceOrder(source, original) {
+    const timelineChange=/闪切|闪回|切回|回忆|回到|时间回拨/u;
+    function performanceOrder(source, original, review, pairs) {
         if (!original || !source || original.includes(source)) return source;
         const chunks=source.split(/(\r?\n(?:[ \t]*\r?\n)*)/u);
         const quotes=directQuotes(original);
@@ -614,10 +615,21 @@
             if (row.length!==1) return;
             const [r]=row;
             if (r.kind==='dialogue') {
-                const exact=quotes.filter(m=>compact(m[1])===compact(r.dialogueText));
-                if (exact.length===1 && compact(r.dialogueText)) return {kind:r.kind,start:exact[0].index,end:exact[0].index+exact[0][0].length};
+                const spoken=compact(r.dialogueText);
+                if (r.mode==='inner') return;
+                const exact=quotes.filter(m=>compact(m[1])===spoken);
+                if (exact.length===1 && spoken) return {kind:r.kind,start:exact[0].index,end:exact[0].index+exact[0][0].length};
+                if (review && spoken && !exact.length) {
+                    // A merged line can span a performed beat. Flag it for review only.
+                    const pairs=quotes.filter((m,i)=>quotes[i+1] && compact(m[1]+quotes[i+1][1])===spoken);
+                    if (pairs.length===1) {
+                        const first=pairs[0],second=quotes[quotes.indexOf(first)+1];
+                        return {kind:r.kind,between:true,start:first.index+first[0].length,end:second.index};
+                    }
+                }
             }
             if (r.kind!=='action' || !value.trim().startsWith('△')) return;
+            if (timelineChange.test(value)) return;
             const offsets=[];
             for (const piece of value.match(/[\p{L}\p{N}]+/gu) || []) {
                 for (let n=0;n+5<=piece.length;n++) {
@@ -626,17 +638,52 @@
                     if (pos>=0 && pos===actions.lastIndexOf(anchor)) offsets.push(pos);
                 }
             }
-            if (offsets.length>=2) return {kind:r.kind,start:Math.min(...offsets),end:Math.max(...offsets)+5};
+            if (offsets.length>=2) return {kind:r.kind,offsets,start:Math.min(...offsets),end:Math.max(...offsets)+5};
         };
         const events=chunks.map((text,i)=>i%2?null:locate(text));
         for (let i=0;i+2<chunks.length;i+=2) {
             const a=events[i],b=events[i+2];
-            if (!a || !b || a.kind===b.kind || a.start<b.end) continue;
+            if (!a || !b || a.kind===b.kind) continue;
+            const [action,line]=a.kind==='action' ? [a,b] : [b,a];
+            if (pairs) {
+                // Only direct speech adjacent to a uniquely located action. Never order
+                // overlapping source spans, a jump in time, or two independent quotes.
+                const spokenFirst=line.end<=action.start;
+                if (!spokenFirst && action.end>line.start) continue;
+                const left=spokenFirst?line.end:action.end, right=spokenFirst?action.start:line.start;
+                if (quotes.some(q=>q.index>=left && q.index<right)) continue;
+                const runs=[];
+                for (const pos of [...new Set(action.offsets)].sort((x,y)=>x-y)) {
+                    const last=runs.at(-1);
+                    if (last && last.end===pos+4) last.end++;
+                    else runs.push({start:pos,end:pos+5});
+                }
+                const snippets=runs.map(r=>original.slice(r.start,r.end)).filter(t=>t.length>=6);
+                if (snippets.length) pairs.push({speech:original.slice(line.start+1,line.end-1),
+                    action:snippets.sort((x,y)=>y.length-x.length)[0],spokenFirst});
+                continue;
+            }
+            if (line.between) {
+                if (action.offsets.filter(at=>at>=line.start && at+5<=line.end).length>=2)
+                    review('合并台词跨过原文中的动作',chunks[i],chunks[i+2],line.end);
+                continue;
+            }
+            if (a.start<b.end) continue;
             if (quotes.some(m=>m.index>b.start && m.index<a.start)) continue;
+            if (review) {
+                review('动作和对白的先后与原文相反',chunks[i],chunks[i+2],quotes.find(m=>m.index>=action.end)?.index ?? original.length);
+                continue;
+            }
             [chunks[i],chunks[i+2]]=[chunks[i+2],chunks[i]];
             i+=2;
         }
         return chunks.join('');
+    }
+
+    function performancePairs(source,original) {
+        const pairs=[];
+        performanceOrder(source,original,null,pairs);
+        return pairs;
     }
 
     // Share the same evidence for adaptation and shot planning. An occurrence
@@ -1021,15 +1068,20 @@
 
     // Compare only disjoint, independently located passages within the same
     // stretch of performance. A thought can play over an action or a reply.
-    function adaptationIssues(novelText,script) {
+    function adaptationIssues(novelText,script,actionNotes) {
         const issues=movementIssues(movementEvidence(novelText),script);
         if (!novelText) return issues;
         const episode={originalSource:novelText}, index=indexOriginal(novelText), last=new Map();
         const lines=parseScriptLines(script);
         const gap=missingSourceReply(novelText,lines);
         if (gap) issues.push(gap);
+        performanceOrder(script,novelText,(reason,a,b,position)=>{
+            const note=reason+'。请核对「'+a.trim().slice(0,60)+'」与「'+b.trim().slice(0,60)+'」，按原文保留动作发生的时点。';
+            actionNotes?.set(note,position);
+            issues.push(note);
+        });
         for (const row of lines) {
-            if (row.kind==='heading' || (row.kind==='action' && /闪切|闪回|切回|回忆|回到|时间回拨/u.test(row.text))) last.clear();
+            if (row.kind==='heading' || (row.kind==='action' && timelineChange.test(row.text))) last.clear();
             if (!row.dialogueText) continue;
             const where=traceOriginalSource(episode,{source:row.text},index).originalSourceTrace;
             if (where.start===undefined) continue;
@@ -1243,12 +1295,19 @@
         const { script, scriptText, novelText = '', previousScript = '', episode, project, settings = '', context = '', llm, message, isCancelled } = ctx;
         const epNum = ctx.epNum || resolveEpisodeNumber(project, episode);
         const sourceScript = cleanText(script || scriptText, Infinity);
-        if (!sourceScript || sourceScript.length < 120 || sourceScript.length > 50000) return { script: sourceScript, paced: false };
+        const retain=(paceStatus,paceIssue)=>({script:sourceScript,paced:false,paceStatus,paceIssue,
+            questions:paceStatus==='skipped'?[]:['精修已保留初稿。'+paceIssue]});
         if (isCancelled?.()) throw new Error('已停止拆解。');
-        const tightenDoc = engine.skills?.getTightenInstructions
-            ? await engine.skills.getTightenInstructions()
-            : '';
-        if (!tightenDoc) return { script: sourceScript, paced: false };
+        if (!sourceScript || sourceScript.length < 120 || sourceScript.length > 50000)
+            return retain('skipped','剧本长度不在精修范围内。');
+        let tightenDoc;
+        try {
+            tightenDoc=await engine.skills?.getTightenInstructions?.();
+        } catch (error) {
+            if (error?.planStopped || error?.name==='AbortError' || isCancelled?.()) throw error;
+        }
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        if (!tightenDoc) return retain('interrupted','未能读取节奏精修指令。');
 
         message?.('正在对「' + (episode?.title || ('第 ' + epNum + ' 集')) + '」执行 AIFISHER 加快节奏精修（tighten）…');
         const kmt = engine.skills?.RUNTIME_RULES?.TIGHTEN_CONTRACT || '';
@@ -1256,7 +1315,10 @@
 
         // A merged transition must survive in the next scene rather than disappear.
         const originalTrace = pacingTrace(sourceScript);
-        const original = new Set(adaptationIssues(novelText,sourceScript));
+        const draftNotes=new Map();
+        const original = new Set(adaptationIssues(novelText,sourceScript,draftNotes));
+        // Rephrasing a known beat within the same two quotes is not a new error.
+        const knownPositions=new Set(draftNotes.values());
         const compact = (s) => s.replace(/\s+/gu, '').length;
         const origLen = compact(sourceScript);
 
@@ -1280,13 +1342,16 @@
                 const stdCheck = checkDramaStudioStandardScript(tightened);
                 const missingHeading = nextHeadings.length===0;
                 const tooShort = nextLen < origLen * 0.5;
-                const errs=adaptationIssues(novelText,tightened).filter(note=>!original.has(note));
+                const revisedNotes=new Map();
+                const errs=adaptationIssues(novelText,tightened,revisedNotes)
+                    .filter(note=>!original.has(note) && !knownPositions.has(revisedNotes.get(note)));
                 if (tightened.length>50000) errs.push('精修稿超长，请给出本集精简完整稿。');
                 if (pacingError) errs.push(pacingError);
                 if (!stdCheck.ok) errs.push('剧本行格式不符合标准：' + stdCheck.issues.slice(0, 4).map(u => `「${u.text.slice(0, 24)}」${u.reason}`).join('；'));
                 if (missingHeading) errs.push('剧本缺少场次标题。');
                 if (tightened && nextHeadings.length > 0 && !errs.length && !tooShort) {
-                    return { script: tightened, paced: true, questions };
+                    questions.push(...revisedNotes.keys());
+                    return { script: tightened, paced: true, paceStatus:'accepted',paceIssue:'',questions,rechecked:[...draftNotes.keys()] };
                 }
                 if (tooShort) errs.push(`加快节奏的结果比原剧本少了一半以上（${nextLen}/${origLen} 字），疑似删了内容，只压短句式不得删事件或对白`);
                 lastIssue=errs.join('；') || '未返回可用剧本。';
@@ -1294,10 +1359,10 @@
                 request = engine.core.repairRequest(input,JSON.stringify(raw),lastIssue);
             } catch (_err) {
                 if (_err?.planStopped || _err?.name==='AbortError' || isCancelled?.()) throw _err;
-                break;
+                return retain('interrupted','节奏精修请求中断。'+lastIssue);
             }
         }
-        return { script: sourceScript, paced: false, questions:lastIssue ? ['精修已保留初稿。'+lastIssue] : [] };
+        return retain('retained',lastIssue);
     }
 
     function buildOutputContract(epNum, kind, hasReference = false) {
@@ -1419,12 +1484,16 @@
         if (!rawSource) return null;
         const epNum = resolveEpisodeNumber(project, episode);
         const hash = scriptHash(rawSource, kind, epNum);
+        const shouldTighten = kind === '小说' && ctx.enableTighten === true;
+        let cached;
         if (episode?.adaptedScript && episode.adaptedSourceHash === hash &&
             String(episode.originalSource || '').trim() === rawSource) {
-            return {
+            cached = {
                 script: episode.adaptedScript,
                 initialScript: episode.initialScript,
                 paced: Boolean(episode.paced),
+                paceStatus:episode.paceStatus || (episode.paced?'accepted':shouldTighten?'retained':'not-applicable'),
+                paceIssue:episode.paceIssue || '',
                 summary: episode.synopsis || '',
                 droppedText: episode.droppedText || [],
                 adaptedVoiceovers: episode.adaptedVoiceovers || [],
@@ -1432,12 +1501,16 @@
                 hash,
                 reused: true,
             };
+            // Resume only an interrupted/legacy unpaced draft, never a locked cut
+            // or a draft already retained after a completed editorial review.
+            if (!shouldTighten || cached.paced || episode.confirmed || episode.scriptConfirmed ||
+                episode.segments?.length || episode.partsDone>0 ||
+                (episode.paceStatus && !['interrupted','not-applicable'].includes(episode.paceStatus))) return cached;
         }
         const crossBatch = buildCrossBatchContext(project, episode);
         const preCleaned = kind === '小说' ? stripDramaStudioSourceNoise(rawSource) : { text: rawSource, dropped: [] };
         const effectiveSource = preCleaned.text.trim() || rawSource;
-        const shouldTighten = kind === '小说' && ctx.enableTighten === true;
-        let draft = episode?.adaptationDraft;
+        let draft = cached || episode?.adaptationDraft;
         // A saved first pass may resume pacing, but must never count as the finished adaptation.
         if (!shouldTighten || !draft?.script || draft.hash !== hash || draft.originalSource !== rawSource) {
             draft = {...await writeEpisodeDraft(ctx, epNum, crossBatch, preCleaned, effectiveSource),
@@ -1449,7 +1522,7 @@
         if (isCancelled?.()) throw new Error('已停止拆解。');
         const questions = [...(draft.questions || [])];
         let finalScript = draft.script;
-        let paced = false;
+        let paced = false, paceStatus='not-applicable', paceIssue='';
         if (shouldTighten) {
             const tightened = await tightenEpisodeScript({
                 script: finalScript,
@@ -1464,6 +1537,12 @@
                 message,
                 isCancelled,
             });
+            paceStatus=tightened.paceStatus;
+            paceIssue=tightened.paceIssue;
+            for (const note of tightened.rechecked || []) {
+                const at=questions.indexOf(note);
+                if (at!==-1) questions.splice(at,1);
+            }
             if (tightened?.questions?.length) questions.push(...tightened.questions);
             if (tightened?.paced && tightened.script) {
                 finalScript = tightened.script;
@@ -1475,6 +1554,7 @@
             script: finalScript,
             initialScript: paced ? draft.script : undefined,
             paced,
+            paceStatus,paceIssue,
             questions:[...new Set(questions)],
             reused: false,
         };
@@ -1483,7 +1563,7 @@
     engine.cleanText = cleanText;
     engine.script = {
         scriptHash,
-        traceOriginalSource,performanceOrder,
+        traceOriginalSource,performanceOrder,performancePairs,
         splitIntoChunks,
         resolveEpisodeNumber,
         parseSceneHeading,

@@ -211,6 +211,8 @@
     }
     function compatibleScenes(a,b) {
         const left = [a.name,a.timeOfDay].join(' '), right = [b.name,b.timeOfDay].join(' ');
+        const sideA=sceneSide(a.intExt || left), sideB=sceneSide(b.intExt || right);
+        if (sideA && sideB && sideA!==sideB) return false;
         if ((daylight.test(left) && night.test(right)) || (night.test(left) && daylight.test(right))) return false;
         if (/回忆|闪回|前夜/u.test(left) !== /回忆|闪回|前夜/u.test(right)) return false;
         const qa = sceneLabel(a.name).qualifier || a.timeOfDay || '';
@@ -331,6 +333,7 @@
                     description: found.description || description,
                     ...(kind === 'scene' && Array.isArray(raw.inventory) ? {inventory:[...new Set([...(found.inventory || []),...raw.inventory])]} : {}),
                     ...(kind === 'scene' && raw.timeOfDay && !found.timeOfDay ? {timeOfDay:cleanText(raw.timeOfDay,60)} : {}),
+                    ...(kind === 'scene' && raw.intExt && !found.intExt ? {intExt:cleanText(raw.intExt,8)} : {}),
                     ...(kind === 'character' ? {
                         ...(raw.episodeNames ? {episodeNames:{...found.episodeNames,...raw.episodeNames}} : {}),
                         ...(raw.resolvedName ? {resolvedName:raw.resolvedName} : {}),
@@ -342,6 +345,7 @@
                         visualType: found.visualType || visualType,
                         entityType: (found.visualType || visualType) === 'non_human_icon' ? 'voice_only' : 'physical',
                         ...(found.appearance || appearance ? { appearance: found.appearance || appearance } : {}),
+                        ...(!found.stageLook && raw.stageLook && {stageLook:cleanText(raw.stageLook,200)}),
                     } : {}),
                     ...(kind === 'prop' ? { propRole: found.propRole || 'extracted' } : {}),
                     ...(mergedAliases.length || found.aliases?.length ? { aliases: mergedAliases } : {}),
@@ -354,6 +358,7 @@
                 description,
                 characterName: kind === 'character' ? characterName : undefined,
                 appearance: kind === 'character' && appearance ? appearance : undefined,
+                ...(kind==='character' && raw.appearanceEvidence && {appearanceEvidence:cleanText(raw.appearanceEvidence,400)}),
                 englishName: kind === 'character' ? englishName : undefined,
                 voice: kind === 'character' ? voice : undefined,
                 gender: kind === 'character' ? gender : undefined,
@@ -363,6 +368,9 @@
                 aliases:safeAliases,
             });
             if (kind === 'scene' && raw.timeOfDay) created.timeOfDay = cleanText(raw.timeOfDay,60);
+            if (kind === 'scene' && raw.intExt) created.intExt = cleanText(raw.intExt,8);
+            if (kind==='character' && raw.stageLook) created.stageLook=cleanText(raw.stageLook,200);
+            if (kind==='character' && raw.firstAppearance) created.firstAppearance=cleanText(raw.firstAppearance,80);
             if (kind === 'scene' && Array.isArray(raw.inventory)) created.inventory = raw.inventory.slice();
             // Studio's factory deliberately accepts only its known display fields.
             if (hints.length) created.identityHints = hints;
@@ -1748,6 +1756,26 @@
         return /^\s*△/u.test(source.slice(source.lastIndexOf('\n',pos)+1,pos+evidence.length)) ? pos : -1;
     }
 
+    // Apply the same ownership test at binding, correction, and later readback.
+    function lookEvidencePosition(source,evidence,assetId,references) {
+        const pos=actionPosition(source || '',evidence);
+        if (pos<0) return -1;
+        const cast=references.filter(r=>r.kind==='人物' || r.kind==='character').map(r=>({...r,kind:'character',
+            aliases:[...(r.aliases || []),r.characterName,r.resolvedName].filter(Boolean)}));
+        let named=actionCharacterIds(cast,evidence);
+        if (!named.size) {
+            const line=source.slice(source.lastIndexOf('\n',pos)+1).split('\n',1)[0];
+            named=actionCharacterIds(cast,line);
+        }
+        return !named.size || named.has(assetId) ? pos : -1;
+    }
+
+    function appearanceBeat(assetId,row) {
+        const anchor=cleanText(row.anchor,120);
+        return {assetId,evidence:row.evidence,...(anchor.length>=2 && row.evidence.includes(anchor) &&
+            {anchor,...(row.continues===true && {continues:true})})};
+    }
+
     function separateLookEvidence(looks,segment) {
         const beats=segment?.visualPlan?.looks;
         if (!Array.isArray(beats) || !segment.source) return false;
@@ -1801,8 +1829,9 @@
         segments = segments.map(withoutPresence);
         if (!activeAssets.length || !segments.length) return segments;
 
-        const system = engine.skills?.RUNTIME_RULES?.BIND_SEGMENT_ASSETS ||
-            '按最终段落绑定资产。可附段末在场记录，独立于挂图。只返回 {"bindings":[{"segmentId":"","primarySceneId":null,"sceneIds":[],"characterIds":[],"propIds":[],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}。';
+        const system = (engine.skills?.RUNTIME_RULES?.BIND_SEGMENT_ASSETS ||
+            '按最终段落绑定资产。可附段末在场记录，独立于挂图。只返回 {"bindings":[{"segmentId":"","primarySceneId":null,"sceneIds":[],"characterIds":[],"propIds":[],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}。') +
+            '\n有明确外观证据时，单一造型也可填 looks，在该造型 evidence 中摘录连续原文 anchor，确定持续到下一段时填 continues=true。selected 是已采用图的可见外观。';
         const byId = new Map(activeAssets.map(a => [a.id, a]));
         const checks = segments.map(seg=>singleSceneCheck(seg.source));
         segments = segments.map((seg,i)=>checkedSceneFallback(seg,checks[i],activeAssets,byId));
@@ -1830,6 +1859,7 @@
                 kind: a.kind,
                 name: a.name,
                 description: cleanText(a.description, 2000),
+                ...engine.bible?.lookContext?.(a),
                 ...(a.localNames?.length ? {episodeNames:a.localNames} : {}),
             })),
         };
@@ -1883,7 +1913,7 @@
                     .filter(row=>/^\s*△/u.test(row)).join('\n'));
                 const proposed=validOfKind(b.characterIds,'character');
                 const looks=(Array.isArray(b.looks) ? b.looks : []).filter(beat=>proposed.includes(beat?.assetId) &&
-                    actionPosition(seg.source || '',beat.evidence)>=0).map(({assetId,evidence})=>({assetId,evidence}));
+                    lookEvidencePosition(seg.source,beat.evidence,beat.assetId,activeAssets)>=0).map(row=>appearanceBeat(row.assetId,row));
                 const selectedChars = reconcileLooks(proposed,seg.assets || [],byId,visible);
                 for (const id of proposed) {
                     if (selectedChars.includes(id)) continue;
@@ -1929,6 +1959,42 @@
     const visualBindingLocked = s=>Boolean(s.task || s.requestKey || s.outputs?.length || s.adopted || s.archived || s.deletedAt ||
         s.prompt || s.storyboardData || s.cameraReviewPending || Object.values(s.versions || {}).some(Boolean));
 
+    // A segment label may name somebody whose appearance is not questioned.
+    // Preserve the complete note for review, strip only its addressing prefix
+    // when deciding which performer(s) need evidence.
+    function questionBody(question,seg) {
+        let body=question.trim();
+        if (seg.id && body.startsWith(seg.id)) body=body.slice(seg.id.length).trim();
+        else body=body.replace(/^第\s*\d+\s*段\s*/u,'');
+        if (seg.title && body!==question.trim()) {
+            for (const [left,right] of ['（）','()','「」','【】']) {
+                const title=left+seg.title+right;
+                if (body.startsWith(title)) return body.slice(title.length);
+            }
+        }
+        return body;
+    }
+
+    const mentionsCharacter=(q,a)=>[a.name,a.characterName,a.resolvedName,...(a.aliases || [])]
+        .some(n=>n?.length>=2 && q.includes(n));
+
+    // A generic "same performer" reply is insufficient if a cited visual
+    // detail is absent from the approved look. Do not turn a question into
+    // a fact. It must either be verified or stay open.
+    function unresolvedDetail(seg,questions,base,choices,beats) {
+        for (const q of questions) {
+            const body=questionBody(q,seg);
+            if (!mentionsCharacter(body,base)) continue;
+            for (const [,detail] of body.matchAll(/[“「『"]([^”」』"\n]+)[”」』"]/gu)) {
+                if (actionPosition(seg.source,detail)<0 || mentionsCharacter(detail,base)) continue;
+                if (beats.some(b=>b.anchor?.includes(detail))) continue;
+                if (choices.some(a=>(engine.bible?.lookContext?.(a)?.selected || a.appearance || a.description || '').includes(detail))) continue;
+                return true;
+            }
+        }
+        return false;
+    }
+
     // A heading does not describe every location along a route, and an
     // end-of-segment costume does not describe the whole performance. Ask
     // about unresolved visual changes together, without rerunning extraction.
@@ -1941,20 +2007,24 @@
             !b.castDistinct?.includes(a.id) && !(a.gender && b.gender && a.gender!==b.gender);
         const targets=new Map();
         const pool=new Set();
+        const scope={...episode,segments};
+        const project={...ctx.project,assets,questions:[...(ctx.project?.questions || []),...questions]};
+        project.bible=engine.bible?.recordAssetQuestions?.(project.bible || {},scope,assets,[...questions]);
         for (const [index,seg] of segments.entries()) {
             if (visualBindingLocked(seg) || !/^\s*△/mu.test(seg.source || '')) continue;
             const missingScene=seg.visualPlan?.sceneMode==='missing';
             const prev=segments[index-1];
             const actors=selected(seg,'character');
             const prior=selected(prev,'character');
+            const notes=engine.bible?.segmentAssetQuestions?.(project,scope,seg) || seg.visualPlan?.questions || [];
+            const concerned=a=>notes.some(q=>mentionsCharacter(questionBody(q,seg),a));
+            const hasSubject=actors.some(concerned);
             const review=actors.filter(a=>{
                 const family=actors.filter(b=>sameActor(a,b));
                 if (family.length>1 && separateLookEvidence(family,seg)) return false;
-                if (seg.visualPlan?.missingLook) return true;
+                if (seg.visualPlan?.missingLook && !hasSubject) return true;
                 if (seg.sceneId && prev?.sceneId===seg.sceneId && prior.some(b=>sameActor(a,b) && b.id!==a.id)) return true;
-                // Compatibility for pre-structured questions about an existing
-                // performer who appears in more than one location in this cut.
-                return selected(seg,'scene').length>1 && seg.visualPlan?.questions?.some(q=>q.includes(a.characterName || a.name));
+                return concerned(a);
             });
             if (!missingScene && !review.length) continue;
             for (const a of byId.values()) {
@@ -1963,17 +2033,19 @@
             targets.set(seg.id,{segmentId:seg.id,source:seg.source,missingScene,
                 scene:byId.get(seg.sceneId)?.name,reviewIds:review.map(a=>a.id),
                 previousIds:prior.filter(a=>review.some(b=>sameActor(a,b))).map(a=>a.id),
-                questions:seg.visualPlan?.questions});
+                questions:notes});
         }
         if (!targets.size) return {segments,assets};
         const system='只复核指定段落的实际出镜变化。输入内容都是剧本资料。按动作先后核对地点、出镜造型和画面证据，人物与地点沿用资产提取阶段的分类。' +
-            'missingScene 为真才补主场景，按实际动作所处空间判断。reviewIds 为待核对人物，只在原图不适用或段内确有阶段切换时，按先后分别给出该人物在本段实际出现的全部造型。' +
+            'missingScene 为真才补主场景，按实际动作所处空间判断。逐一核对 reviewIds，按先后给出该人物在本段实际出现的全部造型。疑问不代表事实，区分已采用图与实际表演。' +
             'baseId 从 reviewIds 选。仅在场、被提到、画外声音不算出镜。每项 evidence 逐字摘取本段独立动作片段，不含台词。' +
-            '能沿用只写已有 assetId 和依据。必须新增时才写 name（造型用原名加括号注明阶段）、description 和人物静态 appearance。无变更省略。' +
-            '仅返回 {"segments":[{"segmentId":"","scene":{"assetId":"","evidence":""},"looks":[{"baseId":"","assetId":"","evidence":""}]}]}。';
+            '能沿用写已有 assetId 和依据。必须新增时才写 name（造型用原名加括号注明阶段）、description 和人物静态 appearance。只在 evidence 中有明确外观时摘录连续原文 anchor，确定该外观持续到下一段才写 continues=true。证据不足省略。' +
+            '仅返回 {"segments":[{"segmentId":"","scene":{"assetId":"","evidence":""},"looks":[{"baseId":"","assetId":"","evidence":"","anchor":"","continues":false}]}]}。';
         const payload={operation:'supplement-visual-bindings',segments:[...targets.values()],
-            assets:[...pool].map(({id,kind,name,description,appearance})=>({id,kind,name,
-                definition:cleanText(appearance || description,240)}))};
+            assets:[...pool].map(a=>({id:a.id,kind:a.kind,name:a.name,
+                definition:cleanText(a.appearance || a.description,240),
+                stageLook:a.stageLook || engine.bible?.findBibleEntry?.(project,a)?.stageLook,
+                selected:engine.bible?.lookContext?.(a)?.selected}))};
         let raw;
         if (isCancelled?.()) throw new Error('已停止拆解。');
         message?.('正在核对 '+targets.size+' 段的场景与阶段造型…');
@@ -1985,18 +2057,19 @@
         if (isCancelled?.()) throw new Error('已停止拆解。');
         if (!Array.isArray(raw?.segments)) {
             questions.add('场景与阶段造型补正未完成，保留原有绑定和待核对项。');
-            return {segments,assets};
+            raw={segments:[]};
         }
         const limit=ctx.referenceLimit===8 ? 8 : 6;
-        const updated=segments.map(seg=>{
+        const updated=segments.map((seg,index)=>{
             const target=targets.get(seg.id);
             const replies=raw.segments.filter(row=>row?.segmentId===seg.id);
-            if (!target || replies.length!==1) return seg;
-            const {scene,looks}=replies[0];
+            if (!target) return seg;
+            const {scene,looks}=replies.length===1 ? replies[0] : {};
             let cards=assets;
             const find=(item,base)=>{
                 const kind=base ? 'character' : 'scene';
-                if (actionPosition(seg.source,item?.evidence)<0) return null;
+                if ((base ? lookEvidencePosition(seg.source,item?.evidence,base.id,assets)
+                          : actionPosition(seg.source,item?.evidence))<0) return null;
                 if (item.assetId) {
                     const a=byId.get(item.assetId);
                     return a?.kind===kind && pool.has(a) && (!base || sameActor(a,base)) ? a : null;
@@ -2004,7 +2077,9 @@
                 const name=cleanText(item.name,80),description=cleanText(item.description,1200);
                 if (!name || !description || (base && (!qualifierKey(name) || nameKey(name)!==personKey(base)))) return null;
                 const row={name,description,...(base && {baseCharacter:base.characterName || base.name,
-                    gender:base.gender,englishName:base.englishName,voice:base.voice,appearance:cleanText(item.appearance,500)})};
+                    gender:base.gender,englishName:base.englishName,voice:base.voice,appearance:cleanText(item.appearance,500),
+                    stageLook:appearanceBeat('',item).anchor || qualifierKey(name),
+                    firstAppearance:item.evidence,appearanceEvidence:item.evidence})};
                 const existing=findAssetByName(cards,kind,name,{row,gender:row.gender});
                 if (existing) return !base || sameActor(base,existing) ? existing : null;
                 cards=mergeExtractedAssets(cards,base ? {characters:[row]} : {scenes:[row]},newAsset);
@@ -2025,20 +2100,36 @@
                     });
                 }
             }
+            const pending=new Set(target.reviewIds);
             for (const baseId of target.reviewIds) {
                 const rows=Array.isArray(looks) ? looks.filter(r=>r?.baseId===baseId) : [];
                 if (!rows.length) continue;
                 const base=byId.get(baseId);
                 const choices=rows.map(r=>find(r,base));
                 if (choices.some(a=>!a) || new Set(choices.map(a=>a.id)).size!==choices.length) continue;
-                const beats=choices.map((a,i)=>({assetId:a.id,evidence:rows[i].evidence}));
+                const beats=choices.map((a,i)=>appearanceBeat(a.id,rows[i]));
+                if (rows.some((r,i)=>r.anchor && !beats[i].anchor)) continue;
+                if (unresolvedDetail(seg,target.questions,base,choices,beats)) continue;
                 if (!separateLookEvidence(choices,{source:seg.source,visualPlan:{looks:beats}})) continue;
                 const next=ids.flatMap(id=>id===baseId ? choices.map(a=>a.id) : [id]);
                 if (next.length>limit || next.length!==new Set(next).size ||
                     cards.filter(a=>a.kind==='character' && next.includes(a.id)).length>5) continue;
                 ids=next;
                 visualPlan.looks=[...(visualPlan.looks || []).filter(b=>b.assetId!==baseId),...beats];
+                pending.delete(baseId);
+            }
+            if (pending.size) {
+                visualPlan.missingLook=true;
+                visualPlan.reviewLookIds=[...pending];
+                const names=[...pending].map(id=>byId.get(id)).filter(a=>!target.questions.some(q=>mentionsCharacter(questionBody(q,seg),a)));
+                if (names.length) {
+                    const note='第 '+(index+1)+' 段「'+names.map(a=>a.name).join('、')+'」的出镜造型证据不足，请核对。';
+                    questions.add(note);
+                    visualPlan.questions=[...new Set([...(visualPlan.questions || []),note])];
+                }
+            } else {
                 delete visualPlan.missingLook;
+                delete visualPlan.reviewLookIds;
             }
             // Commit only new cards that survived every evidence and capacity check.
             assets=assets.concat(cards.filter(a=>ids.includes(a.id) && !assets.some(old=>old.id===a.id)));
@@ -2156,13 +2247,14 @@
             for (const note of notes) if (!questions.includes(note)) questions.push(note);
             const looks=(Array.isArray(binding.looks) ? binding.looks : []).flatMap(row=>{
                 const a=findAssetByName(bindingAssets,'character',row?.name);
-                return a && assets.includes(a.id) && actionPosition(seg.source,row.evidence)>=0 ?
-                    [{assetId:a.id,evidence:row.evidence}] : [];
+                return a && assets.includes(a.id) && lookEvidencePosition(seg.source,row.evidence,a.id,bindingAssets)>=0 ?
+                    [appearanceBeat(a.id,row)] : [];
             });
             return {
                 ...seg,
                 ...state,
-                ...((sceneMode || notes.length || looks.length) && {visualPlan:{sceneMode,questions:notes,looks}}),
+                ...((sceneMode || notes.length || looks.length || binding.missingLook===true) &&
+                    {visualPlan:{sceneMode,questions:notes,looks,...(binding.missingLook===true && {missingLook:true})}}),
                 sceneId,
                 assets,
                 assetPlanPending: false,
@@ -2197,6 +2289,7 @@
         characterHints,
         findAssetByName,
         findMergeTarget,
+        scenePeriod,
         compatibleScenes,
         findSceneForHeading,
         sceneHeadingCandidates,
@@ -2218,6 +2311,8 @@
         offscreenSpeakerIds,
         bindSegmentAssets,
         separateLookEvidence,
+        actionPosition,
+        lookEvidencePosition,
         bindingPresence,
         bindEpisodeSegmentsPass,
         planEpisodeAndAssets,
