@@ -981,3 +981,27 @@ test('校验动作内引语时不跨分句把后续音效误判为说话内容�
         else await assert.rejects(e.videoPrompt.composeSegmentVideoPrompt(ctx),/夹带或复述/u);
     }
 });
+
+test('规划与复核都能辨认未挂图的在场物件和已离开角色，背景信息不扩充当前引用',async()=>{
+    const e=createEngineSandbox(),R=e.skills.RUNTIME_RULES,seen=[];
+    const ctx=setup(async(system,input)=>{
+        if (system===R.CAMERA_PLAN || system===R.CAMERA_REVIEW) {
+            const info=userDoc(input).segments[0];
+            seen.push(info);
+            return {segments:[system===R.CAMERA_PLAN ? {id:'now',plan:['展柜近景']} : {id:'now',changes:[]}]};
+        }
+        return wrap(board(shot('小晴推门'),shot('小晴停下')));
+    },[]);
+    ctx.project.assets=[...assets,{id:'case',kind:'prop',name:'标本盒'},
+        {id:'out',kind:'character',name:'助手'},{id:'gone',kind:'prop',name:'旧箱子',deletedAt:1}];
+    ctx.segment.presence={presentPropIds:['case','gone','invalid'],departedCharacterIds:['out'],presentCharacterIds:['lead']};
+    await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+    assert.equal(seen.length,2);
+    for(const info of seen){
+        assert.deepEqual(info.contextOnlyNames,{case:'标本盒',out:'助手'});
+        assert.equal(info.assets.case,undefined);
+        assert.equal(info.assets.out,undefined);
+        assert.deepEqual(info.pictureAssetIds,[]);
+        assert.deepEqual(info.presence.presentPropIds,['case']);
+    }
+});

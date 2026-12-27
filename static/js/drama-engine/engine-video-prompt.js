@@ -2084,9 +2084,15 @@
 
     function directorInput(ctx,shots) {
         const {episode,segment,project,instruction}=ctx;
-        const active=(project.assets || []).filter(a=>!a.archived);
+        const active=(project.assets || []).filter(a=>!a.archived && !a.deletedAt);
         const references=ctx.references || active.filter(a=>segment.assets?.includes(a.id));
         const names=Object.fromEntries(references.map(a=>[a.id,a.name]));
+        const byId=new Map(active.map(a=>[a.id,a]));
+        const presence=engine.plan?.bindingPresence?.(segment.presence,byId)?.presence;
+        // Previously present or departed items explain continuity. Identify
+        // them for the director without making them available for attachment.
+        const contextOnlyNames=Object.fromEntries(Object.values(presence || {}).filter(Array.isArray)
+            .flat().filter(id=>!Object.hasOwn(names,id) && byId.has(id)).map(id=>[id,byId.get(id).name]));
         const {bound,sounds}=segmentLines({...ctx,references},shots);
         // A review sees the rendered identity even in a prompts-only run with no pictures.
         const characterLooks=Object.fromEntries(references.filter(r=>isCharacterRef(r) && !r.voiceOnlyInSegment)
@@ -2111,7 +2117,8 @@
             scene:names[segment.sceneId],sceneId:segment.sceneId,assets:names,
             ...(Object.keys(characterLooks).length && {characterLooks}),
             ...directionEvidence(episode,segment,project,references),
-            ...engine.plan?.bindingPresence?.(segment.presence,new Map(active.map(a=>[a.id,a]))),
+            ...(presence && {presence}),
+            ...(Object.keys(contextOnlyNames).length && {contextOnlyNames}),
             neighbours:neighbours[segment.id],precedingSceneText:precedingSceneText?.[segment.id],
             plannedBeats:plannedBeats?.[segment.id],scenePhotoLayouts,
             ...performanceContext(segment,references,project,{episode}),
