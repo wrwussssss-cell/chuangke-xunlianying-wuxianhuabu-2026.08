@@ -1,4 +1,4 @@
-/* Pure AIFISHER 3.0.9 Skill Loader & 100% Verbatim Runtime Contracts (zero self-added rule pollution) */
+/* Load the original skills and select the sections owned by each studio operation. */
 (function initDramaSkills() {
     'use strict';
     const root = typeof window !== 'undefined' ? window : globalThis;
@@ -365,7 +365,15 @@ ${gptRule ? `${gptRule}\n${gpt3dOutput([kind])}` : rules}
         return loadSkillFile('minimax-drama-prompt/references/script-asset-workflow.md');
     }
 
-    async function getPlanInstructions(genreMode = 'drama') {
+    // A shared manual also covers interactive plan repair and Markdown delivery.
+    // Keep the raw file for those consumers. Never concatenate two sets of cut,
+    // timing or speaker-assignment instructions into the same model request.
+    function writingSections(document, headings) {
+        return document.split(/(?=^##\s)/mu).filter(block => headings.test(block))
+            .map(block => block.trim()).join('\n\n');
+    }
+
+    async function getPlanInstructions(genreMode = 'drama', options = {}) {
         const mode = normalizeGenreMode(genreMode);
         if (mode === 'drama-30s') {
             return loadSkillBundle([
@@ -382,8 +390,13 @@ ${gptRule ? `${gptRule}\n${gpt3dOutput([kind])}` : rules}
         if (mode === 'fight-stable') {
             return loadSkillFile('closed-fight-stable/SKILL.md');
         }
-        // Verbatim AIFISHER qI('minimax-drama-high', { phase: 'planning', omitImagePromptTemplates: true }) for segments
-        return getBibleInstructions({ omitImagePromptTemplates: true });
+        const plan = await getBibleInstructions({ omitImagePromptTemplates: true });
+        if (!options.segmentsOnly) return plan;
+        // Lines already carry kind and seconds. The studio supplies the cut rules
+        // and output schema, so only use the manual's reading and performance notes.
+        const notes = writingSections(plan, /^##\s+(?:1|4)\.\s/u)
+            .replace(/^- (?:按新模板处理说话方式|一次性功能人声仅限|将内容分为四类).*[\r\n]*/gmu, '');
+        return [plan.split(/\r?\n/u)[0],notes].filter(Boolean).join('\n\n');
     }
 
     function resolveAssetPromptRule(kind, style = '真人写实', options = {}) {
@@ -509,17 +522,18 @@ ${gptRule ? `${gptRule}\n${gpt3dOutput([kind])}` : rules}
         if (mode === 'fight-stable') {
             return loadSkillFile('closed-fight-stable/SKILL.md');
         }
-        // Verbatim AIFISHER qI('minimax-drama-high') for reboard/revise:
-        // Qc(minimax-drama-prompt) [SKILL.md + plan-reading.md + prompt-contract.md + approved-format-example.md] + gIe() [shared-assets/SKILL.md]
-        const [dramaAll, shared] = await Promise.all([
-            loadOfficialSkillWithManifest('minimax-drama-prompt', [
-                'references/plan-reading.md',
-                'references/prompt-contract.md',
-                'references/approved-format-example.md',
-            ]),
-            getSharedAssetInstructions(),
+        // The segment and its spoken lines are fixed here. Planning, asset
+        // generation and Markdown delivery have separate contracts.
+        const [contract, example] = await Promise.all([
+            loadSkillFile('minimax-drama-prompt/references/prompt-contract.md'),
+            loadSkillFile('minimax-drama-prompt/references/approved-format-example.md'),
         ]);
-        return (dramaAll + '\n\n' + shared)
+        const craft = writingSections(contract,
+            /^##\s+(?:Subject、|说话名单与声线|人物站位与连续性|Shot设计|台词与画外音格式|完整重发规则|交付前检查)/u)
+            .replace(/^- (?:单人场景只建立|双人场景只建立|仅独立提示词交付可使用).*[\r\n]*/gmu, '')
+            .replace(/^两人及以上场景、.*?单人场景，(?=已绑定角色画外音)/gmu, '')
+            .replace(/^仅独立提示词交付使用的[\s\S]*?(?=^##\s)/mu, '');
+        return [contract.split(/\r?\n/u)[0], craft, example].filter(Boolean).join('\n\n')
             .replaceAll('2094859983199498241', '2116437428121722882')
             .replaceAll('低配文戏', '高配文戏');
     }

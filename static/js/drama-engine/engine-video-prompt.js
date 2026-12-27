@@ -1367,6 +1367,7 @@
         const visualSequence=sequence.map(transferText).filter(Boolean);
         const previous = prev ? {
             title:prev.title || '',
+            ...(prev!==adjacent && prev.boundaryAfter && {boundaryAfter:prev.boundaryAfter}),
             ...(prev===adjacent && {fromEpisodeId:preceding.id}),
             ...(visualSequence.length && {visualSequence}),
             sourceTail:tail.lastShot || tail.endState ? lines(prev).slice(-3).join('\n').slice(-200) : tailLines(lines(prev)),
@@ -1375,6 +1376,7 @@
         const opening=next?.storyboardData || next?.storyboard;
         const pair = {previous,next:next ? {title:next.title || '',sourceHead:lines(next).slice(0,3).join('\n').slice(0,200),
             sceneId:opening?.shots?.[0]?.sceneId || opening?.sceneId || next.sceneId,
+            ...(segment.boundaryAfter && {boundaryBefore:segment.boundaryAfter}),
             ...(opening?.shots?.[0]?.action && {blocking:transferText(opening.blocking),firstShot:transferText(visualAction(opening.shots[0]))})} : null};
         const scene = references.find(r=>r.id===segment.sceneId && isSceneRef(r));
         const current=new Map(references.map(r=>[r.id,r]));
@@ -1745,11 +1747,36 @@
         return {...cue,voice:speaker+prefix+previous.description+'）',previous};
     }
 
+    // The saved dialogue (including old projects) tracks words and delivery mode
+    // but not the parenthesised stage direction. Match only within this segment.
+    // A direction is evidence for the director, not a visibility or voiceover flag.
+    function attachSpeakerNotes(lines,segment) {
+        if (!lines.length || !/[（(]/u.test(segment.source || '')) return;
+        const script=engine.script?.parseScriptLines?.(segment.source) || [];
+        const groups=new Map();
+        for (const row of script) {
+            if (!row.dialogueText || !row.speaker) continue;
+            const key=JSON.stringify([row.speaker,row.dialogueText]);
+            if (!groups.has(key)) groups.set(key,[]);
+            groups.get(key).push(row);
+        }
+        for (const group of groups.values()) {
+            if (!group.some(row=>row.speakerNote)) continue;
+            const {speaker,dialogueText}=group[0];
+            const turns=lines.filter(line=>line.speaker===speaker && line.text===dialogueText);
+            // Repeated words need as many corresponding turns, in the same modes.
+            if (turns.length!==group.length || turns.some((line,i)=>
+                segment.dialogue[line.cue-1]?.mode ? line.mode!==group[i].mode : line.voiceover!==group[i].voiceover)) continue;
+            turns.forEach((line,i)=>{ if (group[i].speakerNote) line.speakerNote=group[i].speakerNote; });
+        }
+    }
+
     function segmentLines(ctx,shots) {
         const {segment,references,project} = ctx;
         const visible=Array.isArray(shots) && shots.length && shots.every(s=>Array.isArray(s?.visibleCharacterIds))
             ? new Set(shots.flatMap(s=>s.visibleCharacterIds)) : undefined;
         const lines = mapDialogueToSubjects(segment.dialogue || [],references,project.assets,{presence:segment.presence,visible});
+        attachSpeakerNotes(lines,segment);
         const evidence=shots || segment.storyboardData?.shots;
         if (Array.isArray(evidence)) for (const line of lines) resolvePerformedCue(line,ctx,evidence);
         const bound = lines.filter(line=>!line.inlineExtra);
@@ -1764,6 +1791,7 @@
         }
         const sounds = lines.filter(line=>line.inlineExtra && line.speaker && line.text).map(line=>({
             speaker:line.speaker, text:sanitizeSpokenText(line.text),
+            speakerNote:line.speakerNote,
             ...anchoredSound(line,ctx),
         }));
         return {lines,bound,sounds};
@@ -2030,8 +2058,8 @@
         return {
             // studioDocument already binds selected appearances to its asset rows.
             ...(Object.keys(performance).length && {performance:{[id]:performance}}),
-            requiredDialogue:{[id]:bound.map(({characterId,text,voiceover})=>({characterId,text:sanitizeSpokenText(text),voiceover}))},
-            requiredSoundLines:sounds.length ? {[id]:sounds.map(({voice,text})=>({voice,text}))} : {},
+            requiredDialogue:{[id]:bound.map(({characterId,text,voiceover,speakerNote})=>({characterId,text:sanitizeSpokenText(text),voiceover,speakerNote}))},
+            requiredSoundLines:sounds.length ? {[id]:sounds.map(({voice,text,speakerNote})=>({voice,text,speakerNote}))} : {},
             pictureAssetIds:{[id]:references.filter(r=>r.mode==='image' && !r.voiceOnlyInSegment).map(r=>r.id)},
         };
     }
@@ -2070,9 +2098,9 @@
             plannedBeats:plannedBeats?.[segment.id],scenePhotoLayouts,
             ...performanceContext(segment,references,project,{episode}),
             pictureAssetIds:references.filter(r=>r.mode==='image' && !r.voiceOnlyInSegment).map(r=>r.id),
-            dialogue:bound.map(({characterId,speaker,text,mode,voiceover})=>({characterId,
-                speakerName:person(characterId) || speaker,text:sanitizeSpokenText(text),mode,voiceover})),
-            soundLines:sounds.map(({voice,text})=>({voice,text})),messages};
+            dialogue:bound.map(({characterId,speaker,text,mode,voiceover,speakerNote})=>({characterId,
+                speakerName:person(characterId) || speaker,text:sanitizeSpokenText(text),mode,voiceover,speakerNote})),
+            soundLines:sounds.map(({voice,text,speakerNote})=>({voice,text,speakerNote})),messages};
     }
 
     function matchingSegments(response,items) {

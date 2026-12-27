@@ -127,11 +127,15 @@ test('reboard 按段发送声源、前后文和原句，拆句保留内心声且
         assert.deepEqual(data.requestedSegmentIds,['now']);
         assert.equal(data.neighbours.now.previous.endState,'两人走进展厅。');
         assert.equal(data.neighbours.now.next.sourceHead,'她们离开。');
+        assert.equal(data.neighbours.now.previous.boundaryAfter,'time_short');
+        assert.equal(data.neighbours.now.next.boundaryBefore,'parallel');
         assert.equal(data.requiredDialogue.now[0].characterId,'lead');
         assert.equal(data.requiredDialogue.now[0].voiceover,true);
         assert.ok(sys.includes(eng.skills.RUNTIME_RULES.REBOARD_CONTRACT));
         return wrap(board(shot('小晴抬眼',[line('lead','我昨天')]),shot('阿宁转头',[line('friend','真的？')])));
     });
+    ctx.episode.segments[0].boundaryAfter='time_short';
+    ctx.segment.boundaryAfter='parallel';
     const result=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
     assert.equal(result.prompt.match(/off-screen voiceover/g).length,2);
     assert.match(result.prompt,/把信寄走了。/);

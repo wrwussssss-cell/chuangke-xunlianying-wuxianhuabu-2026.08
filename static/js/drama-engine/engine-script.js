@@ -187,6 +187,8 @@
                     dialogueText: content,
                     spoken: countSpokenChars(content),
                     speaker,
+                    // In a phone prefix the parenthesis names the caller, not a stage direction.
+                    ...(note && !isPhonePrefix && {speakerNote:note}),
                     voiceover,
                     mode,
                     headingInfo: currentHeading,
@@ -472,9 +474,11 @@
     // Do not infer a character's visibility from a speaking turn alone.
     function restoreSourceCue(row, original, cast) {
         const cue = original?.speech;
-        if (!original?.labelled || !cue.voiceover || cue.speaker!==row.speech.speaker) return;
-        if (cue.mode!==row.speech.mode) {
-            const label = cue.mode==='inner' ? cue.speaker+'内心声' : cue.text.split(/[：:]/u,1)[0].trim();
+        if (!original?.labelled || cue.speaker!==row.speech.speaker) return;
+        const missingNote = cue.speakerNote && !row.speech.speakerNote && cue.mode===row.speech.mode &&
+            cue.dialogueText===row.speech.dialogueText;
+        if (missingNote || (cue.voiceover && cue.mode!==row.speech.mode)) {
+            const label = cue.mode==='inner' && !cue.speakerNote ? cue.speaker+'内心声' : cue.text.split(/[：:]/u,1)[0].trim();
             const corrected = label+row.text.slice(row.text.search(/[：:]/u));
             const parsed = parseScriptLines(corrected)[0];
             if (label.length<=42 && parsed?.speaker===cue.speaker && parsed.mode===cue.mode) {

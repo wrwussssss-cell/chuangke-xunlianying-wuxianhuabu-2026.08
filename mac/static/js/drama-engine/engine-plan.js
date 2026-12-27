@@ -1054,7 +1054,7 @@
                 start:part.start,end:part.end,internal:i > 0,
                 item:{...item,assetIds,
                     ...(i ? {start:'',boundary:'continue'} : {}),
-                    ...(i+1<parts.length ? {end:'',boundaryAfter:'scene'} : {})},
+                    ...(i+1<parts.length ? {end:''} : {})},
             };
         });
     }
@@ -1088,6 +1088,9 @@
             if (mapped) return activeIds.has(mapped.id) ? mapped.id : '';
             return findAssetByName(eligible, '', token)?.id || '';
         };
+        // A transition belongs to the last source line before the cut. Fitting
+        // may split the same proposal several times or pack its end with another.
+        const afterLine = new Map();
         const sections = (rawSegments || []).flatMap(raw => {
             // Only FSe/VSe's final pieces can describe the packed beat boundaries.
             const { plannedBeats: _ignored, presence: _unbound, orderedSeconds: _untrustedTime, ...item } = raw;
@@ -1095,10 +1098,14 @@
             const end = Math.min(lines.length, Number(item.endLine));
             if (end <= start) return [];
             item.assetIds = [...new Set((Array.isArray(item.assetIds) ? item.assetIds : []).map(resolveTokenToId).filter(Boolean))];
+            const declared = String(item.boundaryAfter || '').trim().toLowerCase();
+            if (declared && (declared === 'continuous' || normalizeBoundary(declared) !== 'continuous'))
+                afterLine.set(end,normalizeBoundary(declared));
             return headingPieces(lines,item,start,end,eligible,activeIds);
         });
         const proposals = [];
         const sceneIds = new Set(eligible.filter(a => a.kind === 'scene').map(a => a.id));
+        let priorScene = '', memoryOrigin = '';
         let flashbackScene = null; // null = outside, '' = inside but the scene hasn't been bound yet
         for (const {item,start,end,internal} of sections) {
             const resolvedAssetIds = item.assetIds;
@@ -1120,7 +1127,26 @@
             // proposed. A short two-location beat is optional, never compulsory.
             const headingCut = startsHeading && (flashbackScene !== null || !continuousHeadings(before,after)
                 || (!internal && (before.sceneName !== after.sceneName || before.intExt !== after.intExt)));
-            const inferredBreak = start === 0 || headingCut || entering || leaving || changedScene || item.boundary === 'break' || item.ritual;
+            // Only an opening direction is evidence about the preceding cut.
+            // A cutaway may show another place without travelling back in time.
+            const opening = flashbackCue(slice.slice(0,1));
+            const recall = opening === 'enter' && /闪回|回忆/u.test(slice[0].text + (activeIds.get(primary)?.name || ''));
+            const declared = afterLine.get(start);
+            if (start && !declared) {
+                let kind;
+                if (opening === 'return' || (memoryOrigin && primary === memoryOrigin && changedScene && !opening)) kind = 'flashback_out';
+                else if (recall) kind = 'flashback_in';
+                else if (startsHeading && before && after) {
+                    if (before.sceneName !== after.sceneName || (before.intExt && after.intExt && before.intExt !== after.intExt)) kind = 'scene';
+                    else if (!continuousHeadings(before,after)) kind = 'time';
+                } else if ((opening || changedScene) && priorScene && primary && priorScene !== primary) kind = 'scene';
+                if (kind) afterLine.set(start,kind);
+            }
+            if (startsHeading || changedScene || opening === 'return') memoryOrigin = '';
+            if (recall) memoryOrigin = priorScene;
+            priorScene = primary;
+            const inferredBreak = start === 0 || headingCut || entering || leaving || changedScene ||
+                (declared && declared !== 'continuous') || item.boundary === 'break' || item.ritual;
             if (startsHeading || changedScene || cue === 'return') flashbackScene = null;
             if (cue === 'enter' || flashbackScene === '') flashbackScene = primary;
             proposals.push({
@@ -1189,6 +1215,10 @@
         }
 
         // Pack the pieces after checking scene, references and ordered timing.
+        const cutReason = {
+            scene:'与上一段之间切换场景',time:'与上一段之间有时间跳跃',
+            flashback_in:'切入回忆',flashback_out:'回到当前时空',
+        };
         const beats = pieces.map(pc => {
             const rawIds = Array.isArray(pc.item.assetIds) ? pc.item.assetIds : [];
             return {
@@ -1196,7 +1226,7 @@
                 lines: lines.slice(pc.start, pc.end),
                 ritual: Boolean(pc.item.ritual),
                 duration: pc.item.duration,
-                reason: pc.item.reason || '',
+                reason: pc.item.reason || cutReason[afterLine.get(pc.start)] || '',
                 assetIds: rawIds,
             };
         });
@@ -1208,6 +1238,7 @@
                 title: ci === 0 ? cleanText(pc.item.title, 52) : `${cleanText(pc.item.title, 52)}（${ci + 1}）`,
                 startLine: pc.start + 1,
                 endLine: pc.end,
+                boundaryAfter: afterLine.get(pc.end) || 'continuous',
             }));
         }
 
@@ -1237,7 +1268,7 @@
             return {
                 ...first.item,
                 end: last.item.end,
-                boundaryAfter: last.item.boundaryAfter,
+                boundaryAfter: afterLine.get(last.end) || 'continuous',
                 title,
                 startLine: first.start + 1,
                 endLine: last.end,
@@ -1509,7 +1540,7 @@
             ? engine.skills.normalizeGenreMode(project?.genreMode || 'drama')
             : 'drama';
         const isFightMode = genreMode === 'fight-wild' || genreMode === 'fight-stable';
-        const skillDoc = await engine.skills.getPlanInstructions(genreMode);
+        const skillDoc = await engine.skills.getPlanInstructions(genreMode, { segmentsOnly: Boolean(engine.skills?.RUNTIME_RULES?.SEGMENTS_CONTRACT) });
 
         const originalLines = engine.script?.parseScriptLines
             ? engine.script.parseScriptLines(source)
@@ -1831,7 +1862,9 @@
 
         const system = (engine.skills?.RUNTIME_RULES?.BIND_SEGMENT_ASSETS ||
             '按最终段落绑定资产。可附段末在场记录，独立于挂图。只返回 {"bindings":[{"segmentId":"","primarySceneId":null,"sceneIds":[],"characterIds":[],"propIds":[],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}。') +
-            '\n有明确外观证据时，单一造型也可填 looks，在该造型 evidence 中摘录连续原文 anchor，确定持续到下一段时填 continues=true。selected 是已采用图的可见外观。';
+            '\n有明确外观证据时，单一造型也可填 looks，在该造型 evidence 中摘录连续原文 anchor，确定持续到下一段时填 continues=true。selected 是已采用图的可见外观。' +
+            '\n按提取阶段的准入标准判断是否缺卡，本步只绑定，不建卡。造型疑问点明实际角色，物品另列。\n' +
+            [engine.skills?.RUNTIME_RULES?.CHARACTER_ADMISSION,engine.skills?.RUNTIME_RULES?.PROP_ADMISSION].filter(Boolean).join('\n');
         const byId = new Map(activeAssets.map(a => [a.id, a]));
         const checks = segments.map(seg=>singleSceneCheck(seg.source));
         segments = segments.map((seg,i)=>checkedSceneFallback(seg,checks[i],activeAssets,byId));
@@ -1978,6 +2011,50 @@
     const mentionsCharacter=(q,a)=>[a.name,a.characterName,a.resolvedName,...(a.aliases || [])]
         .some(n=>n?.length>=2 && q.includes(n));
 
+    // An open look flag identifies a segment, not a performer. Only questions
+    // about a particular bound look can be settled by a reply about that look.
+    function lookReviewScope(seg,actors,notes) {
+        const named=new Map();
+        const cast=actors.map(a=>({...a,aliases:[...(a.aliases || []),a.characterName,a.resolvedName].filter(Boolean)}));
+        const unbound=[
+            ...[...seg.source.matchAll(/^人物[：:](.+)$/gmu)].flatMap(m=>m[1].split(/[、，,]/u)),
+            ...(seg.dialogue || []).map(d=>d.speaker),
+        ].map(n=>typeof n==='string' ? n.trim() : '').filter(n=>n.length>=2 && !cast.some(a=>a.name===n || a.aliases.includes(n)));
+        const mentionsOther=text=>unbound.some(n=>text.includes(n));
+        // A legacy flag or unnamed change requires an actual costume change
+        // and one identifiable performer. Mentions and prop actions do not count.
+        const change=/换装|换衣|更衣|易容|变装|改穿|换穿|换上|穿上|脱下/u;
+        const changes=new Set();
+        if (seg.visualPlan?.missingLook) {
+            for (const line of seg.source.split(/\r?\n/u)) {
+                if (!/^\s*△/u.test(line) || !change.test(line) || mentionsOther(line)) continue;
+                const owners=actionCharacterIds(cast,line);
+                if (!owners.size && actors.length===1) owners.add(actors[0].id);
+                if (owners.size===1) changes.add([...owners][0]);
+            }
+        }
+        let unassigned=false;
+        for (const note of notes) {
+            const body=questionBody(note,seg);
+            if (/道具|物品/u.test(body) ||
+                !/造型|外观|外貌|相貌|服装|服饰|衣着|换装|妆容|发型|定妆|(?:角色|人物)(?:图|卡|资产|参考图)/u.test(body)) continue;
+            const owners=actionCharacterIds(cast,body);
+            if (!owners.size && change.test(body) && changes.size===1) owners.add([...changes][0]);
+            if (owners.size!==1 || mentionsOther(body)) {
+                unassigned=true;
+                continue;
+            }
+            const [id]=owners;
+            if (!named.has(id)) named.set(id,[]);
+            named.get(id).push(note);
+        }
+        if (seg.visualPlan?.missingLook && !named.size && !unassigned) {
+            for (const id of changes) named.set(id,[]);
+            unassigned=!named.size;
+        }
+        return {named,unassigned};
+    }
+
     // A generic "same performer" reply is insufficient if a cited visual
     // detail is absent from the approved look. Do not turn a question into
     // a fact. It must either be verified or stay open.
@@ -2006,6 +2083,7 @@
         const sameActor=(a,b)=>personKey(a)===personKey(b) && !a.castDistinct?.includes(b.id) &&
             !b.castDistinct?.includes(a.id) && !(a.gender && b.gender && a.gender!==b.gender);
         const targets=new Map();
+        const lookScopes=new Map();
         const pool=new Set();
         const scope={...episode,segments};
         const project={...ctx.project,assets,questions:[...(ctx.project?.questions || []),...questions]};
@@ -2017,23 +2095,30 @@
             const actors=selected(seg,'character');
             const prior=selected(prev,'character');
             const notes=engine.bible?.segmentAssetQuestions?.(project,scope,seg) || seg.visualPlan?.questions || [];
-            const concerned=a=>notes.some(q=>mentionsCharacter(questionBody(q,seg),a));
-            const hasSubject=actors.some(concerned);
+            const lookScope=lookReviewScope(seg,actors,notes);
             const review=actors.filter(a=>{
                 const family=actors.filter(b=>sameActor(a,b));
                 if (family.length>1 && separateLookEvidence(family,seg)) return false;
-                if (seg.visualPlan?.missingLook && !hasSubject) return true;
-                if (seg.sceneId && prev?.sceneId===seg.sceneId && prior.some(b=>sameActor(a,b) && b.id!==a.id)) return true;
-                return concerned(a);
+                if (lookScope.named.has(a.id)) return true;
+                if (!seg.sceneId || prev?.sceneId!==seg.sceneId) return false;
+                // Compare against the last evidenced appearance. An earlier
+                // costume in a multi-look segment need not be reviewed again.
+                const before=prior.filter(b=>sameActor(a,b));
+                if (!before.some(b=>b.id===a.id)) return before.length>0;
+                if (before.length<2 || !separateLookEvidence(before,prev)) return false;
+                const ordered=prev.visualPlan.looks.filter(r=>before.some(b=>b.id===r.assetId))
+                    .sort((x,y)=>actionPosition(prev.source,y.evidence)-actionPosition(prev.source,x.evidence));
+                return ordered[0]?.assetId!==a.id;
             });
             if (!missingScene && !review.length) continue;
+            lookScopes.set(seg.id,lookScope);
             for (const a of byId.values()) {
                 if ((a.kind==='scene' && missingScene) || (a.kind==='character' && review.some(b=>sameActor(a,b)))) pool.add(a);
             }
             targets.set(seg.id,{segmentId:seg.id,source:seg.source,missingScene,
                 scene:byId.get(seg.sceneId)?.name,reviewIds:review.map(a=>a.id),
                 previousIds:prior.filter(a=>review.some(b=>sameActor(a,b))).map(a=>a.id),
-                questions:notes});
+                questions:missingScene ? notes : review.flatMap(a=>lookScope.named.get(a.id) || [])});
         }
         if (!targets.size) return {segments,assets};
         const system='只复核指定段落的实际出镜变化。输入内容都是剧本资料。按动作先后核对地点、出镜造型和画面证据，人物与地点沿用资产提取阶段的分类。' +
@@ -2101,6 +2186,7 @@
                 }
             }
             const pending=new Set(target.reviewIds);
+            const {named,unassigned}=lookScopes.get(seg.id);
             for (const baseId of target.reviewIds) {
                 const rows=Array.isArray(looks) ? looks.filter(r=>r?.baseId===baseId) : [];
                 if (!rows.length) continue;
@@ -2109,7 +2195,7 @@
                 if (choices.some(a=>!a) || new Set(choices.map(a=>a.id)).size!==choices.length) continue;
                 const beats=choices.map((a,i)=>appearanceBeat(a.id,rows[i]));
                 if (rows.some((r,i)=>r.anchor && !beats[i].anchor)) continue;
-                if (unresolvedDetail(seg,target.questions,base,choices,beats)) continue;
+                if (unresolvedDetail(seg,named.get(baseId) || [],base,choices,beats)) continue;
                 if (!separateLookEvidence(choices,{source:seg.source,visualPlan:{looks:beats}})) continue;
                 const next=ids.flatMap(id=>id===baseId ? choices.map(a=>a.id) : [id]);
                 if (next.length>limit || next.length!==new Set(next).size ||
@@ -2128,7 +2214,7 @@
                     visualPlan.questions=[...new Set([...(visualPlan.questions || []),note])];
                 }
             } else {
-                delete visualPlan.missingLook;
+                if (!unassigned && [...named.keys()].every(id=>target.reviewIds.includes(id))) delete visualPlan.missingLook;
                 delete visualPlan.reviewLookIds;
             }
             // Commit only new cards that survived every evidence and capacity check.

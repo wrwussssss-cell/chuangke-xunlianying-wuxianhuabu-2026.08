@@ -137,7 +137,9 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
         llm: async (system, user) => {
             assert.match(system, /文戏读取与计划审核合同/u);
             assert.match(system, /48 字/u);
-            assert.match(system, /T ÷ 13\.5/u);
+            assert.match(system, /自然时长除以 15 秒/u);
+            assert.match(system, /闪回仍是硬边界/u);
+            assert.doesNotMatch(system, /T ÷ 13\.5|先标记硬边界|将模板大纲交付为计划卡|单人场景的 OS/u);
             const parsed = JSON.parse(user.slice(user.indexOf("{")));
             assert.match(user,/^请划分这一集/u);
             assert.equal(parsed.assets.filter(a=>a.kind==='character').length,2);
@@ -701,4 +703,39 @@ test('修复：同行内心声不再污染开口对白、纯闪回自动剔除�
     assert.doesNotMatch(vRes.prompt, /陈夕/u);
     assert.match(vRes.prompt, /<Subject 3>是白曦家门口（回忆·日）场景。/u);
     assert.match(vRes.prompt, /\[Shot 2\]\n画面切到<Subject 4>白曦家小客厅（回忆·日）场景。/u);
+});
+
+test('行号装段把换场、跨时和闪回落在前段末尾，保留指定边界和同场容量切口',async()=>{
+    const {plan}=loadCleanEngine();
+    const rooms=['车间','仓库','旧校舍（闪回）'].map((name,i)=>({id:'r'+i,name,kind:'scene'}));
+    const rows=['1-1、车间 日 内','△关灯。','1-2、仓库 日 内','△搬运货物。',
+        '1-3、仓库 夜 内','△关门。','△（闪回）穿过旧校舍。','△她抬起头。','△离开仓库。'];
+    const cuts=[[1,2,0],[3,4,1],[5,6,1],[7,7,2],[8,8,1],[9,9,1]];
+    const proposed=cuts.map(([startLine,endLine,id])=>({startLine,endLine,assetIds:['r'+id],boundary:'break'}));
+    const run=async segments=>{
+        let n=0;
+        const result=await plan.planEpisodeAndAssets({episode:{id:'e'},project:{assets:rooms},
+            scriptText:rows.join('\n'),uid:()=>String(++n),enableTwoStepBinding:false,llm:async()=>({segments})});
+        return Array.from(result.segments,s=>s.boundaryAfter);
+    };
+    assert.deepEqual(await run(proposed),['scene','time','flashback_in','flashback_out','continuous','continuous']);
+    assert.deepEqual(await run(proposed.map((s,i)=>({...s,boundaryAfter:['match','continuous','sound_lead'][i]}))),
+        ['match','continuous','sound_lead','flashback_out','continuous','continuous']);
+});
+
+test('同一长提案拆成多段只在原末行保留末界，短插镜和同场普通切口不标成闪回',()=>{
+    const {script,plan}=loadCleanEngine();
+    const rooms=[{id:'a',kind:'scene',name:'车站'},{id:'b',kind:'scene',name:'大厅'}];
+    const fit=(rows,proposals)=>Array.from(plan.fitStudioProposals(script.parseScriptLines(rows.join('\n')),proposals,15,rooms),
+        s=>[s.endLine,s.boundaryAfter]);
+    assert.deepEqual(fit(['△静默 9 秒。','△停顿 9 秒。','△黑场 9 秒。'],
+        [{startLine:1,endLine:3,assetIds:['a'],boundaryAfter:'time_long'}]),
+        [[1,'continuous'],[2,'continuous'],[3,'time_long']]);
+    assert.deepEqual(fit(['1-1、车站 日 内','△停顿 10 秒。','1-2、车站 夜 内','△等车。'],
+        [{startLine:1,endLine:4,assetIds:['a'],boundaryAfter:'parallel'}]),[[2,'time'],[4,'parallel']]);
+    assert.deepEqual(fit(['△等车。','△（闪切）大厅钟面。','△候车。','△抬头。'],
+        ['a','b','a','a'].map((id,i)=>({startLine:i+1,endLine:i+1,assetIds:[id],boundary:'break'}))),
+        [[1,'scene'],[2,'scene'],[3,'continuous'],[4,'continuous']]);
+    assert.deepEqual(fit(['△等车。','△抬头。'],[{startLine:1,endLine:1,assetIds:['a'],boundaryAfter:'match'},
+        {startLine:2,endLine:2,assetIds:['a']}]),[[1,'match'],[2,'continuous']]);
 });

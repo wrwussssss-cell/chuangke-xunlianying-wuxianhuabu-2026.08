@@ -254,3 +254,76 @@ test('拆段保存前排除另一角色的造型引文，不让错误绑定成�
         }});
     assert.deepEqual(Array.from(result.segments[0].visualPlan.looks,b=>b.assetId),['guard']);
 });
+
+async function planLooks(rows,answer=[]) {
+    const {plan,skills}=setup();
+    const changed={...actor,id:'newSuit',characterName:'周良',name:'周良（工作服）'};
+    const episode={id:'episode',adaptedScript:rows.map(r=>r.source).join('\n')};
+    const project={assets:[actor,changed,scene],episodes:[episode],genreMode:'drama-30s'};
+    let counter=0,policy='';
+    const calls=[];
+    const out=await plan.planEpisodeAndAssets({project,episode,uid:()=>String(++counter),newAsset:a=>({...a,id:'made'}),
+        llm:async(system,input)=>{
+            const msg=JSON.parse(input.slice(input.indexOf('{')));
+            if (msg.lines) {
+                let line=0;
+                return {segments:rows.map(r=>({startLine:line+1,endLine:line+=r.source.split('\n').length,
+                    assetIds:[...r.ids,'plant']}))};
+            }
+            if (msg.operation==='bind-segment-assets') {
+                policy=system;
+                return {bindings:rows.map((r,i)=>({segmentId:msg.segments[i].id,primarySceneId:'plant',
+                    characterIds:r.ids,...r.binding}))};
+            }
+            calls.push(msg);
+            return {segments:msg.segments.map(s=>({segmentId:s.segmentId,looks:answer}))};
+        }});
+    assert.ok(policy.includes(skills.RUNTIME_RULES.CHARACTER_ADMISSION));
+    assert.ok(policy.includes(skills.RUNTIME_RULES.PROP_ADMISSION));
+    return {...out,calls};
+}
+
+test('同场衔接末次造型，物品疑问和未建卡的群像都不转给同段演员',async()=>{
+    const q='周良收起的茶杯缺少道具资产。', extras='围观群众入镜，缺少角色造型资产。';
+    const r=await planLooks([
+        {source:'△周良脱下灰衣。\n△周良穿上工作服。',ids:['worker','newSuit'],binding:{looks:[
+            {assetId:'newSuit',evidence:'周良穿上工作服'},{assetId:'worker',evidence:'周良脱下灰衣'}]}},
+        {source:'△周良收起茶杯。',ids:['newSuit'],binding:{questions:[q]}},
+        {source:'人物：周良、围观群众\n△周良打开窗户，围观群众散开。',ids:['newSuit'],
+            binding:{missingLook:true,questions:[extras]}},
+    ]);
+    assert.equal(r.calls.length,0);
+    assert.equal(r.assets.length,3);
+    assert.equal(r.segments[0].visualPlan.looks.length,2);
+    assert.equal(r.segments[1].visualPlan.missingLook,undefined);
+    assert.equal(r.segments[2].visualPlan.missingLook,true);
+    assert.equal(r.segments[2].visualPlan.reviewLookIds,undefined);
+    assert.ok(r.questions.includes(q) && r.questions.includes(extras));
+});
+
+test('演员补正成功不能消除另一实际出镜者的缺卡，保留物品问题且防短名误认',async()=>{
+    const gap='周良平出镜，缺少独立造型。', item='周良手里的「扳手」缺物品图。';
+    const r=await planLooks([{source:'人物：周良、周良平\n△'+action+'。\n△周良拿起扳手，周良平在门口等候。',
+        ids:['worker'],binding:{missingLook:true,questions:[gap,item,note]}}],[row]);
+    assert.equal(r.calls.length,1);
+    assert.deepEqual(r.calls[0].segments[0].reviewIds,['worker']);
+    assert.deepEqual(r.calls[0].segments[0].questions,[note]);
+    assert.ok(r.segments[0].assets.includes('made'));
+    assert.equal(r.segments[0].visualPlan.missingLook,true);
+    assert.equal(r.segments[0].visualPlan.reviewLookIds,undefined);
+    assert.ok(r.questions.includes(gap) && r.questions.includes(item));
+});
+
+test('仅标记缺造型的旧回包需要换装证据，普通动作不能触发补正',async()=>{
+    const basic={ids:['worker'],binding:{missingLook:true}};
+    const still=await planLooks([{...basic,source:'△他坐下。'}]);
+    assert.equal(still.calls.length,0);
+    assert.equal(still.segments[0].visualPlan.missingLook,true);
+    for (const questions of [[],['换装后缺少第二套造型。']]) {
+        const changed=await planLooks([{...basic,source:'△他换上工作服。',binding:{missingLook:true,questions}}],
+            [{baseId:'worker',assetId:'newSuit',evidence:'换上工作服'}]);
+        assert.deepEqual(changed.calls[0].segments[0].reviewIds,['worker']);
+        assert.ok(changed.segments[0].assets.includes('newSuit'));
+        assert.equal(changed.segments[0].visualPlan.missingLook,undefined);
+    }
+});

@@ -1113,3 +1113,15 @@ test('场景提取共用原文语境，普通物件按独立剧情用途及可�
     assert.equal(eng.skills.isExcludedEverydayProp('钱包',{role:'归还失主的关键证据'}),false);
     assert.equal(eng.skills.isExcludedEverydayProp('手机',{visibleText:['清单']}),false);
 });
+
+test('a running storyboard receives the directing sections, not the upstream planner or its alternate speech contract', async () => {
+    const {skills} = createEngineSandbox();
+    const full = await skills.getPlanInstructions();
+    const board = await skills.getVideoPromptInstructions('drama');
+    assert.match(full,/先标记硬边界/);
+    assert.doesNotMatch(board,/先标记硬边界|单人默认画内|首次编排默认仅|须正式绑定所有说话人|修复计划（调用一次文本模型）|当前只交付可审核的资产清单/);
+    for (const part of ['人物站位与连续性','段间过渡','说话名单与声线','Shot设计','12秒 | 4–6','依观众的注意力换取景','已确认格式示例','says in an off-screen voiceover','交付前检查']) {
+        assert.ok(board.includes(part),part);
+    }
+    assert.equal(await skills.getPlanInstructions(),full);
+});
