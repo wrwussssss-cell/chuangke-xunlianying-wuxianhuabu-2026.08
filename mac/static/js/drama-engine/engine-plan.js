@@ -171,7 +171,7 @@
 
     // Resolve the whole extraction before inserting cards. A detail can be
     // returned before its parent, or two rooms may both contain the same item.
-    function orderedScenes(rows) {
+    function orderedScenes(rows, previous=[]) {
         const scenes=rows || [];
         const pending=new Set(scenes);
         const order=[];
@@ -184,7 +184,22 @@
             order.push(scene);
         }
         scenes.forEach(visit);
-        return order;
+        // An earlier episode can introduce a view before its containing
+        // space. Link only a unique pair, never reconcile two old cards.
+        const prior=previous.filter(s=>s?.name && !s.archived && !s.deletedAt && (!s.kind || s.kind==='scene'));
+        if (!prior.length) return order;
+        const contains=(space,detail)=>sceneDetailOf(space,detail) && compatibleScenes(space,detail);
+        return order.map(space=>{
+            if (!space?.name || space.assetId || !space.inventory?.length) return space;
+            const details=prior.filter(s=>contains(space,s));
+            if (details.length!==1) return space;
+            const [detail]=details;
+            if (order.some(s=>s!==space && s?.name && contains(s,detail)) ||
+                prior.some(s=>contains(s,detail) || (compatibleScenes(s,space) &&
+                    sceneLabel(s.name).place===sceneLabel(space.name).place))) return space;
+            const aliases=Array.isArray(space.aliases) ? space.aliases : [];
+            return {...space,aliases:[...new Set([...aliases,detail.name])]};
+        });
     }
 
     // This definition goes to the existing scene description field. Keep
@@ -200,14 +215,17 @@
         if (anchors) facts.spatialAnchors=anchors;
         const lighting=base?.lighting || extra?.lighting;
         if (lighting) facts.lighting=lighting;
-        const description=join(base?.description,extra?.description);
+        const left=cleanText(base?.description,2800),right=cleanText(extra?.description,2800);
+        const description=left.includes(right) ? left : right.includes(left) ? right : join(left,right);
         if (description) facts.description=description;
         return facts;
     }
 
-    function sceneDescription(asset) {
+    function sceneDescription(asset,project) {
         if (asset.kind!=='scene') return asset.description || '';
-        const facts=sceneFacts(asset);
+        // An adopted card keeps the image's original definition. Later
+        // episodes can still contribute facts to the shared project entry.
+        const facts=sceneFacts(asset,project?.bible && engine.bible?.findBibleEntry?.(project,asset));
         let text=facts.description || '';
         for (const part of [facts.spatialAnchors,facts.lighting,...(facts.inventory || []),...(facts.visibleText || [])]) {
             if (part && !text.includes(part)) text+=(text ? '\n' : '')+part;
@@ -445,7 +463,7 @@
         };
 
         for (const c of (extracted?.characters || [])) upsert('character', c);
-        for (const s of orderedScenes(extracted?.scenes)) upsert('scene', s);
+        for (const s of orderedScenes(extracted?.scenes,next)) upsert('scene', s);
         for (const p of (extracted?.props || [])) {
             const pName = cleanText(typeof p === 'string' ? p : p?.name, 80);
             if (pName && engine.skills?.isExcludedEverydayProp?.(pName,p)) continue;
@@ -1659,7 +1677,7 @@
                 ...(a.localNames?.length ? {episodeNames:a.localNames} : {}),
                 kind: a.kind,
                 name: a.name,
-                description: sceneDescription(a),
+                description: sceneDescription(a,project),
             };
         });
 
@@ -1769,6 +1787,7 @@
                     episode: {...episode, adaptedScript:source},
                     segments,
                     assets: visualAssets,
+                    project,
                     llm,
                     message,
                     context,
@@ -1953,7 +1972,7 @@
     }
 
     // The existing binding request also carries 3.0.9 scene continuity, with no extra model call.
-    async function bindEpisodeSegmentsPass({ episode, segments, assets, llm, message, context = '', referenceLimit = 6, onQuestions }) {
+    async function bindEpisodeSegmentsPass({ episode, segments, assets, project, llm, message, context = '', referenceLimit = 6, onQuestions }) {
         const activeAssets = (assets || []).filter(activeVisualAsset);
         // The submission route's capacity is independent of VSe's 6-reference packing limit.
         const limit = referenceLimit === 8 ? 8 : 6;
@@ -1991,7 +2010,7 @@
                 id: a.id,
                 kind: a.kind,
                 name: a.name,
-                description: cleanText(sceneDescription(a), 2000),
+                description: a.kind==='scene' ? sceneDescription(a,project) : cleanText(a.description,2000),
                 ...engine.bible?.lookContext?.(a),
                 ...(a.localNames?.length ? {episodeNames:a.localNames} : {}),
             })),
@@ -2029,14 +2048,19 @@
                     const sources=checkedVoiceSources(choices,b.voiceSources);
                     if (sources.length) state.presence={...state.presence,voiceSources:sources};
                 }
-                if (!['primarySceneId','sceneIds','characterIds','propIds'].some(key => Object.hasOwn(b, key))) {
+                // A binding requires an explicit primary scene or null. Keep the
+                // checked candidates on an incomplete reply, including cutaways.
+                const missingPrimary = b.primarySceneId === null;
+                if (!Object.hasOwn(b,'primarySceneId') || (!missingPrimary && byId.get(b.primarySceneId)?.kind !== 'scene')) {
+                    if (['primarySceneId','sceneIds','characterIds','propIds'].some(key => Object.hasOwn(b,key))) {
+                        warn('主场景字段缺失或无效，已保留拆段时的候选参考。');
+                    }
                     return {...seg, ...state};
                 }
                 const validOfKind = (list, kind) => [...new Set((Array.isArray(list) ? list : []).filter(id => byId.get(id)?.kind === kind))];
-                const missingPrimary = b.primarySceneId === null;
                 const invalid = [['sceneIds','scene'],['characterIds','character'],['propIds','prop']].some(([key,kind]) =>
                     Object.hasOwn(b,key) && (!Array.isArray(b[key]) || b[key].some(id => byId.get(id)?.kind !== kind)));
-                if (invalid || (b.primarySceneId && byId.get(b.primarySceneId)?.kind !== 'scene')) {
+                if (invalid) {
                     warn('已忽略不存在、已移除或类型不匹配的绑定，请复核本段参考。');
                 }
                 const check = checks[index];
@@ -2056,17 +2080,10 @@
                 const reqChars = requiredSpeakerIds(activeAssets,seg.dialogue,selectedChars,seg.assets || []);
                 const chars = [...new Set([...reqChars, ...selectedChars])];
                 const props = validOfKind(b.propIds, 'prop');
-                // null explicitly reports a missing location. Only legacy replies omitting
-                // the field altogether may inherit a previously verified scene.
-                let finalSceneId = validOfKind([b.primarySceneId], 'scene').filter(usable)[0] || '';
-                if (!usable(b.primarySceneId)) finalSceneId = matchingScene(activeAssets,check);
-                finalSceneId ||= scenes[0] || '';
-                if (!finalSceneId && !Object.hasOwn(b,'primarySceneId')) {
-                    const heading = engine.script?.extractScriptHeadings?.(seg.source)?.[0];
-                    finalSceneId = findSceneForHeading(activeAssets,heading)?.id || validOfKind([seg.sceneId],'scene').filter(usable)[0] || '';
-                }
+                const primary = usable(b.primarySceneId) ? b.primarySceneId : matchingScene(activeAssets,check);
+                const finalSceneId = primary || scenes[0] || '';
                 const sceneMode=missingPrimary && b.sceneMode==='none' ? 'none' :
-                    !finalSceneId && Object.hasOwn(b,'primarySceneId') ? 'missing' : '';
+                    !finalSceneId ? 'missing' : '';
                 if (!finalSceneId && sceneMode!=='none') warn(sceneGapNotice);
                 if (chars.length > 5) warn('人物超过 5 个，请核对说话人与出镜角色。');
                 const combined = [...new Set([...chars.slice(0,5), finalSceneId, ...scenes, ...props].filter(Boolean))];
@@ -2231,7 +2248,7 @@
             '仅返回 {"segments":[{"segmentId":"","scene":{"assetId":"","evidence":""},"looks":[{"baseId":"","assetId":"","evidence":"","anchor":"","continues":false}]}]}。';
         const payload={operation:'supplement-visual-bindings',segments:[...targets.values()],
             assets:[...pool].map(a=>({id:a.id,kind:a.kind,name:a.name,
-                definition:cleanText(a.kind==='scene' ? sceneDescription(a) : a.appearance || a.description,a.kind==='scene' ? 2000 : 240),
+                definition:a.kind==='scene' ? sceneDescription(a,project) : cleanText(a.appearance || a.description,240),
                 stageLook:a.stageLook || engine.bible?.findBibleEntry?.(project,a)?.stageLook,
                 selected:engine.bible?.lookContext?.(a)?.selected}))};
         let raw;
@@ -2364,7 +2381,7 @@
             style: project?.style || '真人写实',
             projectBible: project?.bible || undefined,
             existingAssets: (project?.assets || []).filter(a => !a.archived && !a.deletedAt).map(a =>
-                engine.bible?.catalogEntry?.(a,episode.id) || {id:a.id,kind:a.kind,name:a.name,description:a.description || ''}),
+                engine.bible?.catalogEntry?.(a,episode.id,project) || {id:a.id,kind:a.kind,name:a.name,description:a.description || ''}),
             otherEpisodes: otherEpisodes.length ? otherEpisodes : undefined,
             segments: segments.map((s, i) => ({
                 index: i + 1,
@@ -2433,6 +2450,21 @@
             const headings = engine.script?.extractScriptHeadings ? engine.script.extractScriptHeadings(seg.source) : [];
             const bound = bindSegmentAssets(binding, seg.dialogue || [], bindingAssets, seg.source, headings[0] || null);
             const explicitNull=binding.scene===null;
+            // Rescans use names, not the second pass's primarySceneId. A
+            // character-only correction must not infer a new location from
+            // a partial heading or overwrite the segment's ordered cutaways.
+            const proposed=[binding.scene,...(Array.isArray(binding.scenes) ? binding.scenes : []),
+                ...(Array.isArray(binding.assetIds) ? binding.assetIds : [])];
+            const selected=proposed.some(label=>typeof label==='string' && findAssetByName(bindingAssets,'scene',label));
+            const keepScenes=!explicitNull && !selected && fallback.sceneId && assetsById.get(fallback.sceneId)?.kind==='scene';
+            if (keepScenes) {
+                const chosen=bound.assets.filter(id=>assetsById.get(id)?.kind!=='scene');
+                const saved=fallback.assets.filter(id=>assetsById.get(id)?.kind==='scene');
+                const wanted=new Set([...chosen,...saved]);
+                bound.sceneId=fallback.sceneId;
+                // Keep picture numbers stable when the same assets remain.
+                bound.assets=[...fallback.assets.filter(id=>wanted.delete(id)),...wanted];
+            }
             const sceneId = explicitNull ? '' : bound.sceneId || fallback.sceneId;
             const noProps = [binding.props,binding.assetIds].some(values=>Array.isArray(values) && !values.length);
             const assets = (bound.assets.length ? bound.assets : fallback.assets)
@@ -2489,6 +2521,7 @@
         findMergeTarget,
         orderedScenes,
         sceneFacts,
+        sceneDetailOf,
         sceneDescription,
         scenePeriod,
         compatibleScenes,

@@ -181,7 +181,7 @@ test('重识别明确缺场景不继承旧图，有历史成片的段落与用�
 });
 
 // Check the actual candidate list before a second model reply can hide a lost reference.
-async function sceneProposal(source,names,assetIds,expected) {
+async function sceneProposal(source,names,assetIds,expected,binding,final=expected) {
     const {plan}=setup();
     const cards=names.map((name,i)=>({id:'room'+i,name,kind:'scene'}));
     const episode={id:'e',adaptedScript:source};
@@ -191,12 +191,13 @@ async function sceneProposal(source,names,assetIds,expected) {
             const body=JSON.parse(input.slice(input.indexOf('{')));
             sent.push(body);
             if (body.lines) return {segments:[{startLine:1,endLine:body.lines.length,assetIds}]};
-            return {bindings:[]};
+            return {bindings:binding ? [{segmentId:'part',...binding}] : []};
         }});
     assert.deepEqual(sent[0].assets.map(a=>a.id),['A01','A02']);
     assert.deepEqual(sent[1].segments[0].candidateAssetIds,expected);
-    assert.equal(result.segments[0].sceneId,expected[0]);
-    assert.deepEqual(plain(result.segments[0].assets),expected);
+    assert.equal(result.segments[0].sceneId,final[0] || '');
+    assert.deepEqual(plain(result.segments[0].assets),final);
+    return result;
 }
 
 test('宽泛场头只与第二张图部分重名时，保留主场景及切镜顺序',async()=>{
@@ -207,6 +208,47 @@ test('宽泛场头只与第二张图部分重名时，保留主场景及切镜�
 test('宽泛场头不替换已选的同阶段单图，也不追加未出镜的相邻地点',async()=>{
     await sceneProposal('1-1、展馆外 日 外\n△她在门廊尽头的坡道上停下脚步。',
         ['展馆入口与坡道（日）','展馆外石桥（日）'],['A01'],['room0']);
+});
+
+test('复绑只回人物、道具或次景时，不把宽泛场头或次景提升为主景',async()=>{
+    const source='1-1、展馆外 日 外\n△她沿门廊走下坡道，踏上石桥。';
+    const names=['展馆入口与坡道（日）','展馆外石桥（日）'];
+    for (const binding of [{characterIds:[],propIds:[]},{sceneIds:['room1']},{sceneIds:[]},
+        {primarySceneId:'removed',sceneIds:['room1']}]) {
+        const result=await sceneProposal(source,names,['A01','A02'],['room0','room1'],binding);
+        assert.ok(result.questions.some(q=>q.includes('主场景')));
+    }
+    await sceneProposal(source,names,['A01'],['room0'],{characterIds:[]});
+});
+
+test('复绑缺主景时保留已纠正的昼夜版本和旧集原有图版',async()=>{
+    const {plan}=setup();
+    const cards=[{...room,id:'am',name:'码头（白天）',versions:[{id:'v1',url:'day.png'}]},
+        {...room,id:'pm',name:'码头（夜）'}];
+    const source='2-1、码头 白天 外\n△她上船了。';
+    const previous={id:'old',sceneId:'pm',assets:['pm'],versions:{pm:'v1'}};
+    const segment={id:'new',source,sceneId:'pm',assets:['pm']};
+    const episode={id:'e2',segments:[segment]};
+    const project={assets:cards,episodes:[{id:'e1',segments:[previous]},episode]};
+    const saved=plain(project);
+    const [bound]=await plan.bindEpisodeSegmentsPass({project,episode,segments:episode.segments,assets:cards,
+        llm:async()=>({bindings:[{segmentId:segment.id,sceneIds:['pm']}]})});
+    assert.equal(bound.sceneId,'am');
+    assert.deepEqual(plain(bound.assets),['am']);
+    assert.deepEqual(plain(project),saved);
+});
+
+test('复绑有明确主景时按本次选择替换，明确无需场景时不恢复候选',async()=>{
+    const source='1-1、展馆外 日 外\n△她沿门廊走下坡道，踏上石桥。';
+    const names=['展馆入口与坡道（日）','展馆外石桥（日）'];
+    for (const [binding,expected] of [
+        [{primarySceneId:'room1',sceneIds:['room0']},['room1','room0']],
+        [{primarySceneId:'room1',sceneIds:[]},['room1']],
+        [{primarySceneId:'room0'},['room0']],
+        [{primarySceneId:null,sceneMode:'none',sceneIds:[]},[]],
+    ]) {
+        await sceneProposal(source,names,['A01','A02'],['room0','room1'],binding,expected);
+    }
 });
 
 test('明确场头仍排除同地错时图，并纠正同一建筑中选错的独立房间',async()=>{

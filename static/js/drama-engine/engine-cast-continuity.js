@@ -126,6 +126,8 @@
         const index = project.episodes?.findIndex(e=>e.id===ep.id) ?? -1;
         const last = project.episodes?.[index-1]?.segments?.findLast(s=>!s.archived && !s.deletedAt);
         const headings = engine.script?.extractScriptHeadings?.(ep.adaptedScript) || [];
+        const verifiedHeading = (h,id) => verifiedScenes.some(v=>v.assetId===id &&
+            v.aliases.includes(h.fullLabel) && (!v.intExt || !h.intExt || v.intExt===h.intExt));
         const script = [ep.adaptedScript, ep.originalSource, ep.script,...(ep.segments || []).map(s=>s.source)].filter(Boolean);
         const rows = Array.isArray(links) ? links.filter(l=>l && typeof l.name==='string' && l.name.trim() &&
             typeof l.assetId==='string' && typeof l.evidence==='string' && l.evidence.trim() &&
@@ -167,8 +169,7 @@
                 if (kind === 'character' && !sameLook(source,target)) return;
                 if (kind === 'scene') {
                     const direct = headings.filter(h=>h.sceneName===source.name || h.fullLabel===source.name);
-                    if (!target.aliases?.includes(source.name) && direct.some(h=>!verifiedScenes.some(v=>v.assetId===target.id &&
-                        v.aliases.includes(h.fullLabel) && (!v.intExt || !h.intExt || v.intExt===h.intExt)))) return;
+                    if (!target.aliases?.includes(source.name) && direct.some(h=>!verifiedHeading(h,target.id))) return;
                     const heading = direct[0];
                     if (!engine.plan.compatibleScenes({...source,timeOfDay:source.timeOfDay || heading?.timeOfDay,
                         intExt:source.intExt || heading?.intExt},target)) return;
@@ -180,8 +181,16 @@
                 // An echoed card is not a second persistent scene ID.
                 const catalogue = kind==='scene' && existing.some(a=>a.id===link.assetId) ? existing : pool;
                 const targets = catalogue.filter(a=>a.id===link.assetId);
-                const sources = incoming.filter(a=>a.name===link.name);
-                if (targets.length !== 1 || sources.length > 1 || existing.some(a=>a.name===link.name)) continue;
+                if (targets.length !== 1) continue;
+                // A verified heading can be cited by its short or full label.
+                // Resolve the actual row before falling back to an unlisted alias.
+                const heading = kind==='scene' && headings.find(h=>
+                    (link.name===h.sceneName || link.name===h.fullLabel) &&
+                    link.evidence.includes(h.raw) && verifiedHeading(h,link.assetId));
+                const matches = a=>a.name===link.name || (heading && (a.name===heading.sceneName || a.name===heading.fullLabel));
+                const sources = incoming.filter(matches);
+                if (sources.length > 1 || existing.some(matches)) continue;
+                if (heading && sources.length && !engine.plan.compatibleScenes(sources[0],{...heading,name:heading.fullLabel})) continue;
                 const target = targets[0];
                 if (!unlisted.has(link.name)) unlisted.set(link.name,{kind,name:link.name});
                 const source = sources[0] || unlisted.get(link.name);

@@ -10,13 +10,16 @@ function harness(){
         vm.runInContext(readFileSync(url,'utf8'),env,{filename:name});
     }
     const {bible,plan,skills,script}=env.DramaEngine;
-    skills.getAssetPlanningInstructions=skills.getAssetPromptInstructions=async()=>'';
+    skills.getPlanInstructions=skills.getAssetPlanningInstructions=skills.getAssetPromptInstructions=async()=>'';
     let seq=0;
-    async function extract(episode,assets,assetLinks=[],prior={}){
+    async function extract(episode,assets,assetLinks=[],prior={},observe){
         const project={assets:[],...prior,episodes:[...(prior.episodes || []),episode]};
         const result=await bible.buildOrMergeProjectBible({
             episode,project,newAsset:a=>({...a,id:'room-'+(++seq),versions:[]}),
-            llm:async()=>structuredClone({assets,assetLinks}),
+            llm:async(_,text)=>{
+                observe?.(JSON.parse(text.slice(text.indexOf('{'))));
+                return structuredClone({assets,assetLinks});
+            },
         });
         return structuredClone({...project,...result});
     }
@@ -175,4 +178,71 @@ test('只有名称与描述的回包也能经同批原文关联复用。无独�
     assert.ok(space.aliases.includes(view.name));
     assert.match(space.description,/蓝色风向标/u);
     assert.ok(result.assets.some(a=>a.name===other.name));
+});
+
+const next={id:'e2',title:'复工',adaptedScript:'2-1、明湖印坊 日 内\n△她回到压印台前，检查东墙旁的铜定位尺。'};
+
+test('分两次追加，局部先于明确包含它的主景。保留旧卡、已采用图和旧段固定版本',async()=>{
+    const {extract,plan}=harness();
+    const prior=await extract(first,[close]);
+    const old=prior.assets[0];
+    Object.assign(old,{prompt:'旧稿',adopted:'a',versions:[{id:'a',url:'a.png'}]});
+    prior.episodes[0].segments=[{id:'saved',assets:[old.id],sceneId:old.id,versions:{[old.id]:'a'}}];
+    const result=await extract(next,[{...hall,inventory:['压印台','排字架']}],[],structuredClone(prior));
+    assert.equal(result.bible.scenes.length,1);
+    assert.deepEqual(result.assets.map(a=>a.id),[old.id]);
+    assert.equal(plan.findAssetByName(result.assets,'scene',hall.name)?.id,old.id);
+    assert.deepEqual(result.assets[0].versions,old.versions);
+    assert.deepEqual(result.episodes[0],prior.episodes[0]);
+    const again=await extract({...next,id:'e3'},[room('B1','明湖印坊的排字架')],[],JSON.parse(JSON.stringify(result)));
+    assert.equal(again.bible.scenes.length,1);
+    assert.deepEqual(again.assets.map(a=>a.id),[old.id]);
+});
+
+test('旧局部可能属于两处主景或时段不一致，追加时不猜测归属',async()=>{
+    const {extract}=harness();
+    const prior=await extract(first,[close]);
+    const east={...hall,id:'A3',name:'东区明湖印坊'},west={...hall,id:'A4',name:'西区明湖印坊'};
+    for(const batch of [[east,west],[west,east],[{...hall,timeOfDay:'夜'}],[{...hall,intExt:'外'}]]){
+        const result=await extract(next,batch,[],prior);
+        assert.equal(result.assets.length,1+batch.length);
+        assert.equal(result.bible.scenes.length,1+batch.length);
+    }
+});
+
+test('已有图追加新陈设，绑定、重开再提取和重新识别均能读取总表，原有版本不改',async()=>{
+    const {extract,plan}=harness();
+    const prior=await priorWithPicture(extract);
+    const longView={...close,description:'远端天窗下固定老式灯具。'.repeat(178)+close.description};
+    const project=JSON.parse(JSON.stringify(await extract(next,[longView],[],prior)));
+    const [card]=project.assets;
+    assert.equal(project.assets.length,1);
+    const segments=[{id:'s',source:next.adaptedScript,assets:[card.id],sceneId:card.id,dialogue:[]}];
+    const bindings=[{segmentId:'s',primarySceneId:card.id,sceneIds:[card.id],characterIds:[],propIds:[]}];
+    function check(rows){
+        const data=rows.find(a=>a.id===card.id);
+        for(const part of ['北墙开天窗','压印台紧靠东墙','铜定位尺','台面为整块硬木'])assert.ok(data.description.includes(part),part);
+    }
+    const requests=[];
+    await plan.bindEpisodeSegmentsPass({episode:next,segments,assets:project.assets,project,
+        llm:async(_,text)=>{requests.push(JSON.parse(text).assets);return {bindings};}});
+    await extract({...next,id:'e3'},[],[],project,data=>requests.push(data.existingAssets));
+    await plan.reextractEpisodeAssets({episode:{...next,segments},project,
+        llm:async(_,text)=>{requests.push(JSON.parse(text).existingAssets);return {assets:[],bindings};}});
+    assert.equal(requests.length,3);
+    requests.forEach(check);
+    for(const key of ['name','description','prompt','adopted','versions'])assert.deepEqual(card[key],prior.assets[0][key]);
+    assert.deepEqual(project.episodes[0],prior.episodes[0]);
+});
+
+test('两集描述开头一致，保留后半段新空间信息且重复识别不重复追加',async()=>{
+    const {extract}=harness();
+    const brief='墙面保留早期木雕，天窗正对入口。'.repeat(10);
+    const prior=await extract(first,[{...hall,description:brief}]);
+    const additions=[{...hall,description:brief+'靠窗另有松木柜。'}];
+    const result=await extract(next,additions,[],prior);
+    const again=await extract({...next,id:'e3'},additions,[],result);
+    const entry=again.bible.scenes[0];
+    assert.equal(entry.description,additions[0].description);
+    assert.equal(again.assets[0].description,entry.description);
 });

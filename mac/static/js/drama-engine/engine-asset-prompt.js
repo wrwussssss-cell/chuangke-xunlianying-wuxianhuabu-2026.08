@@ -358,7 +358,7 @@
             ratio: asset.kind === 'prop' ? undefined : '16:9',
             target: { name: asset.name, description, ...prop },
             others: (project?.assets || []).filter(a => a.kind === asset.kind && a.id !== asset.id && !a.archived)
-                .map(a => ({ name: a.name, description: engine.plan?.sceneDescription?.(a) || a.description || '' })),
+                .map(a => ({ name: a.name, description: engine.plan?.sceneDescription?.(a,project) || a.description || '' })),
             episodes,
             ...(characterNotes.length ? { characterNotes } : {}),
         };

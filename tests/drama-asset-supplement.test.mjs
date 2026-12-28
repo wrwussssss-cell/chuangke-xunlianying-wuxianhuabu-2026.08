@@ -300,6 +300,51 @@ test('明确的本集别名复用要核对原场头、位置与动作，证据�
     assert.equal((await run([link],[{...saved,name:'北港库房（夜）'}])).assets.length,2);
     assert.equal((await run([link,{...link,assetId:'other'}],[saved,{...saved,id:'other',name:'旧仓库（白天）'}])).assets.length,3);
 });
+test('已核实的同一场头，关联与卡片使用长短名的任一组合均只合一张旧卡和一项总表',async()=>{
+    const {extract,plan,script}=setup();
+    const previous={id:'old',title:'入馆',adaptedScript:'1-1、北岸展厅 日 内\n△日光透入。'};
+    const ep={id:'next',title:'展柜',adaptedScript:'2-1、展柜前 日 内\n△她在北岸展厅的展柜前，俯身查看铜铭牌。'};
+    const [heading]=script.extractScriptHeadings(ep.adaptedScript);
+    const prior=await extract(previous,[{assets:[room('北岸展厅',{timeOfDay:'日',intExt:'内'})]}]);
+    const [card]=prior.assets;
+    Object.assign(card,{adopted:'original',versions:[{id:'original',url:'original.jpg'}]});
+    const project={...prior,episodes:[previous,ep]};
+    for (const [name,alias] of [[heading.sceneName,heading.fullLabel],[heading.fullLabel,heading.sceneName]]) {
+        const result=await extract(ep,[{
+            assets:[room(name,{inventory:['铜铭牌']})],
+            assetLinks:[{kind:'scene',assetId:card.id,name:alias,evidence:ep.adaptedScript}],
+        }],plain(project));
+        assert.deepEqual(result.assets.map(a=>a.id),[card.id]);
+        assert.equal(result.assets[0].adopted,card.adopted);
+        assert.deepEqual(result.assets[0].versions,card.versions);
+        assert.deepEqual(result.bible.scenes.map(a=>a.name),[card.name]);
+        assert.ok(result.bible.scenes[0].inventory.includes('铜铭牌'));
+        assert.equal(plan.findSceneForHeading(result.assets,heading)?.id,card.id);
+    }
+});
+
+test('长短名不能越过原文证据、时段、内外景及候选唯一性核对',async()=>{
+    const {extract,script}=setup();
+    const ep={id:'next',adaptedScript:'2-1、展柜前 日 内\n△她在北岸展厅的展柜前，俯身查看铜铭牌。'};
+    const [heading]=script.extractScriptHeadings(ep.adaptedScript);
+    const old=room('北岸展厅',{id:'saved',timeOfDay:'日',intExt:'内'});
+    const link={kind:'scene',assetId:old.id,name:heading.fullLabel,evidence:ep.adaptedScript};
+    const view=room(heading.sceneName,{inventory:['铜铭牌']});
+    const project={assets:[old],episodes:[ep]};
+    for (const [assets,relation] of [
+        [[view],{...link,evidence:'她在北岸展厅的展柜前，俯身查看铜铭牌。'}],
+        [[{...view,timeOfDay:'夜'}],link],
+        [[{...view,intExt:'外'}],link],
+        [[view,room(heading.fullLabel)],link],
+    ]) {
+        const result=await extract(ep,[{assets,assetLinks:[relation]}],plain(project));
+        assert.ok(result.assets.length>1);
+        const saved=result.assets.find(a=>a.id===old.id);
+        assert.ok(!saved.aliases?.length);
+        assert.ok(!saved.inventory?.includes('铜铭牌'));
+    }
+});
+
 test('已存在同名空卡，仅将新集可修改段复用到之前唯一正确的图，已锁定内容不动',()=>{
     const {castContinuity}=setup();
     const old=room('温室（日）',{id:'original',adopted:'v',versions:[{id:'v'}]});

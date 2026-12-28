@@ -229,3 +229,49 @@ test('精修拆出表演行只认同场唯一角色、紧邻的完整动作、�
     assert.equal(await outcome(phone,candidate.replace('邓岚：等','邓岚（电话中）：等')),true);
     assert.equal(await outcome(phone,candidate),false);
 });
+
+test('旧项目追加、保存重开及再次识别保留主景、转场、旧段采用图和成片',async()=>{
+    const init=adapted();
+    const actor={id:'person',kind:'character',name:'小秋'};
+    const room={id:'room',kind:'scene',name:'车站',timeOfDay:'夜',intExt:'外',inventory:['栏杆'],
+        prompt:'原定稿',versions:[{id:'v1',url:'one.png'},{id:'v2',url:'two.png'}],adopted:'v2'};
+    const dest={id:'dest',name:'车站外天桥',kind:'scene',timeOfDay:'夜',intExt:'外'};
+    init.bible={scenes:[room,dest]};
+    init.assets=[actor,room,dest];
+    const old=init.episodes[0].segments[0];
+    Object.assign(old,{sceneId:'room',assets:['person','room'],versions:{room:'v1'},adopted:'v',prompt:'上一集定稿'});
+    old.outputs[0].url='old.mp4';
+    const ui=harness(init);
+    const source='2-1、车站外 夜 外\n△小秋扶着车站的栏杆，转身走上天桥。';
+    const added=ui.appendProjectEpisode({source,title:'归来'});
+    const reopened=harness(JSON.parse(JSON.stringify(ui.saved.at(-1))));
+    const project=reopened.get();
+    const episode=project.episodes.find(ep=>ep.id===added.id);
+    assert.equal(project.generatedOutline.at(-1).source,source);
+    episode.adaptedScript=source;
+    const engine={window:{}};
+    for(const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-cast-continuity']){
+        runInNewContext(read('js/drama-engine/'+name+'.js'),engine);
+    }
+    const {bible,skills,plan}=engine.window.DramaEngine;
+    skills.getPlanInstructions=skills.getAssetPlanningInstructions=async()=>'';
+    const detail={kind:'scene',name:'车站的栏杆',timeOfDay:'夜',intExt:'外',description:'白漆剥落'};
+    const result=await bible.buildOrMergeProjectBible({episode,project,
+        newAsset:()=>assert.fail('局部不能多建卡'),llm:async()=>({assets:[detail]})});
+    Object.assign(project,result);
+    episode.segments=[{id:'walk',source,dialogue:[],sceneId:room.id,assets:[actor.id,room.id,dest.id]}];
+    const saved=JSON.parse(JSON.stringify(project));
+    const latest=saved.episodes.at(-1);
+    const rescan=await plan.reextractEpisodeAssets({episode:latest,project:saved,
+        newAsset:()=>assert.fail('重新识别不能多建卡'),
+        llm:async()=>({assets:[detail],drop:[room.id],bindings:[{segmentId:'walk',characters:['小秋']}]})});
+    assert.equal(rescan.segments[0].sceneId,room.id);
+    assert.deepEqual(Array.from(rescan.segments[0].assets),[actor.id,room.id,dest.id]);
+    assert.equal(rescan.assets.length,3);
+    const changed=await plan.reextractEpisodeAssets({episode:latest,project:saved,
+        llm:async()=>({assets:[],bindings:[{segmentId:'walk',scene:dest.name,characters:['小秋']}]})});
+    assert.equal(changed.segments[0].sceneId,dest.id);
+    const current=rescan.assets.find(a=>a.id===room.id);
+    for(const key of ['adopted','prompt','versions']) assert.deepEqual(structuredClone(current[key]),room[key]);
+    assert.deepEqual(saved.episodes[0],init.episodes[0]);
+});
