@@ -38,7 +38,13 @@ function harness(initial, hooks = {}) {
             const current = project.episodes.find(item=>item.id === episodeId);
             updateEpisode(current,{segments:current.segments.map(item=>item.id === segmentId ? {...item,...changes} : item)});
         };
-        runAnalysis = async (_,ids,onEpisode,outlineOnly) => {
+        if(hooks.engine){
+            requireCleanEngine=()=>hooks.engine;
+            syncProjectBibleWorkspace=renderPlan=refreshActions=()=>{};
+            resolveImageMappingForAsset=()=>null;
+            isTurnaroundSingleStageWorkflow=()=>false;
+        } else runAnalysis = async (_,ids,onEpisode,outlineOnly,onReady,phase) => {
+            if(phase==='scripts' || phase==='assets') return;
             if(outlineOnly){
                 events.push('outline');
                 commit({...project,generatedOutline:[{}],episodes:hooks.outline});
@@ -377,4 +383,41 @@ test('已手动区分的两人即使同名也不借用对方的定妆图，不�
     const h=castSession(initial);
     assert.equal(h.identity(),null);
     assert.doesNotThrow(h.check);
+});
+
+test('多集追加沿用旧集，先准备选中各集的剧本，再提取资产、拆段。故障按集隔离',async()=>{
+    const create = ()=>project([
+        episode('E1',[segment('old',{prompt:'保留',outputs:[output('v1')]})]),
+        ...['E2','E3','E4'].map(id=>episode(id,[],{confirmed:false,partsDone:0,partsTotal:1})),
+    ],{source:'多集原稿',kind:'小说',style:'真人写实',ratio:'9:16',
+        generatedOutline:['E1','E2','E3','E4'].map(id=>({title:id,source:'原文'+id,productionChecked:true}))});
+    for(const fail of [null,'E2']){
+        const received=[];
+        const h=harness(create(),{engine:{
+            script:{adaptEpisodeScript:async({episode,outlineEntry})=>{
+                h.events.push('script '+episode.id);
+                if(episode.id===fail) throw new Error('剧本未就绪');
+                return {script:'改编'+episode.id,originalSource:outlineEntry.source,hash:episode.id};
+            }},
+            bible:{buildOrMergeProjectBible:async({episode,project})=>{
+                received.push(project.episodes.map(ep=>ep.adaptedScript));
+                h.events.push('extract '+episode.id);
+                return {assets:project.assets,bible:{}};
+            }},
+            plan:{planEpisodeAndAssets:async({episode,project,scriptText})=>{
+                h.events.push('plan '+episode.id);
+                assert.equal(scriptText,'改编'+episode.id);
+                return {segments:[segment('P01',{assets:[]})],assets:project.assets};
+            }},
+        }});
+        await h.run(['E2','E3'],3);
+        const events=h.events.filter(x=>/^(script|extract|plan) /.test(x));
+        assert.deepEqual(events,['script E2','script E3',...(fail?[]:['extract E2']),'extract E3',
+            ...(fail?[]:['plan E2']),'plan E3']);
+        assert.equal(received[0][2],'改编E3');
+        assert.equal(h.state().episodes[0].segments[0].prompt,'保留');
+        assert.equal(h.state().episodes[3].adaptedScript,undefined);
+        assert.equal(h.state().autoProduction.status,fail?'failed':'done');
+        if(fail) assert.deepEqual(Array.from(h.state().autoProduction.failures,f=>f.currentEpisodeId),['E2']);
+    }
 });

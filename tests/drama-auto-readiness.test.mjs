@@ -68,7 +68,13 @@ test('提前出图排除台词提及、仅声源、待核对回执、衍生造�
         asset('广播',{kind:'character',entityType:'voice_only'}),asset('背包',{referenceMode:'text'}),
         asset('小郑（夜班）',{kind:'character',appearance:'夜班',characterName:'小郑'}),
         asset('手表',{imageRequest:{key:'k'}}),asset('钟楼',{versions:[{id:'v'}]}),asset('石桥',{prompt:''})]);
-    assert.deepEqual([...h.early('1-1、钟楼 夜 外\n△小秋背着背包过石桥，小郑（夜班）站在远处，广播响起，她看手表和车票。\n小秋：站长呢？')],['小秋','车票']);
+    const script='1-1、钟楼 夜 外\n△小秋背着背包过石桥，小郑（夜班）站在远处，广播响起，她看手表和车票。\n小秋：站长呢？';
+    assert.deepEqual([...h.early(script)],['小秋']);
+    const segment=part('s','钟楼',{assets:['小秋','车票'],assetPlanPending:true});
+    h.state().episodes[0].segments.push(segment);
+    assert.deepEqual([...h.early(script)],['小秋']);
+    segment.assetPlanPending=false;
+    assert.deepEqual([...h.early(script)],['小秋','车票']);
 });
 test('跨场先做就绪段，同场必须等上段落稿，任务不重复提交',async()=>{
     let release;
@@ -157,7 +163,19 @@ test('基础角色自带外观文字时阶段造型仍等待同一身份的基�
 
 test('技术说明、引文与场头中的人名不触发图片预付费',()=>{
     const h=fixture([], [asset('小田',{kind:'character'}),asset('木章',{kind:'prop'}),asset('清河'),asset('展厅'),asset('印章',{kind:'prop'})]);
-    assert.deepEqual([...h.early('1-1、清河 日 外\n音效：小田在另一处喊叫\n△字幕：木章\n△墙面写着“展厅”。\n△她从口袋取出印章。')],['清河','印章']);
+    const script='1-1、清河 日 外\n音效：小田在另一处喊叫\n△字幕：木章\n△墙面写着“展厅”。\n△她从口袋取出印章。';
+    assert.deepEqual([...h.early(script)],['清河']);
+    h.state().episodes[0].segments.push(part('s','清河',{assets:['清河','木章','印章']}));
+    assert.deepEqual([...h.early(script)],['清河','印章']);
+});
+test('剧情物品按实际绑定出图，名称不在原文也不漏，路过未选用的物件不预付和补做',async()=>{
+    const script='△她经过挂着成绩单的墙，取出那张写着“陈夕”的纸交给老师。';
+    const h=fixture([part('s','教室',{source:script,assets:['教室','交接凭证']})],
+        [asset('教室'),asset('交接凭证',{kind:'prop'}),asset('成绩单',{kind:'prop'})]);
+    assert.deepEqual([...h.early(script)],[]);
+    await h.run();
+    assert.deepEqual(h.events.filter(e=>e.startsWith('start:')),['start:教室','start:交接凭证']);
+    assert.ok(h.events.includes('video:s'));
 });
 test('过期任务补做后，前段阻塞的同场段自动继续，已完成的异场只提交一次',async()=>{
     let release;

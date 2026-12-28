@@ -78,19 +78,38 @@ test('同一造型和同一场景可按明确别名合并，不合并共用第�
     assert.equal(assets.length,4);
 });
 
-test('时段写在场景名中也参与提取覆盖检查，缺白天场景时补齐且使用同一匹配结果',async()=>{
+test('只有夜景时不按场头造日景，正式绑定缺景后按白天段动作补正',async()=>{
     const {engine:{bible,plan,script}}=load();
     const scriptText='1-1、图书馆 日 内\n△一束日光照亮门厅。\n1-2、图书馆 夜 内\n△深夜闭馆。';
     const [heading]=script.extractScriptHeadings(scriptText);
     const scene={name:'图书馆（夜）',aliases:['图书馆']};
     assert.equal(bible.sceneCoversHeading([scene],heading),false);
+    const episode={id:'ep',title:'白昼',adaptedScript:scriptText};
+    const project={assets:[],style:'真人写实',episodes:[episode]};
+    const newAsset=spec=>({...spec,id:spec.name,versions:[]});
     let calls=0;
-    const result=await bible.buildOrMergeProjectBible({
-        project:{assets:[],style:'真人写实'},scriptText,episode:{title:'白昼'},
-        newAsset:spec=>({...spec,id:spec.name,versions:[]}),
-        llm:async()=>++calls===1 ? {scenes:[scene]} : {scenes:[]},
-    });
-    assert.equal(calls,2);
+    const initial=await bible.buildOrMergeProjectBible({project,episode,newAsset,
+        llm:async()=>{calls++;return {scenes:[scene]};}});
+    assert.equal(calls,1);
+    assert.deepEqual(Array.from(initial.assets,a=>a.name),[scene.name]);
+    assert.equal(plan.findSceneForHeading(initial.assets,heading),null);
+    const sent=[];
+    let n=0;
+    const result=await plan.planEpisodeAndAssets({project:{...project,...initial},episode,newAsset,uid:()=>['day','night'][n++],
+        llm:async(_,input)=>{
+            const data=JSON.parse(input.slice(input.indexOf('{')));
+            sent.push(data);
+            if (!data.operation) return {segments:[
+                {startLine:1,endLine:2,assetIds:[]},{startLine:3,endLine:4,boundary:'break',assetIds:['A01']}]};
+            if (data.operation==='bind-segment-assets') return {bindings:[
+                {segmentId:'day',primarySceneId:null,sceneMode:'missing'},
+                {segmentId:'night',primarySceneId:scene.name}]};
+            return {segments:[{segmentId:'day',scene:{name:'图书馆（日）',description:'日光照亮门厅。',evidence:'一束日光照亮门厅。'}}]};
+        }});
+    assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets','supplement-visual-bindings']);
+    assert.deepEqual(sent[2].segments.map(s=>[s.segmentId,s.missingScene]),[['day',true]]);
+    assert.doesNotMatch(sent[2].segments[0].source,/深夜闭馆/u);
+    assert.deepEqual(Array.from(result.segments,s=>s.sceneId),['图书馆（日）',scene.name]);
     assert.equal(result.assets.length,2);
     assert.equal(bible.sceneCoversHeading(result.bible.scenes,heading),true);
     assert.equal(plan.findSceneForHeading(result.assets,heading).name,'图书馆（日）');
@@ -107,6 +126,89 @@ test('按物品用途和可读文字判断，普通陈设不建卡，关键线�
     assert.deepEqual(Array.from(data.props,p=>p.name),['手机','钥匙']);
     const assets=plan.mergeExtractedAssets([],data,spec=>({...spec,id:spec.name}));
     assert.deepEqual(assets.map(a=>a.name),['手机','钥匙']);
+    assert.deepEqual([...assets[0].visibleText],['证据已上传']);
+    assert.equal(assets[1].role,'取出后打开证物箱的唯一钥匙');
+});
+
+test('物品的原稿文字和用途经提取、存档、单卡重写仍完整，不让稿外内容进入逐字字段',async()=>{
+    const {engine}=load();
+    const label='附录'.repeat(153)+'陈夕';
+    const line='△她把印着“'+label+'”的一页纸交给了老师。';
+    const episode={id:'e',title:'证据',adaptedScript:line};
+    const project={style:'真人写实',episodes:[episode],assets:[]};
+    const prop={kind:'prop',name:'交接凭证',role:'辨认交接人',description:'折角的白纸',propEvidence:line,
+        visibleText:[label,'分数九十九'],storyEvidence:{kind:'card',text:[label]}};
+    const artwork='一页纤薄的白纸，折角压在左下方，侧光显出边角压痕和纸面短纤维。中央黑墨逐字印着“'+label+'”，纸张平铺在浅灰背景上，四周留白，微距镜头俯拍。\n\n负面提示词：人物，多余标记。';
+    const state=await engine.bible.buildOrMergeProjectBible({project,episode,
+        newAsset:({name,kind,description})=>({name,kind,description,id:'p',versions:[]}),
+        llm:async()=>({assets:[{...prop,prompt:artwork},{kind:'prop',name:'手机',visibleText:['分数九十九']}]})});
+    assert.equal(state.assets.length,1);
+    const saved=JSON.parse(JSON.stringify(state));
+    const [asset]=saved.assets;
+    assert.equal(asset.prompt,artwork);
+    for (const row of [saved.bible.props[0],asset,engine.bible.catalogEntry(asset,episode.id)]) {
+        assert.equal(row.role,prop.role);
+        assert.equal(row.propEvidence,line);
+        assert.deepEqual([...row.visibleText],[label]);
+        assert.deepEqual([...row.storyEvidence.text],[label]);
+    }
+    const restored={id:'e',title:'证据',segments:[{assets:['p'],source:line},{archived:true,source:'删除的旧稿'}]};
+    let calls=0;
+    const output=await engine.assetPrompt.buildAssetImagePrompt({asset,episode:restored,project:{...project,...saved,episodes:[restored]},
+        llm:async(_,user)=>{
+            calls++;
+            const {target,episodes}=JSON.parse(user.slice(user.indexOf('{')));
+            assert.equal(target.role,prop.role);
+            assert.equal(target.propEvidence,line);
+            assert.deepEqual(target.visibleText,[label]);
+            assert.deepEqual(target.storyEvidence,prop.storyEvidence);
+            assert.equal(episodes[0].script,line);
+            assert.doesNotMatch(user,/分数九十九/);
+            return {prompt:artwork};
+        }});
+    assert.equal(calls,1);
+    assert.equal(output,artwork);
+    for (const lock of [{versions:[{id:'v'}],adopted:'v'},{imageRequest:{key:'k'}},{imageTask:{id:'t'}}]) {
+        const existing={...asset,...lock};
+        const [retained]=engine.plan.mergeExtractedAssets([existing],{props:[{name:asset.name,role:'其他任务',
+            visibleText:['另一页纸'],storyEvidence:{kind:'card',text:['另一页纸']}}]},()=>assert.fail('应沿用已有卡片'));
+        assert.deepEqual([...retained.visibleText],[label]);
+        assert.deepEqual(retained.storyEvidence,asset.storyEvidence);
+        assert.equal(retained.role,prop.role);
+    }
+});
+
+test('行号划段不接收目录外新建卡，普通物品在动作行出现不覆盖明确选图',async()=>{
+    const {engine:{plan}}=load();
+    const assets=[{kind:'scene',name:'教室',id:'room'},{kind:'prop',name:'成绩单',id:'sheet'},
+        {kind:'prop',name:'交接凭证',id:'key'}];
+    const episode={id:'e',adaptedScript:'1-1、教室 日 内\n△她经过挂着成绩单的墙，取出有签字的纸。'};
+    let calls=0;
+    const result=await plan.planEpisodeAndAssets({project:{assets},episode,uid:()=> 's',
+        newAsset:()=>assert.fail('行号模式只允许引用已提供的卡片'),
+        llm:async(_,user)=>{
+            calls++;
+            if(!user.startsWith('{')) return {assets:[{kind:'prop',name:'墙上的挂钩'}],
+                segments:[{startLine:1,endLine:2,assetIds:['A01','A03']}]};
+            assert.deepEqual(JSON.parse(user).segments[0].candidateAssetIds,['room','key']);
+            return {bindings:[{segmentId:'s',primarySceneId:'room',propIds:['key']}]};
+        }});
+    assert.equal(calls,2);
+    assert.deepEqual([...result.segments[0].assets],['room','key']);
+    assert.equal(result.assets.length,3);
+});
+
+test('重新识别确认空物品选择后，不用动作行和旧引用把物品自动补回',async()=>{
+    const {engine:{plan}}=load();
+    const assets=[{id:'sheet',kind:'prop',name:'成绩单',versions:[{id:'v'}],adopted:'v'}];
+    const episode={id:'e',segments:[{id:'s',source:'△她经过挂着成绩单的墙。',assets:['sheet'],dialogue:[]}]};
+    for (const selection of [{props:[]},{assetIds:[]}]) {
+        const result=await plan.reextractEpisodeAssets({project:{assets,episodes:[episode]},episode,
+            llm:async()=>({assets:{},bindings:[{segmentId:'s',...selection}]})});
+        assert.deepEqual([...result.segments[0].assets],[]);
+        assert.equal(result.assets[0].adopted,'v');
+        assert.deepEqual(episode.segments[0].assets,['sheet']);
+    }
 });
 
 test('assets 按当前集、已整理的相邻剧本和可见资产发包，排除内存及媒体数据',async()=>{

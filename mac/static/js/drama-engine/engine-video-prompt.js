@@ -160,8 +160,25 @@
         return ref?.kind === '物品' || ref?.kind === 'prop';
     }
 
+    function inlineReference(ref,segment,asset) {
+        return !segment?.versions?.[ref.id] && !ref.picture && ref.mode!=='image' &&
+            (ref.inlineText===true || ref.referenceMode==='text' || asset?.referenceMode==='text');
+    }
+
+    function referenceDescription(item,segment,episode,references) {
+        const anchors=isCharacterRef(item) ? engine.bible?.segmentLookAnchors?.(segment,item.id,episode,references) || [] : [];
+        const appearance=stripSheetBoilerplate(item.definition || '',380);
+        const facts=[appearance,...anchors].map(text=>text.replace(/[；;，,。.\s]+$/u,''));
+        return facts.filter((text,i)=>text && !facts.slice(0,i).some(f=>f.includes(text))).join('，');
+    }
+
+    function inlineSpeech(ref,line) {
+        const voice=cleanVoiceText(ref.voice).replace(/\s+/gu,' ').replace(/[（）]/gu,m=>m==='（'?'(':')');
+        return ref.name+'（声源在'+(line.voiceover?'画外':'画面中')+(voice?'，'+voice:'')+'）：“'+sanitizeSpokenText(line.text)+'”';
+    }
+
     function buildReferenceHeader(segment, references, speakingSubjects, episode) {
-        const blocks = [...(references || [])]
+        const blocks = (references || []).filter(item=>!inlineReference(item,segment))
             .sort((a,b)=>Number(Boolean(a.voiceOnlyInSegment))-Number(Boolean(b.voiceOnlyInSegment))).map(item => {
             if (isSceneRef(item)) {
                 return '<Subject ' + item.subject + '>是' + item.name + '场景。';
@@ -178,10 +195,7 @@
                 const voHead = '<Subject' + item.subject + '>' + item.name + '是画外声音来源。本段仅闻其声，该人物始终不出镜。';
                 return [voHead, voiceLine.replace(' 永远是说话人。',' 为画外声。')].filter(Boolean).join('\n');
             }
-            const anchors=engine.bible?.segmentLookAnchors?.(segment,item.id,episode,references) || [];
-            const appearance=stripSheetBoilerplate(item.definition || '', 380);
-            const facts = [appearance,...anchors].map(text=>text.replace(/[；;，,。.\s]+$/u, ''));
-            const desc = facts.filter((text,i)=>text && !facts.slice(0,i).some(f=>f.includes(text))).join('，');
+            const desc = referenceDescription(item,segment,episode,references);
             const en = item.englishName ? item.englishName + '是' : '';
             const head = '<Subject' + item.subject + '>' + en + item.name + (desc ? '，' + desc + '。' : '。');
             return [head, voiceLine].filter(Boolean).join('\n');
@@ -323,7 +337,7 @@
         if (/^\s*\d+-\d+[、.\s]/mu.test(curSrc)) return '';
         const prev = episode.segments.slice(0,segIndex).reverse().find(s=>!s.archived && !s.deletedAt);
         if (!prev?.source) return '';
-        const lines = String(prev.source).split(/\r?\n/u).map(l => l.trim()).filter(Boolean);
+        const lines = String(shootingText(episode,prev)).split(/\r?\n/u).map(l => l.trim()).filter(Boolean);
         let lastHeadIdx = -1;
         lines.forEach((l, i) => { if (/^\d+-\d+[、.\s]/u.test(l)) lastHeadIdx = i; });
         const tailPool = lines.slice(lastHeadIdx + 1);
@@ -613,18 +627,29 @@
 
     /**
      * Deterministic bidirectional prompt compiler (modeled directly on AIFISHER 3.0.9 `y0e` + `Omt` + `pk`):
-     * - Auto-backfills any registered `projectAssets` character/scene/prop explicitly depicted on screen in `shots` (eliminates S-02 & S-03 & S-04!)
+     * - Recovers missing cast and scenes, and uses the selected prop IDs for this segment.
      * - Auto-prunes unused ghost references & cleanly renumbers `<Subject 1..K>`
      * - Emits `<Subject N>` header, `人物站位：`, `[Shot 1..N]`, automatic `画面切到/切回<Subject N>场景名场景。`,
      *   `<Subject m> (Sm) says:` / voiceover lines, and verbatim fixed tail.
      * - Keeps `endState` strictly hidden in `compiled.endState` (NEVER inside video prompt body).
      */
     function compileSegmentPrompt({ segment, references, storyboard, mappedDialogue, projectAssets = [], project, episode }) {
-        const allRefs = (references || []).map(r => ({ ...r }));
-        let nextSubject = Math.max(0,...allRefs.map(r=>Number(r.subject)||0))+1;
-
         // 1) Bidirectional backfill from projectAssets (AIFISHER Omt rule: scene/character in shots auto-attaches even if missing from segment.assets!)
         const projPool = Array.isArray(projectAssets) ? projectAssets : [];
+        // Text-only bindings still have distinct identities during cast selection.
+        // Allocate private slots here and remove them before numbering the output.
+        let nextSubject = Math.max(0,...(references || []).map(r=>Number(r.subject)||0))+1;
+        const prepareRef = (ref,asset) => {
+            const item={...ref,subject:ref.subject || nextSubject++};
+            if (!inlineReference(ref,segment,asset)) {
+                if (item.inlineText) delete item.inlineText;
+                return item;
+            }
+            const definition=ref.definition || asset?.appearance || asset?.description || asset?.prompt || ref.description;
+            return {...item,inlineText:true,referenceMode:'text',definition,aliases:ref.aliases || asset?.aliases,
+                voice:ref.voice || asset?.voice || ''};
+        };
+        const allRefs = (references || []).map(r=>prepareRef(r,(project?.assets || projPool).find(a=>a.id===r.id)));
         const linked = engine.castContinuity?.sharedSources?.(allRefs.map(r=>r.id),projPool);
         ({storyboard,mappedDialogue} = linkedShotCast(storyboard,mappedDialogue,allRefs,projPool,linked));
         const hasAssetId = (id) => Boolean(id && allRefs.some(r => r.id === id));
@@ -632,18 +657,21 @@
             if (!asset || hasAssetId(asset.id)) return null;
             // Don't attach generic extras or disembodied-only mismatch
             if (asset.kind === 'character' && engine.skills?.isExcludedGenericExtra?.(asset.name)) return null;
-            const added = assetToRef(asset, nextSubject++);
+            const source=inlineReference(asset,segment) ? {...asset,adopted:undefined} : asset;
+            const added = prepareRef(assetToRef(source,nextSubject++),asset);
             allRefs.push(added);
             return added;
         };
 
         const projScenes = projPool.filter(a => a?.kind === 'scene');
         const projChars = projPool.filter(a => a?.kind === 'character' && !linked?.has(a.id));
-        const projProps = projPool.filter(a => a?.kind === 'prop');
         const performers=characterPool(references,projChars);
         const shotCast=new Map();
 
         const explicitProps = Array.isArray(storyboard.propIds) ? new Set(storyboard.propIds) : null;
+        // 没有物品清单的历史分镜只复核本段候选，不能从动作行猜用其他集的图片。
+        const propIds = explicitProps ?? new Set(segment?.assets || []);
+        const props = projPool.filter(a=>a?.kind==='prop' && propIds.has(a.id));
         const propTerms = p => {
             const name = String(p.name || '').replace(/[（(][^）)]*[）)]/gu,'').replace(/[《》「」『』]/gu,'').trim();
             const short = name.includes('的') ? name.split('的').pop().trim() : '';
@@ -651,7 +679,7 @@
         };
         const mainSceneId = storyboard.sceneId || segment?.sceneId;
         if (mainSceneId) pushBackfill(projScenes.find(s=>s.id===mainSceneId));
-        if (explicitProps) for (const id of explicitProps) pushBackfill(projProps.find(p=>p.id===id));
+        if (explicitProps) for (const id of explicitProps) pushBackfill(props.find(p=>p.id===id));
 
         // Backfill any registered project character from mappedDialogue (e.g. off-screen phone caller 表姨妈)
         for (const d of (mappedDialogue || [])) {
@@ -685,7 +713,7 @@
                     if (matchedProjChar) pushBackfill(matchedProjChar);
                 }
             }
-            if (act && !explicitProps) for (const p of projProps) {
+            if (act && !explicitProps) for (const p of props) {
                 if (!hasAssetId(p.id) && propTerms(p).some(term=>act.includes(term))) pushBackfill(p);
             }
         }
@@ -776,9 +804,9 @@
         const order = ref=>castOrder.get(ref.id) ?? (castOrder.size + ref.subject);
         const activePool = keptRaw.slice().sort((a,b)=>rank(a)-rank(b) || order(a)-order(b));
         const subjectRemap = new Map();
-        const compiledRefs = activePool.map((r, idx) => {
-            subjectRemap.set(r.subject, idx + 1);
-            return { ...r, subject: idx + 1, ...(isVoiceOnlyRaw(r) ? { voiceOnlyInSegment: true } : {}) };
+        const compiledRefs = activePool.map(r => {
+            if (!r.inlineText) subjectRemap.set(r.subject,subjectRemap.size+1);
+            return { ...r, subject: subjectRemap.get(r.subject) ?? null, ...(isVoiceOnlyRaw(r) ? { voiceOnlyInSegment: true } : {}) };
         });
 
         const origIds = (references || []).map(r => r.id).filter(Boolean);
@@ -810,27 +838,46 @@
             .replace(/<__SUB__(\s*)(\d+)__>/gu, '<Subject$1$2>')
             .replace(/\(__S__(\d+)__\)/gu, '(S$1)');
 
+        const inlineVisual=compiledRefs.filter(ref=>ref.inlineText && !ref.voiceOnlyInSegment);
+        const introduced=new Set();
         storyboard.shots.forEach((shot, idx) => {
             const lines = [`[Shot ${idx + 1}]`];
+            const shotScene = resolveRef(shot.sceneId, activeScenes) || primaryScene;
+            const transition=shotScene && currentScene && shotScene!==currentScene;
+            if (transition && !shot.rawTextMode) {
+                const verb = shotScene===primaryScene && idx > 0 ? '切回' : '切到';
+                const tag = shotScene.inlineText ? '' : `<Subject ${shotScene.subject}>`;
+                lines.push(`画面${verb}${tag}${shotScene.name}场景。`);
+            }
+            if (shotScene) currentScene = shotScene;
+            const visual=visualAction(shot);
+            for (const ref of inlineVisual) {
+                if (introduced.has(ref)) continue;
+                const shown=isSceneRef(ref) ? shotScene===ref :
+                    isCharacterRef(ref) ? shotCast.get(shot).some(person=>person.id===ref.id) ||
+                        (shot.dialogue || []).some(d=>!d.voiceover && d.characterId===ref.id) :
+                    propTerms(ref).some(term=>visual.includes(term) && !isHiddenPropMention(visual,term));
+                if (!shown) continue;
+                introduced.add(ref);
+                const desc=transferText(referenceDescription(ref,segment,episode,compiledRefs));
+                if (desc && !visual.includes(desc)) lines.push((desc.startsWith(ref.name)?desc:ref.name+'，'+desc)+'。');
+                else if (!desc && !visual.includes(ref.name) && !transition) lines.push(ref.name+'。');
+            }
             if (shot.rawTextMode) {
                 lines.push(normalizeSpeechLines(remapInlineTags(shot.action)));
             } else {
-                const shotScene = resolveRef(shot.sceneId, activeScenes) || primaryScene;
-                if (activeScenes.length >= 2 && shotScene && (
-                    (idx === 0 && primaryScene && shotScene.subject !== primaryScene.subject) ||
-                    (currentScene && shotScene.subject !== currentScene.subject)
-                )) {
-                    const verb = primaryScene && shotScene.subject === primaryScene.subject && idx > 0 ? '切回' : '切到';
-                    lines.push(`画面${verb}<Subject ${shotScene.subject}>${shotScene.name}场景。`);
-                }
-                if (shotScene) currentScene = shotScene;
-
-                lines.push(cleanMetaLeak(remapInlineTags(shot.action)));
-                for (const d of (allowStructuredDialogue && Array.isArray(shot.dialogue) ? shot.dialogue : [])) {
+                const speech=allowStructuredDialogue && Array.isArray(shot.dialogue) ? shot.dialogue : [];
+                const action=cleanMetaLeak(remapInlineTags(shot.action));
+                const effect=speech.some(d=>resolveRef(d.characterId || d.speaker,activeChars)?.inlineText)
+                    ? action.search(/音效[：:]/u) : -1;
+                lines.push(effect<0 ? action : action.slice(0,effect).trimEnd());
+                for (const d of speech) {
                     const cRef = resolveRef(d.characterId || d.speaker, activeChars);
                     const cleanLine = sanitizeSpokenText(d.text);
                     if (!cleanLine) continue;
-                    if (cRef) {
+                    if (cRef?.inlineText) {
+                        lines.push(inlineSpeech(cRef,d));
+                    } else if (cRef) {
                         if (d.voiceover) {
                             lines.push(`<Subject ${cRef.subject}> (S${cRef.subject}) says in an off-screen voiceover: <d>[Chinese]${cleanLine}</d>`);
                         } else {
@@ -841,6 +888,7 @@
                         lines.push(anchoredSound(d,{segment,project}).voice+'：“'+cleanLine+'”');
                     }
                 }
+                if (effect>=0) lines.push(action.slice(effect));
             }
 
             if (idx === storyboard.shots.length - 1) {
@@ -872,7 +920,7 @@
         const text = String(compiled?.prompt || '');
         const refs = compiled?.compiledRefs || [];
         const charCount = refs.filter(isCharacterRef).length;
-        const maxSub = refs.length;
+        const maxSub = refs.filter(r=>!r.inlineText).length;
 
         const blockingText = String(storyboard?.blocking || '').trim();
         if (!blockingText) errors.push('缺少人物站位（blocking）');
@@ -962,8 +1010,23 @@
         const diff = dialogueError(plannedBound,spoken);
         if (diff) errors.push(diff);
         const rendered = Array.from(text.matchAll(/<Subject\s+(\d+)>\s*\(S\d+\)\s*says( in an off-screen voiceover)?:\s*<d>\[Chinese\]([^<\r\n]+)<\/d>/gu),
-            m=>({characterId:refs.find(r=>r.subject===Number(m[1]))?.id || 'char_'+m[1],text:m[3],voiceover:Boolean(m[2])}));
-        if (rendered.length!==dLines.length || dialogueError(spoken,rendered) || dialogueError(rendered,spoken))
+            m=>({index:m.index,characterId:refs.find(r=>r.subject===Number(m[1]))?.id || 'char_'+m[1],text:m[3],voiceover:Boolean(m[2])}));
+        const brokenTags=rendered.length!==dLines.length;
+        // Text-only dialogue is still a registered performance. Read its exact
+        // lines back alongside numbered speakers in the final delivery order.
+        const inline=new Map();
+        for (const line of spoken) {
+            const ref=refs.find(r=>r.inlineText && r.id===line.characterId);
+            if (ref) inline.set(inlineSpeech(ref,line),line);
+        }
+        if (inline.size) {
+            for (const match of text.matchAll(/^[^\r\n]+/gmu)) {
+                const line=inline.get(match[0]);
+                if (line) rendered.push({...line,index:match.index});
+            }
+            rendered.sort((a,b)=>a.index-b.index);
+        }
+        if (brokenTags || dialogueError(spoken,rendered) || dialogueError(rendered,spoken))
             errors.push('编译后的说话人、台词或画外音标记与分镜不一致，请核对角色引用。');
 
         // Check fixed tail
@@ -998,6 +1061,7 @@
             previousEndState: previous?.endState || previous?.lastShot || previous?.visualSequence?.at(-1) || undefined,
             references: (references || []).map(r => ({
                 subject: r.subject,
+                ...(inlineReference(r,segment) && {inlineText:true}),
                 kind: r.kind,
                 name: r.name,
                 voice: r.voice || undefined,
@@ -1330,7 +1394,9 @@
         if (!beats.every(b=>b && typeof b.sourceText === 'string' && b.sourceText.trim() &&
             Array.isArray(b.assetIds) && b.assetIds.every(id=>assets.has(id)))) return;
         const parts = beats.map(b=>b.sourceText);
-        if (![parts.join('\n'),parts.join('\n\n')].includes(segment.source)) return;
+        // A beat carries its own picture IDs. Never transplant those IDs onto
+        // reordered lines, or present an obsolete beat order to the director.
+        if (![parts.join('\n'),parts.join('\n\n')].includes(segment.source) || shootingText(episode,segment)!==segment.source) return;
         return beats.map(({sourceText,assetIds})=>({sourceText,assetIds}));
     }
 
@@ -1356,7 +1422,7 @@
         }
         const prev = index>0 ? ordered[index-1] : null;
         const next = index>=0 ? ordered[index+1] : null;
-        const lines = s=>String(s?.source || '').split(/\r?\n/u).map(l=>l.trim()).filter(Boolean);
+        const lines = s=>String(shootingText(s===adjacent ? preceding : episode,s) || '').split(/\r?\n/u).map(l=>l.trim()).filter(Boolean);
         const state = s=>{
             const board = s.storyboardData || s.cameraHandoff || s.storyboard;
             const last = board?.shots?.at(-1);
@@ -1552,7 +1618,7 @@
         return mode==='missing' || mode==='none' ? mode : '';
     }
 
-    function studioDocument(project, episode, segments, references, revise = false) {
+    function studioDocument(project, episode, segments, references, revise = '') {
         const episodes = revise && project.episodes?.length
             ? project.episodes.map(ep=>ep.id===episode?.id ? episode : ep) : [episode].filter(Boolean);
         const all = project.episodes?.flatMap(ep => ep.segments || []) || [];
@@ -1581,9 +1647,10 @@
             return data;
         };
         const activeById = new Map(active.map(a=>[a.id,a]));
+        const shooting = !revise || revise==='segment';
         const rows = segments.map(seg => ({
             id:seg.id, episodeId:seg.episodeId || episode?.id,
-            title:seg.title, sourceText:(episode?.segments?.some(s=>s.id===seg.id) ? shootingText(episode,seg) : seg.source) || '',
+            title:seg.title, sourceText:(shooting && episode?.segments?.some(s=>s.id===seg.id) ? shootingText(episode,seg) : seg.source) || '',
             prompt:revise ? seg.prompt || '' : transferText(stripFixedTail(seg.prompt)
                 .replace(/^[ \t]*<Subject\s*\d+>[^\r\n]*/gimu,'').replace(/<d>[^<]*<\/d>/giu,'')), duration:seg.seconds || 12,
             assetIds:seg.assets || references.map(r=>r.id), sceneId:seg.sceneId,
@@ -1592,7 +1659,8 @@
         return {
             sourceScript:{name:project.title || '', text:(!revise && episode?.originalSource) || project.sourceScript?.text || episode?.originalSource || episode?.adaptedScript || ''},
             ratio:project.ratio || '9:16', assets,
-            episodes:episodes.map(ep=>({id:ep.id, title:ep.title, script:ep.adaptedScript || ep.source || ep.originalSource || ''})),
+            episodes:episodes.map(ep=>({id:ep.id, title:ep.title, script:shooting && ep===episode
+                ? shootingScript(ep,segments,rows) : ep.adaptedScript || ep.source || ep.originalSource || ''})),
             segments:rows,
             reservedIds:[...new Set([...active,...(project.episodes || episodes),...all,...rows].map(a=>a.id).filter(Boolean))],
         };
@@ -1672,7 +1740,7 @@
             if (pos<0) segments.push(target);
             else segments[pos]={...target,episodeId:episode?.id};
         }
-        const data = studioDocument(project,episode,segments,references,true);
+        const data = studioDocument(project,episode,segments,references,targetKind);
         if (isAsset && !data.assets.some(a=>a.id===target.id)) {
             const {id,kind,name,description,prompt,voice,englishName} = target;
             data.assets.push({id,kind,name,description,prompt,voice,englishName});
@@ -1965,6 +2033,38 @@
     function shootingText(episode,segment,trace=engine.script?.traceOriginalSource?.(episode,segment)) {
         if (trace?.originalSourceTrace?.status!=='anchored') return segment.source;
         return engine.script.performanceOrder?.(segment.source,trace.originalSourceText) || segment.source;
+    }
+
+    // Project the requested performance and its immediate neighbour cues into a copy.
+    // Segment separators differ from script line breaks. Match whole lines,
+    // never replace repeated phrases or write back to the adopted script.
+    function shootingScript(episode,segments,rows) {
+        const script=episode.adaptedScript || episode.source;
+        if (!script) return episode.originalSource || '';
+        const requested=new Map(segments.map((s,i)=>[s.id,{segment:s,text:rows[i].sourceText}]));
+        const nearby=(episode.segments || []).filter(s=>!s.deletedAt && !s.archived)
+            .filter((s,i,active)=>!requested.has(s.id) &&
+                (requested.has(active[i-1]?.id) || requested.has(active[i+1]?.id)));
+        const changed=[...requested.values(),...nearby.map(segment=>({segment,text:shootingText(episode,segment)}))]
+            .filter(({segment,text})=>segment.source && segment.source!==text);
+        if (!changed.length) return script;
+        const parts=script.split(/(\r?\n)/u);
+        const positions=parts.flatMap((line,i)=>line.trim() ? [i] : []);
+        const original=positions.map(i=>parts[i].trim());
+        const lines=text=>text.split(/\r?\n/u).map(line=>line.trim()).filter(Boolean);
+        for (const {segment,text} of changed) {
+            const before=lines(segment.source), after=lines(text);
+            const matches=start=>before.every((line,i)=>original[start+i]===line);
+            let start=segment.startLine-1;
+            if (!Number.isInteger(start) || !matches(start)) {
+                const found=original.flatMap((line,i)=>line===before[0] && matches(i) ? [i] : []);
+                // An ambiguous or edited script cannot override the active segment.
+                if (found.length!==1) return '';
+                start=found[0];
+            }
+            after.forEach((line,i)=>{parts[positions[start+i]]=line;});
+        }
+        return parts.join('');
     }
 
     function performancePairs(segment,trace) {
@@ -2377,9 +2477,12 @@
                 {...llmOptions,maxRepairs:0});
         };
         async function prepare(ctx,group=targets,expected=items) {
-            const script=episode.adaptedScript || episode.source || episode.originalSource || episode.segments.map(s=>s.source).join('\n');
-            const data={segments:group.map(segment=>directorInput(segment.id===ctx.segment.id ? ctx :
-                {episode,segment,project})),...(script.length<30000 && {episodeScript:script})};
+            const current=ctx.episode || episode;
+            const inputs=group.map(segment=>segment.id===ctx.segment.id ? ctx : {episode:current,segment,project});
+            const rows=inputs.map(input=>directorInput(input));
+            const script=shootingScript(current,inputs.map(input=>input.segment),rows) ||
+                (!current.adaptedScript && !current.source && current.segments?.map(s=>s.source).join('\n'));
+            const data={segments:rows,...(script && script.length<30000 && {episodeScript:script})};
             const response=await task('CAMERA_PLAN',data,'规划动作、声画与交接 · '+expected.length+' 段');
             const plans=matchingSegments(response,expected);
             for (const plan of plans.values()) {

@@ -125,6 +125,18 @@
         return { characters, scenes, props };
     }
 
+    // 用途、证据原句和物品上实际可见的文字是三个不同字段。追加集不能改写已采用图的依据。
+    function propDetails(row,previous = {}) {
+        if (previous.versions?.length || previous.imageRequest || previous.imageTask) row = {};
+        const role = previous.role || cleanText(row.role,Infinity);
+        const propEvidence = previous.propEvidence || cleanText(row.propEvidence,Infinity);
+        const storyEvidence = previous.storyEvidence || (row.storyEvidence?.text?.length ? row.storyEvidence : undefined);
+        const visibleText = [...new Set([previous.visibleText,row.visibleText,storyEvidence?.text]
+            .filter(Array.isArray).flat().map(v=>cleanText(v,Infinity)).filter(Boolean))];
+        return {...(role && {role}),...(propEvidence && {propEvidence}),...(storyEvidence && {storyEvidence}),
+            ...(visibleText.length && {visibleText})};
+    }
+
     function mergeBibleIncremental(existingBible, extracted, episodeTitle = '') {
         const next = normalizeBible(existingBible);
         const epTag = cleanText(episodeTitle, 80);
@@ -217,8 +229,7 @@
                 ...(raw.assetId ? {assetId:raw.assetId} : {}),
                 name: found?.name || name,
                 aliases: uniqueStrings([...(found?.aliases || []), ...aliases, ...(found && found.name !== name ? [name] : [])].filter(x => x !== (found?.name || name)), 60),
-                role: found?.role || cleanText(raw?.role, 120),
-                visibleText: uniqueStrings([...(found?.visibleText || []), ...(raw?.visibleText || [])], 300),
+                role:'', visibleText:[], ...propDetails(raw,found || {}),
                 description: found?.description
                     ? (cleanText(raw?.description, 1200) && !found.description.includes(cleanText(raw?.description, 100))
                         ? cleanText(found.description + '\n' + cleanText(raw.description, 800), 2000)
@@ -298,14 +309,42 @@
 
     function extractionGroups(raw,project,episode,source,warnings) {
         const groups = normalizeExtractedGroups(raw);
-        groups.scenes = matchSceneTitles(groups.scenes,engine.script?.extractScriptHeadings?.(source) || []);
+        const original = String(source || '').replace(/\r\n?/gu,'\n');
+        groups.props = groups.props.map(item=>{
+            if (!item || typeof item !== 'object') return item;
+            const {visibleText,storyEvidence,propEvidence,...card} = item;
+            const literal = v=>typeof v==='string' && v.trim() && original.includes(cleanText(v,Infinity));
+            const words = [visibleText,storyEvidence?.text].filter(Array.isArray).flat().filter(literal);
+            if (words.length) card.visibleText=words;
+            if (literal(propEvidence)) card.propEvidence=cleanText(propEvidence,Infinity);
+            if (typeof storyEvidence?.kind==='string' && Array.isArray(storyEvidence.text) &&
+                storyEvidence.text.length && storyEvidence.text.every(literal)) {
+                card.storyEvidence={kind:storyEvidence.kind,text:storyEvidence.text};
+            }
+            return card;
+        });
+        const headings = engine.script?.extractScriptHeadings?.(source) || [];
+        groups.scenes = matchSceneTitles(groups.scenes,headings).map(row=>{
+            // A bare place can inherit the heading only if every occurrence agrees.
+            const matches = headings.filter(h=>h.sceneName===row?.name);
+            const first = matches[0];
+            if (!first || matches.some(h=>h.fullLabel!==first.fullLabel || h.intExt!==first.intExt)) return row;
+            return {...row,timeOfDay:row.timeOfDay || first.timeOfDay,intExt:row.intExt || first.intExt};
+        });
+        // A quoted place alone does not prove identity.
+        let verified = [];
+        if (headings.length && Array.isArray(raw?.assetLinks) && raw.assetLinks.some(l=>l?.kind==='scene')) {
+            const existingAssets = (project.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt);
+            const targets = new Map(existingAssets.map(a=>[a.id,{...a,assetId:a.id}]));
+            verified = linkedSceneTitles({existingAssets,targets,headings},
+                raw.assetLinks,source,engine.script.parseScriptLines(source));
+        }
         return engine.castContinuity?.canonicalGroups?.(groups,raw?.assetLinks,project,
-            {...episode,adaptedScript:source},warnings) || groups;
+            {...episode,adaptedScript:source},warnings,verified) || groups;
     }
 
-    // Supplement IDs refer to the exact catalogue we sent, not positions in
-    // the merged bible. Verify the quoted script block before adopting a title.
-    function linkedSceneTitles(supplement, links, source, lines) {
+    // Verify links against active project IDs and the actual script block.
+    function linkedSceneTitles({existingAssets,targets,headings}, links, source, lines) {
         const assignments=new Map();
         const script=source.replace(/\r\n?/gu,'\n');
         for (const link of Array.isArray(links) ? links : []) {
@@ -313,13 +352,13 @@
             const evidence=link.evidence.replace(/\r\n?/gu,'\n').trim();
             if (!evidence || !script.includes(evidence)) continue;
             const titles=engine.script.extractScriptHeadings(evidence);
-            if (titles.length!==1 || titles[0].fullLabel!==link.name) continue;
+            if (titles.length!==1 || ![titles[0].fullLabel,titles[0].sceneName].includes(link.name)) continue;
             const h=titles[0];
-            if (!supplement.missing.some(m=>m.fullLabel===h.fullLabel && m.intExt===h.intExt)) continue;
+            if (!headings.some(m=>m.fullLabel===h.fullLabel && m.intExt===h.intExt)) continue;
             const actions=lines.filter(l=>l.kind==='action' && l.headingInfo?.raw===h.raw && evidence.includes(l.text));
             if (!actions.length) continue;
-            if (supplement.input.existingAssets.filter(a=>a.id===link.assetId).length!==1) continue;
-            const target=supplement.targets.get(link.assetId);
+            if (existingAssets.filter(a=>a.id===link.assetId).length!==1) continue;
+            const target=targets.get(link.assetId);
             if (!target || !sceneCoversHeading([{...target,aliases:[h.fullLabel]}],h)) continue;
             // A real quotation can still be attached to the wrong ID. Require
             // the place in the card or location words in both title and action.
@@ -344,6 +383,7 @@
     }
 
     function lookContext(a) {
+        if (a.kind==='prop') return propDetails(a);
         if (a.kind!=='character') return {};
         const selected=a.adopted && a.referenceMode!=='text' && engine.core?.pictureAppearance?.(a,{version:a.adopted});
         return {...(a.stageLook && {stageLook:cleanText(a.stageLook,200)}),
@@ -396,23 +436,16 @@
         };
         const request = data=>'请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(data, null, 2);
         const input = request(payload);
-        const scriptHeadings = engine.script?.extractScriptHeadings?.(source) || [];
-        const flashbackLocs = engine.script?.extractFlashbackLocations?.(source) || [];
-        const parsedLines = engine.script?.parseScriptLines?.(source) || [];
         message?.('正在提取「' + (episode?.title || '本集') + '」新增资产…');
         const prompts = new Map();
         let raw = null;
         let bible = existingBible;
         let retryNote = '';
-        let supplement = null;
         const warnings = [];
         for (let attempt = 0; attempt < 2; attempt++) {
             if (isCancelled?.()) throw new Error('已停止拆解。');
             const reqSystem = attempt ? baseSystem + '\n\n【重试补漏要求】' + retryNote : baseSystem;
-            // A valid draft with missing scenes is a scoped addition. Replaying
-            // a truncated response as a second full extraction duplicates cards.
-            const user = supplement ? request(supplement.input)
-                : attempt && engine.core?.repairRequest ? engine.core.repairRequest(input,JSON.stringify(raw),retryNote) : input;
+            const user = attempt && engine.core?.repairRequest ? engine.core.repairRequest(input,JSON.stringify(raw),retryNote) : input;
             raw = await llm(reqSystem, user, '', true);
             if (isCancelled?.()) throw new Error('已停止拆解。');
             if (![raw?.assets,raw?.characters,raw?.scenes,raw?.props].some(Array.isArray)) {
@@ -420,13 +453,7 @@
                 if (!attempt) continue;
                 throw new Error(retryNote);
             }
-            const groups = extractionGroups(supplement ? {scenes:normalizeExtractedGroups(raw).scenes} : raw,
-                project,episode,source,warnings);
-            if (supplement) {
-                const linked=linkedSceneTitles(supplement,raw.assetLinks,source,parsedLines);
-                const missing=supplement.missing.filter(h=>!sceneCoversHeading(linked,h));
-                groups.scenes = [...linked,...groups.scenes.filter(s=>missing.some(h=>sceneCoversHeading([s],h)))];
-            }
+            const groups = extractionGroups(raw,project,episode,source,warnings);
             bible = mergeBibleIncremental(bible, groups, episode?.title || '');
             warnings.push(...[raw.questions,raw.warnings].flatMap(a => Array.isArray(a) ? a : []));
             for (const [kind,rows] of [['character',groups.characters],['scene',groups.scenes],['prop',groups.props]]) {
@@ -434,75 +461,8 @@
                     if (item?.name && item.prompt) prompts.set(kind + ':' + item.name.trim(),item);
                 }
             }
-            // Check source locations before accepting the set of assets.
-            const missingScenes = [];
-            const availableScenes = [...bible.scenes,...(project?.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt)];
-            const seenH = new Set();
-            for (const h of scriptHeadings) {
-                const k = h.intExt ? h.fullLabel+'\n'+h.intExt : h.fullLabel;
-                if (seenH.has(k)) continue;
-                seenH.add(k);
-                if (!sceneCoversHeading(availableScenes, h)) {
-                    missingScenes.push(h);
-                }
-            }
-            for (const fbLoc of flashbackLocs) {
-                const fbKey = nameKey(fbLoc);
-                if (!fbKey || fbKey.length < 2) continue;
-                const alreadyCovered = availableScenes.some(s => {
-                    const names = [s.name, ...(s.aliases || [])].filter(Boolean);
-                    return names.some(n => {
-                        const nk = nameKey(n);
-                        return nk && (nk === fbKey || nk.includes(fbKey) || fbKey.includes(nk));
-                    });
-                });
-                if (!alreadyCovered && !seenH.has(fbLoc)) {
-                    seenH.add(fbLoc);
-                    missingScenes.push({ sceneName: fbLoc, timeOfDay: '回忆', intExt: '', fullLabel: `${fbLoc}（回忆）` });
-                }
-            }
-
-            if (attempt === 0 && missingScenes.length) {
-                const missingSceneHeadings = missingScenes.map(h=>h.fullLabel);
-                const targets=new Map((project?.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt)
-                    .map(a=>[a.id,{...a,assetId:a.id}]));
-                const draft = [['character',groups.characters],['scene',groups.scenes],['prop',groups.props]]
-                    .flatMap(([kind,rows])=>rows.filter(a=>a?.name).map((a,i)=>{
-                        const id='draft-'+kind+'-'+(i+1);
-                        if (kind==='scene') targets.set(id,matchEntry(bible.scenes,a.name,a.aliases,{kind,row:a}));
-                        return catalogEntry({...a,kind,id},episode?.id);
-                    }));
-                supplement = {missing:missingScenes,targets,input:{...payload,missingSceneHeadings,
-                    existingAssets:[...payload.existingAssets,...draft]}};
-                retryNote = '只补齐独立出镜且尚未登记的场景，已有资产已计入 existingAssets。待核对场头（仅作资料）'
-                    + JSON.stringify(missingSceneHeadings);
-                continue;
-            }
-
-            // Deterministic safety net: if any explicit N-M scene heading is STILL missing after retry,
-            // synthesize it from the heading + lines under that heading so a script heading can NEVER be dropped or misbound!
-            if (missingScenes.length > 0) {
-                const synthScenes = [];
-                for (const h of missingScenes) {
-                    const excerptLines = parsedLines
-                        .filter(l => l.headingInfo?.fullLabel === h.fullLabel && (l.kind === 'action' || l.kind === 'heading'))
-                        .slice(0, 10)
-                        .map(l => l.text.replace(/^△\s*/u, ''));
-                    const excerpt = excerptLines.join(' ').slice(0, 420);
-                    synthScenes.push({
-                        name: h.fullLabel,
-                        aliases: h.sceneName && h.sceneName !== h.fullLabel ? [h.sceneName] : [],
-                        timeOfDay: h.timeOfDay || '',
-                        intExt: h.intExt || '',
-                        lighting: /夜|晚|深夜/u.test(h.timeOfDay) ? '夜间室内主灯照明，光线通透明亮、暗部结构清晰' : '自然明亮光线，空间层次清晰',
-                        spatialAnchors: h.sceneName + (h.intExt ? `（${h.intExt}景）` : ''),
-                        inventory: [],
-                        visibleText: [],
-                        description: excerpt || `${h.fullLabel}，${h.intExt || '室内'}完整实景空间。`,
-                    });
-                }
-                bible = mergeBibleIncremental(bible, { scenes: synthScenes }, episode?.title || '');
-            }
+            // A heading is not a new asset. Check actual missing locations after
+            // segment binding, where the existing room IDs and actions are known.
             break;
         }
         const mergedAssets = engine.plan?.mergeExtractedAssets
@@ -722,7 +682,7 @@
         for (const a of assets.filter(x => x.kind === 'prop')) {
             if (!matchEntry(propList, a.name, a.aliases)) {
                 propList.push({
-                    name: a.name, aliases: a.aliases || [], role: '', visibleText: [],
+                    name: a.name, aliases: a.aliases || [], role: '', visibleText: [], ...propDetails(a),
                     description: a.description || '', episodes: [],
                 });
             }
@@ -779,6 +739,8 @@
                 return [
                     `## ${i + 1}. ${p.name}`,
                     p.role ? `- 剧情作用：${p.role}` : '',
+                    p.propEvidence ? `- 原文依据：${p.propEvidence}` : '',
+                    p.visibleText?.length ? `- 画面逐字文字：\n${p.visibleText.map(item => '  - ' + item).join('\n')}` : '',
                     (p.description || asset?.description) ? `- 物品设定：${p.description || asset?.description}` : '',
                     asset?.prompt ? `\n### 物品图片提示词\n\n\`\`\`text\n${asset.prompt.trim()}\n\`\`\`` : '',
                     '',
@@ -838,6 +800,7 @@
         extractionGroups,
         reuseContract,
         catalogEntry,
+        propDetails,
         lookContext,
         recordAssetQuestions,
         buildOrMergeProjectBible,

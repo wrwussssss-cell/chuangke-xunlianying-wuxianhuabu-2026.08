@@ -22,6 +22,7 @@
     const inFlight = a => Boolean(a?.imageTask || a?.imageRequest);
     const selected = a => (a?.versions || []).find(v=>v.id && v.id === a.adopted);
     const picture = a => {
+        if (a?.referenceMode==='text') return null;
         const v = selected(a);
         return v && !v.identityIssue && /^\/(?:assets|output|api\/storage-files)\//u.test(v.url) && !v.url.includes('\\') ? v : null;
     };
@@ -118,17 +119,18 @@
     // Use the existing reveal check before allocating cards. Only the current
     // episode can supply the missing relationship. A generic name never becomes
     // a synonym in the global catalogue.
-    function canonicalGroups(groups, links, project, ep, warnings) {
+    function canonicalGroups(groups, links, project, ep, warnings, verifiedScenes = []) {
         if (!ep?.id) return groups;
         const result = {};
         const exchange = openingExchange(ep);
         const index = project.episodes?.findIndex(e=>e.id===ep.id) ?? -1;
         const last = project.episodes?.[index-1]?.segments?.findLast(s=>!s.archived && !s.deletedAt);
-        const headings = (engine.script?.extractScriptHeadings?.(ep.adaptedScript) || []).map(h=>h.sceneName);
+        const headings = engine.script?.extractScriptHeadings?.(ep.adaptedScript) || [];
         const script = [ep.adaptedScript, ep.originalSource, ep.script,...(ep.segments || []).map(s=>s.source)].filter(Boolean);
         const rows = Array.isArray(links) ? links.filter(l=>l && typeof l.name==='string' && l.name.trim() &&
             typeof l.assetId==='string' && typeof l.evidence==='string' && l.evidence.trim() &&
-            script.some(text=>text.includes(l.evidence)) && l.evidence.includes(l.name)) : [];
+            script.some(text=>text.includes(l.evidence)) && (l.evidence.includes(l.name) ||
+                (l.kind==='scene' && verifiedScenes.some(v=>v.assetId===l.assetId && v.aliases.includes(l.name))))) : [];
         for (const [group,kind] of [['characters','character'],['scenes','scene'],['props','prop']]) {
             // Ignore internal state from model output. Only this pass may create
             // verified name mappings or assign an existing card's persistent id.
@@ -163,13 +165,21 @@
             const suggest = (source,target) => {
                 if (source === target || source.name === target.name || inFlight(source) || inFlight(target)) return;
                 if (kind === 'character' && !sameLook(source,target)) return;
-                if (kind === 'scene' && !engine.plan.compatibleScenes(source,target)) return;
-                if (kind === 'scene' && headings.includes(source.name) && !target.aliases?.includes(source.name)) return;
+                if (kind === 'scene') {
+                    const direct = headings.filter(h=>h.sceneName===source.name || h.fullLabel===source.name);
+                    if (!target.aliases?.includes(source.name) && direct.some(h=>!verifiedScenes.some(v=>v.assetId===target.id &&
+                        v.aliases.includes(h.fullLabel) && (!v.intExt || !h.intExt || v.intExt===h.intExt)))) return;
+                    const heading = direct[0];
+                    if (!engine.plan.compatibleScenes({...source,timeOfDay:source.timeOfDay || heading?.timeOfDay,
+                        intExt:source.intExt || heading?.intExt},target)) return;
+                }
                 if (!candidates.has(source)) candidates.set(source,new Set());
                 candidates.get(source).add(target);
             };
             for (const link of rows.filter(l=>l.kind===kind)) {
-                const targets = pool.filter(a=>a.id===link.assetId);
+                // An echoed card is not a second persistent scene ID.
+                const catalogue = kind==='scene' && existing.some(a=>a.id===link.assetId) ? existing : pool;
+                const targets = catalogue.filter(a=>a.id===link.assetId);
                 const sources = incoming.filter(a=>a.name===link.name);
                 if (targets.length !== 1 || sources.length > 1 || existing.some(a=>a.name===link.name)) continue;
                 const target = targets[0];
@@ -211,6 +221,12 @@
                     if (temporary(target.name)) entry.resolvedName = extra[0];
                     entry.identityHints = [...new Set([...(target.identityHints || []),...extra])];
                 } else {
+                    const confirmed = kind==='scene' && verifiedScenes.find(v=>v.assetId===target.id &&
+                        headings.some(h=>v.aliases.includes(h.fullLabel) && (extra.includes(h.fullLabel) || extra.includes(h.sceneName))));
+                    if (confirmed) {
+                        entry.timeOfDay = confirmed.timeOfDay;
+                        entry.intExt = confirmed.intExt;
+                    }
                     entry.aliases = [...new Set([...(target.aliases || []),...extra])];
                 }
                 if (entry!==target) keep.push(entry);
@@ -295,7 +311,8 @@
         }
         for (const a of assets) {
             if (a.kind==='character' || !movable(a) || !engine.plan?.findMergeTarget) continue;
-            const other = assets.filter(x=>x!==a && x.kind===a.kind && !inFlight(x) && x.name!==a.name);
+            const other = assets.filter(x=>x!==a && x.kind===a.kind && !inFlight(x) &&
+                (x.name!==a.name || (a.kind==='scene' && earlier.has(x.id) && x.adopted)));
             const target = engine.plan.findMergeTarget(other,a.name,a.aliases,{kind:a.kind,row:a});
             if (target && (!movable(target) || assets.indexOf(target)<assets.indexOf(a))) mappings.set(a.id,target.id);
         }

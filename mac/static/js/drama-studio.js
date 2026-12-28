@@ -803,6 +803,7 @@ function refreshActions(){
         $('generateImage').disabled ||= !asset.imageTask;
         $('rewriteAsset').disabled = true;
     }
+    if(asset?.referenceMode === 'text' && !asset.imageTask) $('generateImage').disabled = true;
     $('identifyAssets').disabled ||= !writeable;
     const missingPrompts = stage === 'assets' && scriptOK ? characterPromptsToComplete(episode,true) : [];
     $('completeCharacterPrompts').hidden = !missingPrompts.length;
@@ -1781,7 +1782,7 @@ function confirmCastChoice(row,episode,manual){
     };
     const api = cleanEngine().castContinuity;
     const current = api.picture(target);
-    card(target,'本集',current ? '已采用定妆图' : '尚未选择定妆图',current);
+    const currentCard = card(target,'本集',current ? '已采用定妆图' : '尚未选择定妆图',current);
     set('castPause',autoWorking ? '暂停制作，稍后确认' : '取消');
     set('castDifferent',current ? '不同人物，保留当前设置' : '不同人物，按新角色处理');
     $('castDifferent').hidden = manual && Boolean(target.castLink);
@@ -1793,6 +1794,12 @@ function confirmCastChoice(row,episode,manual){
             if(dialog.open) dialog.close();
             resolve(value);
         };
+        const text = node('button','不用图，直接写进 Shot');
+        text.type = 'button';
+        text.disabled = !textDescription(target);
+        text.onclick = ()=>finish({mode:'text-only'});
+        currentCard.append(text,node('small',text.disabled ? '请先补充人物设定，再改用文字。' :
+            '保留出镜和对白，不关联往集人物。已固定图片的段落仍用原图。','muted'));
         for(const {source,episodeNumber,reason,picture} of candidates){
             const box = card(source,'第 '+episodeNumber+' 集',reason,picture);
             const option = (title,mode,disabled)=>{
@@ -1864,10 +1871,11 @@ async function resolveEpisodeCast(episode,{onlyId='',manual=false,onReview}={}){
             await confirmCastChoice(row,current,manual);
         if(!decision || (autoWorking && pauseBatch)) return false;
         if(project!==before || autoActivity!==activity) throw new Error('项目已变更，暂未提交图片，请重新核对。');
-        const updated = api.apply(project,episode.id,row,decision,uid);
-        commit(updated);
+        if(decision.mode==='text-only') setTextReference(row.target,true);
+        else commit(api.apply(project,episode.id,row,decision,uid));
         const original = project.assets.find(x=>x.id===decision.sourceId);
-        const result = decision.mode==='different' ? '已确认「'+row.target.name+'」为独立人物' :
+        const result = decision.mode==='text-only' ? '「'+row.target.name+'」改用文字描述，直接写进 Shot。' :
+            decision.mode==='different' ? '已确认「'+row.target.name+'」为独立人物' :
             '「'+row.target.name+'」已沿用「'+original.name+'」的'+(decision.mode==='same'?'定妆图和声线':'声线');
         if(autoActivity) addAutoLog(autoActivity,result);
         message(result);
@@ -1907,7 +1915,7 @@ function auditEpisodeAssetsForReview(episode = selectedEpisode(),assets = projec
     const seenNames = new Map();
     for(const asset of epAssets){
         const name = clean(asset.name,80);
-        if(!name || pendingImage(asset)) continue;
+        if(!name || pendingImage(asset) || asset.referenceMode==='text') continue;
         if(asset.kind === 'character' && /^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|对方)$/u.test(name)){
             warnings.push({assetId:asset.id,assetName:name,title:'代词误建为角色',reason:'「'+name+'」为人称代词，建议移除或合并到主角。',defaultAction:'remove'});
             continue;
@@ -2254,12 +2262,12 @@ function planCheckpointMatches(checkpoint,episodeId,index,source,groups){
     return checkpoint.parts.every((part,position)=>Array.isArray(part.segments) &&
         part.segments.map(segment=>anchorText(segment.source)).join('') === anchorText(groups[position].source));
 }
-async function runAnalysis(automatic = false,episodeIds = [],onEpisode,outlineOnly = false,onBibleReady = null){
+async function runAnalysis(automatic = false,episodeIds = [],onEpisode,outlineOnly = false,onBibleReady = null,phase = 'all'){
     planning = {request:null,cancelled:false};
     $('cancelPlan').hidden = automatic;
     $('cancelPlan').disabled = false;
     try {
-        await analyze(automatic,episodeIds,onEpisode,outlineOnly,onBibleReady);
+        await analyze(automatic,episodeIds,onEpisode,outlineOnly,onBibleReady,phase);
     } catch(error){
         const episode = project.episodes.find(item=>item.id === error.planLocation?.episodeId);
         if(episode){
@@ -2316,7 +2324,7 @@ async function refreshUnstartedScript(outline,state,selected){
     }
     return {outline:next,changed};
 }
-async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly = false,onBibleReady = null){
+async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly = false,onBibleReady = null,phase = 'all'){
     const input = composer();
     if(!input.title || !input.source) throw new Error('请填写项目名和原稿。');
     const signature = planSignature(input);
@@ -2357,7 +2365,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
         if(story && !automatic){ message('已保存 '+outline.length+' 集的分集表。核对各集原文起止后，点击「确认分集并拆段」。'); return; }
     } else {
         const legacyParts = new Map();
-        for(const job of jobs.slice(0,project.nextPart)) legacyParts.set(job.index,job.part+1);
+        for(const job of jobs.slice(0,project.nextPart ?? 0)) legacyParts.set(job.index,job.part+1);
         const legacyCheckpoint = project.planSceneCheckpoint;
         const priorIds = new Set(project.assets.map(asset=>asset.id));
         const assets = [...project.assets,...(legacyCheckpoint?.assets || []).filter(asset=>!priorIds.has(asset.id))];
@@ -2384,7 +2392,8 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
         if((chosen.size && !chosen.has(fixed.id)) || (fixed.segments.length && episodeComplete(fixed))) continue;
         const assetsBeforeReading = project.assets;
         const epContext = [...new Set([outline[0]?.context,outline[epIdx]?.context].filter(Boolean))].join('\n\n');
-        if(!fixed.segments.length && !(fixed.partsDone > 0)){
+        const unplanned = !fixed.segments.length && !(fixed.partsDone > 0);
+        if(unplanned && (phase === 'all' || phase === 'scripts')){
             onEpisode?.(fixed,input.kind === '小说' ? '改编标准剧本' : '整理标准剧本');
             const projectId = project.id, inputText = outline[epIdx].source;
             const sameInput = ()=>project.id === projectId && project.episodes[epIdx]?.id === fixed.id &&
@@ -2417,6 +2426,9 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
                 fixed = project.episodes[epIdx];
                 renderPlan();
             }
+        }
+        if(phase === 'scripts') continue;
+        if(unplanned && (phase === 'all' || phase === 'assets')){
             if(eng.bible?.buildOrMergeProjectBible){
                 onEpisode?.(fixed,'通读并更新项目资产总表');
                 const assetMapping = resolveImageMappingForAsset({kind:'character'},project.style,effectiveConfig('image'));
@@ -2432,6 +2444,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
                 fixed = project.episodes[epIdx];
             }
         }
+        if(phase === 'assets') continue;
         onEpisode?.(fixed,'拆段与资产绑定');
         const planProject = project;
         onBibleReady?.(fixed,outline[epIdx].source);
@@ -2454,6 +2467,7 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
         renderPlan();
         refreshActions();
     }
+    if(phase === 'scripts' || phase === 'assets') return;
     message('拆解已保存，共 '+(chosen.size || project.episodes.length)+' 集。核对原文和计划后可以确认。');
 }
 
@@ -2647,7 +2661,7 @@ function textDescription(asset){
     if(asset?.kind === 'character'){
         const vp = window.DramaEngine?.videoPrompt;
         if(vp?.resolveCharacterSubjectAppearance){
-            const cleanLook = vp.resolveCharacterSubjectAppearance(asset);
+            const cleanLook = vp.resolveCharacterSubjectAppearance({...asset,adopted:undefined,versions:[]});
             if(cleanLook && cleanLook.length >= 12) return clean(cleanLook, 500);
         }
         if(asset.appearance) return clean(asset.appearance, 420);
@@ -3037,12 +3051,15 @@ function currentReferenceReview(){
     }
     return {asset,version};
 }
+function setTextReference(asset,textOnly){
+    if(textOnly && !textDescription(asset)) throw new Error('请先填写资产设定或提示词，作为文字参考。');
+    withAsset({...asset,referenceMode:textOnly ? 'text' : 'image'});
+}
 function toggleTextReference(){
     if(!scriptApproved() || !selectedAsset()) throw new Error('请先确认本集剧本。');
     const asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
     const textOnly = asset.referenceMode !== 'text';
-    if(textOnly && !textDescription(asset)) throw new Error('请先填写资产设定或提示词，作为文字参考。');
-    withAsset({...asset,referenceMode:textOnly ? 'text' : 'image'});
+    setTextReference(asset,textOnly);
     renderAssets();
     message(textOnly ? '已改用文字描述，原图片版本已保留。' : activeVersion(selectedAsset()) ? '已恢复采用原参考图。' : '已切换到图片参考，请选一张参考图。');
 }
@@ -3153,8 +3170,9 @@ function renderAssets(){
     if($('castControls')){
         const prior = project.assets.find(a=>a.id===asset.castLink?.sourceId);
         $('castControls').hidden = !character || project.episodes.findIndex(e=>e.id===episode.id)<1 || !episode.segments.some(s=>s.assets.includes(asset.id));
-        $('linkCast').disabled = Boolean(autoWorking || pendingImage(asset));
-        set('castStatus',prior ? '已关联「'+prior.name+'」 · '+(asset.castLink.mode==='same' ? '共用定妆图和声线' : '保留本集造型，沿用声线') : '跨集复用定妆图和声线');
+        $('linkCast').disabled = Boolean(autoWorking || pendingImage(asset) || asset.referenceMode==='text');
+        set('castStatus',asset.referenceMode==='text' ? '改回图片参考后可关联往集人物' :
+            prior ? '已关联「'+prior.name+'」 · '+(asset.castLink.mode==='same' ? '共用定妆图和声线' : '保留本集造型，沿用声线') : '跨集复用定妆图和声线');
     }
     $('characterFields').hidden = !character;
     $('characterAudio').hidden = !character;
@@ -3187,6 +3205,7 @@ function renderAssets(){
     $('useTextRef').setAttribute('aria-pressed',String(textOnly));
     set('useTextRef',textOnly ? '恢复图片参考' : '不用图（用文字描述）');
     $('textRefNote').hidden = !textOnly;
+    if(textOnly) set('textRefNote','跟随这项资产的段落直接在 Shot 中描述，不生图、不占图号。已固定图片的段落仍用原图。');
     $('foldAmbientProp').hidden = asset.kind !== 'prop' || !use.inEpisode;
     $('libraryLabel').hidden = true;
     renderImageService();
@@ -3825,7 +3844,14 @@ function libraryItemHasReusableMeta(item){
     return Boolean(meta.english_name || meta.voice || meta.voice_audio?.url || meta.description || meta.prompt || meta.visual_description);
 }
 function adoptLibraryPickerItem(item,metaMode = 'fill'){
-    if(!item || !localMedia(item.url) || !scriptApproved()) return;
+    if(!item || !localMedia(item.url)) return;
+    const target = libraryPickerState.segmentTarget;
+    if(target){
+        saveSegmentReferenceImage(target,item.url,'library',item.drama_meta?.visual_description);
+        finishLibrarySelection(item);
+        return;
+    }
+    if(stage !== 'assets' || !scriptApproved()) return;
     let asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
     if(!asset) return;
     const versionId = addVersion(item.url,asset,'library');
@@ -3856,17 +3882,16 @@ function adoptLibraryPickerItem(item,metaMode = 'fill'){
             withAsset({...asset,...patch,definitionRevision:(asset.definitionRevision || 0)+1});
         }
     }
+    finishLibrarySelection(item);
+    renderAssets();
+    message(meta.visual_description ? '已采用素材库参考图，并同步复用角色外观与资料。' : '已采用素材库参考图（可直接生成视频，或点「核对参考图并生成」对齐外观）。');
+}
+function finishLibrarySelection(item){
     if(item.source === 'library' && item.id){
         api('/api/asset-library/items/'+encodeURIComponent(item.id)+'/use',{method:'POST'}).catch(()=>{});
         item.use_count = Number(item.use_count || 0)+1;
     }
     if($('libraryPickerDialog')?.open) $('libraryPickerDialog').close();
-    if(stage === 'segments'){
-        renderSegments();
-    } else {
-        renderAssets();
-    }
-    message(meta.visual_description ? '已采用素材库参考图，并同步复用角色外观与资料。' : '已采用素材库参考图（可直接生成视频，或点「核对参考图并生成」对齐外观）。');
 }
 async function toggleLibraryPickerFavorite(item){
     if(!item || item.source !== 'library' || !item.id) return;
@@ -3880,8 +3905,13 @@ async function toggleLibraryPickerFavorite(item){
 function renderLibraryPicker(){
     const all = libraryImages || [];
     const st = libraryPickerState;
-    const currentAsset = selectedAsset();
-    set('libraryPickerTitle','从素材库挑选并复用'+(currentAsset ? ' · '+currentAsset.name : ''));
+    const currentAsset = st.segmentTarget ? project.assets.find(a=>a.id === st.segmentTarget.assetId) : selectedAsset();
+    const adopt = item=>{
+        if(st !== libraryPickerState) return;
+        try { adoptLibraryPickerItem(item,st.metaMode); }
+        catch(error){ set('libraryPickerSub',error.message || '采用图片失败。'); }
+    };
+    set('libraryPickerTitle',(st.segmentTarget ? '仅为本段选图' : '从素材库挑选并复用')+(currentAsset ? ' · '+currentAsset.name : ''));
     const counts = {
         all:all.length,
         favorites:all.filter(i=>i.favorite).length,
@@ -3923,7 +3953,8 @@ function renderLibraryPicker(){
         }));
     }
     const items = filteredLibraryPickerItems();
-    set('libraryPickerSub','共 '+items.length+' 张匹配素材 · 双击图片或点击右侧「采用这张参考图」即可复用');
+    set('libraryPickerSub','共 '+items.length+' 张匹配素材 · '+(st.segmentTarget
+        ? '仅固定本段图片，其他段落和资产设定保持不变' : '双击图片或点击右侧「采用这张参考图」即可复用'));
     if(!items.some(i=>i.pickerKey === st.selectedKey)) st.selectedKey = items[0]?.pickerKey || '';
     const selected = items.find(i=>i.pickerKey === st.selectedKey) || null;
     if(!items.length){
@@ -3935,7 +3966,7 @@ function renderLibraryPicker(){
             card.setAttribute('role','button');
             card.setAttribute('aria-pressed',String(item.pickerKey === st.selectedKey));
             card.addEventListener('click',()=>{ st.selectedKey = item.pickerKey; renderLibraryPicker(); });
-            card.addEventListener('dblclick',()=>adoptLibraryPickerItem(item,st.metaMode));
+            card.addEventListener('dblclick',()=>adopt(item));
             const thumb = node('div',null,'lib-card-thumb');
             const img = node('img');
             img.src = item.url; img.alt = item.name || '参考图'; img.loading = 'lazy';
@@ -3985,14 +4016,16 @@ function renderLibraryPicker(){
     modeSelect.disabled = !hasMeta;
     modeSelect.addEventListener('change',()=>{ st.metaMode = modeSelect.value; });
     modeLabel.append(modeSelect);
-    const adoptBtn = button('采用这张参考图',()=>adoptLibraryPickerItem(selected,hasMeta ? modeSelect.value : 'none'),'primary');
-    detail.replaceChildren(preview,metaBox,modeLabel,adoptBtn);
+    const adoptBtn = button(st.segmentTarget ? '仅本段使用这张图' : '采用这张参考图',()=>adopt(selected),'primary');
+    detail.replaceChildren(preview,metaBox,...(st.segmentTarget ? [] : [modeLabel]),adoptBtn);
 }
-async function pickImages(forceRefresh = false){
+async function pickImages(forceRefresh = false,segmentTarget = null){
     await loadLibraryImages(forceRefresh);
-    const asset = selectedAsset();
+    const asset = segmentTarget ? checkSegmentReferenceTarget(segmentTarget).asset : selectedAsset();
+    if(segmentTarget && !$('libraryPickerDialog')) throw new Error('请刷新页面后再为本段选图。');
     if($('libraryPickerDialog')){
         libraryPickerState = {
+            segmentTarget,
             tab:asset && ['character','scene','prop'].includes(asset.kind) ? asset.kind : 'all',
             query:'',gender:'',style:'',sort:'fav',tag:'',selectedKey:'',metaMode:'fill',
         };
@@ -4309,51 +4342,58 @@ function renderVideoTask(segment){
     set('videoTaskAction',pending ? '查看生成进度' : '重新生成');
     renderVideoTiming(segment);
 }
+function segmentReferenceTarget(assetId = ''){
+    return {projectId:project.id,episodeId:activeEpisode,segmentId:activeSegment,assetId};
+}
+function checkSegmentReferenceTarget(target){
+    if(!target || stage !== 'segments' || project?.id !== target.projectId ||
+        activeEpisode !== target.episodeId || activeSegment !== target.segmentId){
+        throw new Error('当前项目或段落已变更，请回到目标段落重新选图。');
+    }
+    const segment = selectedSegment();
+    if(!segment || !scriptApproved()) throw new Error('请先确认本集剧本并选择视频段落。');
+    if(videoWorkFor(segment) || segment.task || segment.requestKey) throw new Error('请等本段视频任务结束后再换图。');
+    const asset = target.assetId && project.assets.find(a=>a.id === target.assetId && !a.archived && !a.deletedAt);
+    if(target.assetId && (!asset || !visualAssetIds(segment).includes(asset.id))) throw new Error('本段已不再引用该资产，请重新选图。');
+    return {segment,asset};
+}
+// 追加候选图和固定本段版本一次写入，避免首张图自动变成其他集的默认图。
+function saveSegmentReferenceImage(target,url,sourceKind,description = '',filename = ''){
+    const {segment,asset} = checkSegmentReferenceTarget(target);
+    if(!localMedia(url)) throw new Error('未取得有效的本地图片。');
+    const draft = readSegmentDraft(segment);
+    const existing = asset && asset.versions.find(v=>v.url === url);
+    const look = clean(description,600);
+    const version = existing || {id:uid(),url,sourceKind,createdAt:Date.now(),style:project.style,
+        ...(look ? {visualDescription:look,visualDescriptionUrl:url} : {})};
+    let card = asset;
+    if(!card){
+        const base = clean(filename.replace(/\.[^.]+$/u,'').trim() || '参考图',40);
+        let name = base, suffix = 2;
+        while(project.assets.some(item=>item.name === name)) name = base+' '+(suffix++);
+        card = {...newAsset({kind:'prop',name,description:'段落手动上传的参考图：'+name,propRole:'manual'}),
+            adopted:version.id,referenceMode:'image',adoptedStyleOverride:project.style};
+    }
+    const assets = asset ? project.assets.map(a=>a === asset && !existing ? {...a,versions:[...a.versions,version]} : a)
+        : [...project.assets,{...card,versions:[version]}];
+    const revised = {...draft,assets:asset ? draft.assets : [...draft.assets,card.id],
+        versions:{...draft.versions,[card.id]:version.id}};
+    if(!referenceImageReady(revised,card,version)) throw new Error(characterVersionIssue(card,version) || '该图片版本不能用于本段，请重新选图。');
+    const limit = segmentImageLimit();
+    if(videoReferences(revised,false,assets).length > limit) throw new Error('每段最多可引用 '+limit+' 张参考图。');
+    const updated = trackLegacyInputs(segment,revised,assets);
+    commit({...project,assets,episodes:project.episodes.map(ep=>ep.id === target.episodeId
+        ? {...ep,segments:ep.segments.map(s=>s.id === target.segmentId ? updated : s)} : ep)});
+    renderSegments();
+    refreshActions();
+    message('已为本段固定「'+card.name+'」参考图。'+(chenyuTextFallback(updated,card.id) ? '晨羽仍按手选图位提交。' : '其他段落不变。'));
+}
 async function uploadSegmentReferenceImage(file,target){
     const isImageFile = Boolean(file) && (String(file.type || '').startsWith('image/') || /\.(?:png|jpe?g|webp|gif|bmp|avif)$/iu.test(String(file.name || '')));
     if(!isImageFile || Number(file.size || 0) > 25 * 1024 * 1024) throw new Error('请选择不超过 25 MB 的图片。');
-    if(!scriptApproved()) throw new Error('请先确认本集剧本。');
-    const seg = selectedSegment();
-    if(!seg) throw new Error('请先选择视频段落。');
+    checkSegmentReferenceTarget(target);
     const media = await uploadReference(file);
-    if(!localMedia(media?.url)) throw new Error('图片上传失败，未返回有效图片地址。');
-    if(target?.assetId){
-        const asset = project.assets.find(item=>item.id === target.assetId);
-        if(!asset) throw new Error('找不到目标参考资产。');
-        const versionId = addVersion(media.url,asset,'upload');
-        const latest = project.assets.find(item=>item.id === asset.id);
-        if(latest && versionId){
-            withAsset({...latest,adopted:versionId,referenceMode:'image',adoptedStyleOverride:project.style});
-        }
-        const curSeg = selectedSegment();
-        if(curSeg?.versions?.[asset.id]){
-            withSegment({...readSegmentDraft(curSeg),versions:{...curSeg.versions,[asset.id]:versionId}});
-        }
-        renderSegments();
-        refreshActions();
-        message('已为「'+asset.name+'」上传并采用参考图。');
-        return;
-    }
-    const rawName = String(file.name || '').replace(/\.[^.]+$/u,'').trim();
-    const baseName = clean(rawName || '参考图',40);
-    let uniqueName = baseName;
-    let suffix = 2;
-    while(project.assets.some(item=>item.name === uniqueName)) uniqueName = baseName+' '+(suffix++);
-    const created = newAsset({kind:'prop',name:uniqueName,description:'段落手动上传的参考图：'+uniqueName,propRole:'manual'});
-    const version = {id:uid(),url:media.url,sourceKind:'upload',createdAt:Date.now(),style:project.style};
-    const readyAsset = {...created,versions:[version],adopted:version.id,referenceMode:'image',adoptedStyleOverride:project.style};
-    const nextAssets = [...project.assets,readyAsset];
-    const currentSeg = readSegmentDraft(selectedSegment());
-    const limit = segmentImageLimit();
-    const currentImages = currentSeg.assets.filter(id=>!usesTextReference(currentSeg,project.assets.find(a=>a.id === id)) && !chenyuTextFallback(currentSeg,id) && Boolean(refVersion(currentSeg,project.assets.find(a=>a.id === id)))).length;
-    if(currentImages >= limit) throw new Error('每段最多可引用 '+limit+' 张参考图。');
-    commit({...project,assets:nextAssets,episodes:project.episodes.map(ep=>ep.id === activeEpisode ? {
-        ...ep,
-        segments:ep.segments.map(s=>s.id === currentSeg.id ? trackLegacyInputs(s,{...currentSeg,assets:[...currentSeg.assets,readyAsset.id]},nextAssets) : s),
-    } : ep)});
-    renderSegments();
-    refreshActions();
-    message('已上传并添加参考图「'+readyAsset.name+'」到本段。');
+    saveSegmentReferenceImage(target,media?.url,'upload','',file.name);
 }
 function renderRefs(segment){
     const box = $('references');
@@ -4377,8 +4417,8 @@ function renderRefs(segment){
         }
         const info = node('div',null,'ref-identity');
         const refLabel = binding.mode === 'phone' ? '仅电话声音' : characterVersionIssue(asset,version) ? '角色错配' :
-            picture ? '图 '+picture+' · 版本 '+versionNumber : version || usesTextReference(segment,asset) || chenyuTextFallback(segment,id) ? '文字参考' : '待选图';
-        info.append(node('small',[current && 'S'+subject,refLabel,
+            binding.inlineText ? '只写入镜头' : picture ? '图 '+picture+' · 版本 '+versionNumber : version || chenyuTextFallback(segment,id) ? '文字参考' : '待选图';
+        info.append(node('small',[current && subject && 'S'+subject,refLabel,
             picture && segment.versions?.[id] && '本段固定',picture && unchecked.has(id) && '外观待核对'].filter(Boolean).join(' · '),'ref-order'));
         info.append(node('strong',asset.name),node('small',kindNames[asset.kind]));
         item.append(info);
@@ -4405,7 +4445,7 @@ function renderRefs(segment){
             uploadBtn.setAttribute('aria-label','为 '+asset.name+' 上传本地图片');
             uploadBtn.addEventListener('click',()=>{
                 if(busy) return;
-                pendingSegmentRefTarget = {assetId:id};
+                pendingSegmentRefTarget = segmentReferenceTarget(id);
                 $('segmentRefImageFile')?.click();
             });
             const libBtn = node('button','素材库');
@@ -4413,8 +4453,7 @@ function renderRefs(segment){
             libBtn.setAttribute('aria-label','从素材库为 '+asset.name+' 选图');
             libBtn.addEventListener('click',()=>{
                 if(busy) return;
-                activeAsset = id;
-                run(()=>pickImages());
+                run(()=>pickImages(false,segmentReferenceTarget(id)));
             });
             holder.append(uploadBtn,libBtn);
         }
@@ -4469,7 +4508,7 @@ function renderRefs(segment){
     addNewImgBtn.disabled = !canEdit || images >= limit;
     addNewImgBtn.addEventListener('click',()=>{
         if(busy) return;
-        pendingSegmentRefTarget = {createNew:true};
+        pendingSegmentRefTarget = segmentReferenceTarget();
         $('segmentRefImageFile')?.click();
     });
     box.append(addNewImgBtn);
@@ -4871,8 +4910,8 @@ function saveComposedPrompt(input,composed){
     // 与首稿同次落盘。只留复核所需的方案、角色映射和检查项，不重复保存分镜或图片。
     const cameraReviewPending = composed.cameraPending === true ? {
         plan:composed.cameraPlan,checks:composed.checks || [],
-        compiledRefs:(composed.compiledRefs || []).map(({id,kind,name,englishName,voice,subject,voiceOnlyInSegment})=>
-            ({id,kind,name,englishName,voice,subject,voiceOnlyInSegment})),
+        compiledRefs:(composed.compiledRefs || []).map(({id,kind,name,englishName,voice,subject,voiceOnlyInSegment,inlineText,referenceMode})=>
+            ({id,kind,name,englishName,voice,subject,voiceOnlyInSegment,inlineText,referenceMode})),
     } : undefined;
     withSegment({...updated,prompt:composed.prompt,endState:composed.endState ?? composed.storyboard?.endState ?? '',
         cameraReviewPending,cameraHandoff:undefined,
@@ -5204,7 +5243,7 @@ function splitPropNegativePrompt(prompt,asset,mapping){
     if(!match) return {prompt:text,negativePrompt:''};
     const positive = text.slice(0,match.index).trim();
     const propNeg = match[1].trim();
-    const keepVisibleText = Boolean(asset?.kind === 'prop' && asset?.storyEvidence?.text?.length);
+    const keepVisibleText = Boolean(asset?.kind === 'prop' && (asset?.storyEvidence?.text?.length || asset.visibleText?.length));
     const baseNeg = keepVisibleText ? MOSS_PROP_TEXT_SAFE_NEGATIVE : MOSS_BASE_NEGATIVE_DEFAULT;
     return {prompt:positive,negativePrompt:[propNeg,baseNeg].filter(Boolean).join(', ')};
 }
@@ -6414,17 +6453,21 @@ function videoReferences(segment,required = true,assets = project.assets){
 function segmentReferenceBindings(segment,pictures = videoReferences(segment,false)){
     const inputs = new Map(pictures.map((ref,index)=>[ref.asset,{...ref,picture:index+1}]));
     const ids = [...inputs.keys(),...visualAssetIds(segment).filter(id=>!inputs.has(id))];
-    return ids.flatMap((id,index)=>{
+    let subject = 0;
+    return ids.flatMap(id=>{
         const asset = project.assets.find(item=>item.id === id);
         if(!asset) return [];
         const image = inputs.get(id);
+        // 显式不用图只写进镜头。未出图和暂时取消上传仍保留原有待编排位置。
+        const inlineText = !image && usesTextReference(segment,asset);
         const visualDescription = image?.visualDescription || '';
         const definition = visualDescription || (image && asset.storyEvidence ? '剧情关键载体。沿用参考图构图、材质与文字版式，按原文呈现剧情需要的文字' :
             textDescription({...asset,adopted:undefined,versions:[]}));
-        return [{id,name:asset.name,kind:kindNames[asset.kind],subject:index+1,
+        return [{id,name:asset.name,kind:kindNames[asset.kind],subject:inlineText ? null : ++subject,
+            ...(inlineText && {referenceMode:'text',inlineText:true}),
             characterName:asset.characterName || (asset.kind === 'character' ? legacyCharacterName(asset) : undefined),
             englishName:asset.englishName || '',voice:asset.voice || '',definition,visualDescription,
-            textOnly:usesTextReference(segment,asset) || chenyuTextFallback(segment,id),
+            textOnly:inlineText || chenyuTextFallback(segment,id),
             mode:image ? 'image' : 'text',picture:image?.picture,version:image?.version,versionNumber:image?.versionNumber}];
     });
 }
@@ -6463,8 +6506,23 @@ function referenceReviewKeyCompatible(savedKey,refs,segment){
         return refs.every((ref,i)=>isAutoCachedAppearanceFill(ref.asset,ref.version,savedDescs[i] || '',ref.visualDescription || '',segment));
     } catch { return false; }
 }
+function inlineSubjectConflict(segment,prompt = segment.prompt){
+    const isInline = asset=>usesTextReference(segment,asset);
+    if(!project.assets.some(isInline)) return;
+    const ids = new Set(segment.assets);
+    if(segment.sceneId) ids.add(segment.sceneId);
+    // 仅发声的人物可能已从段落图片清单移除，仍需按本段实际声源核对。
+    for(const line of segment.dialogue || []) if(line.characterId) ids.add(line.characterId);
+    for(const shot of segment.storyboardData?.shots || []){
+        for(const line of shot.dialogue || []) if(line.characterId) ids.add(line.characterId);
+    }
+    const cards = project.assets.filter(a=>ids.has(a.id) || hasVoiceSource(segment,a.id));
+    if(cards.some(isInline)) return cleanEngine()?.core?.findInlineSubject?.(prompt,cards,isInline);
+}
 function referenceRewriteNeeded(segment,refs = videoReferences(segment,false)){
     if(!segment.prompt) return false;
+    // 升级只让未出片的旧稿待重编，既有成片和在途订单保持原状。
+    if(!segment.outputs?.length && !segment.adopted && !segment.requestKey && !segment.task && inlineSubjectConflict(segment)) return true;
     const previous = lastPromptPictures(segment);
     if(/对应<Picture\s+\d+>（版本\s*\d+）|，采用版本\s*\d+/u.test(segment.prompt)) return true;
     if(uncheckedReferenceImages(segment,refs).length) return true;
@@ -6833,6 +6891,8 @@ function serializeAssetPrompt(action){
 }
 async function generateAssetReference(asset,episode,allowUncertainRetry = false,retried = false){
     asset = project.assets.find(item=>item.id === asset.id) || asset;
+    // 已受理的任务仍可取回。文字模式不重发回执不明的旧请求。
+    if(asset.referenceMode==='text' && !asset.imageTask) return false;
     if(isDisembodiedVoiceAsset(asset)){
         throw new Error('「'+asset.name+'」为仅闻其声、无实体的纯声音角色，无需生成人物定妆图（系统会自动以固定声线画外音发声）。若希望它以实体形象出镜，请先在设定中补充外貌穿着描述。');
     }
@@ -6971,6 +7031,7 @@ async function generateImage(){
     if(!scriptApproved(episode)) throw new Error('请先确认本集剧本。');
     let asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
     if(!asset) throw new Error('请先选择资产。');
+    if(asset.referenceMode==='text' && !asset.imageTask) return;
     if(!pendingImage(asset)){
         const previous = asset;
         // 在项目范围选中其他集的资产时，按首次引用它的分集核对。
@@ -6978,7 +7039,7 @@ async function generateImage(){
         const owner = uses(episode) ? episode : project.episodes.find(uses);
         if(owner && !await resolveEpisodeCast(owner,{onlyId:asset.id})) return;
         asset = project.assets.find(item=>item.id===previous.id);
-        if(!asset || (asset.castLink!==previous.castLink && activeVersion(asset))) return;
+        if(!asset || asset.referenceMode==='text' || (asset.castLink!==previous.castLink && activeVersion(asset))) return;
         if(asset.castLink && activeVersion(asset) && !confirm('这个人物已沿用往集定妆图或声线。确定要单独生成一个新版本吗？')) return;
     }
     if(phoneOnlyInEpisode(asset,episode) && !asset.imageTask) throw new Error('这项人物在本集只提供电话声音，无需生成参考图。');
@@ -7205,12 +7266,14 @@ function prepareSegmentVideo(segment,allowDraftSave = false,episode = null,{dire
     if(retrySameInput) return {mapping,prompt:original.prompt,refs,snapshot:original};
     const editorPrompt = formatVideoPrompt(seg.prompt,seg);
     if(!editorPrompt) throw new Error('请先填写本段视频提示词。');
+    const conflict = inlineSubjectConflict(seg,editorPrompt);
+    if(conflict) throw new Error('「'+conflict.name+'」已选不用图，旧提示词仍声明为 Subject。请重新编排本段，或将描述写进 Shot 后再生成。');
     checkCharacterLooks(visualAssetIds(seg),project.assets,seg);
     checkVideoPictureCapacity(refs,mapping);
     if(!direct){
         checkPromptPictures(editorPrompt,refs,seg.assets);
         if(seg.promptBindingVersion){
-            const bindings = segmentReferenceBindings(seg,refs);
+            const bindings = segmentReferenceBindings(seg,refs).filter(ref=>!ref.inlineText);
             checkSubjectSlots(editorPrompt.split(/\r?\n/u).slice(0,bindings.length),bindings);
         }
     }
@@ -7220,7 +7283,7 @@ function prepareSegmentVideo(segment,allowDraftSave = false,episode = null,{dire
     const input = automaticHeader || seg.promptBindingVersion ? editorPrompt : compileVideoPictures(editorPrompt,uploads);
     const prompt = requireCleanEngine('core').core.compileSubmissionPrompt({
         editorPrompt:input, project,
-        assets:project.assets.filter(asset=>seg.assets.includes(asset.id)),
+        assets:project.assets.filter(asset=>seg.assets.includes(asset.id) && !usesTextReference(seg,asset)),
         refs:automaticHeader ? uploads : [],
     });
     const snapshot = {basis:segmentBasis(seg),seconds:seg.seconds,ratio:project.ratio,style:project.style,references:refs,routeKey,chenyu,prompt,editorPrompt,
@@ -8157,7 +8220,8 @@ function applyAssetReviewDecisions(episodeId,decisions = []){
         } else if(item.action === 'voice-only' || item.action === 'text-only'){
             const asset = project.assets.find(a=>a.id === item.assetId);
             if(asset){
-                withAsset({...asset,referenceMode:'text'});
+                if(item.action==='text-only') setTextReference(asset,true);
+                else withAsset({...asset,referenceMode:'text'});
                 applied++;
             }
         } else if(item.action === 'remove'){
@@ -8208,7 +8272,7 @@ function openAssetReviewDialog({mode = 'before-images',episode = selectedEpisode
                 img.style.cssText = 'width:100%;aspect-ratio:16/10;object-fit:contain;background:#0c1017;border-radius:6px';
                 card.append(img);
             }
-            card.append(node('strong',asset.name),node('small',(kindNames[asset.kind] || asset.kind)+(asset.referenceMode === 'text' ? ' · 纯文字/画外' : ''),'muted'));
+            card.append(node('strong',asset.name),node('small',(kindNames[asset.kind] || asset.kind)+(asset.referenceMode === 'text' ? ' · 直接写进 Shot' : ''),'muted'));
             grid.append(card);
         }
         body.append(grid);
@@ -8216,13 +8280,18 @@ function openAssetReviewDialog({mode = 'before-images',episode = selectedEpisode
         set('assetReviewSummary',report.warnings.length
             ? '检测到 '+report.warnings.length+' 项疑似不合理或需人工确认的资产（即将生图 '+report.imagesToGenerate+' 项）。建议先选择处理方式，再继续生图，避免浪费额度或中途报错。'
             : '未发现明显异常资产（待生图 '+report.imagesToGenerate+' 项）。以下为自动识别出的特殊角色说明：');
-        if(report.warnings.length) body.append(node('small','合并或移除仅调整本集引用。已编排、锁定原图、有任务或成片的段落保持原样，其他集和项目资产保留。','muted'));
+        if(report.warnings.length) body.append(node('small','合并或移除仅调整本集未锁定的引用。改用文字会影响全剧中跟随这项资产的段落，已固定图片的段落仍用原图。','muted'));
         for(const item of report.warnings){
             const card = node('div',null,'stack');
             card.style.cssText = 'padding:10px 12px;border:1px solid rgba(245,158,11,.45);border-radius:10px;background:rgba(245,158,11,.07);gap:6px';
             card.append(node('strong','⚠ '+item.title+' · '+item.assetName),node('small',item.reason,'muted'));
             const select = node('select');
             if(item.targetId) select.append(choice('本集改用「'+item.targetName+'」的引用','merge'));
+            const asset = project.assets.find(a=>a.id===item.assetId);
+            if(item.code!=='generic-prop' && asset && ['character','prop'].includes(asset.kind) &&
+                !asset.storyEvidence && textDescription(asset)){
+                select.append(choice('不用图，直接写进 Shot','text-only'));
+            }
             if(item.code === 'remote-speaker'){
                 select.append(choice('保留生图（视频中独立异地切镜出镜）','keep'));
                 select.append(choice('改纯画外音（不出人物图）','voice-only'));
@@ -8454,8 +8523,37 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
         const episodes = fullAutoEpisodes(episodeIds);
         if(!episodes.length && !pauseBatch) throw new Error('没有可制作的分集。');
         if(!episodeIds.length) episodeIds = episodes.map(episode=>episode.id);
+        // 追加多集时先完成所选剧本，再建立共用资产表。失败集留在保存点，
+        // 其他集继续，不重做已有分段或未选中的集。
+        const pending = episodes.filter(ep=>!ep.segments.length && !(ep.partsDone > 0));
+        const prepared = new Set(), blocked = new Set();
+        if(pending.length>1){
+            for(const phase of ['scripts','assets']){
+                if(pauseBatch) break;
+                for(const episode of pending){
+                    if(pauseBatch) break;
+                    if(blocked.has(episode.id)) continue;
+                    processingEpisodeId = episode.id;
+                    const label = (episodes.indexOf(episode)+1)+'/'+episodes.length+' 集 · '+episode.title;
+                    if(!autoUserBrowsing){ chooseEpisode(episode.id); show('script'); }
+                    const report = (_,step)=>progress(label+' · '+step,'split');
+                    report(episode,phase==='scripts' ? '准备剧本' : '准备资产表');
+                    try {
+                        await runAnalysis(true,[episode.id],report,false,null,phase);
+                        if(!pauseBatch && phase==='assets') prepared.add(episode.id);
+                    } catch(error){
+                        if(pauseBatch) break;
+                        blocked.add(episode.id);
+                        const issue = fail(error,{...current,currentSegmentId:'',currentAssetId:''});
+                        failures = [...failures.filter(f=>f.currentEpisodeId!==episode.id || f.phase!=='split'),issue];
+                        save('running');
+                    }
+                }
+            }
+        }
         for(const [index,episode] of episodes.entries()){
             if(pauseBatch) break;
+            if(blocked.has(episode.id)) continue;
             processingEpisodeId = episode.id;
             const autoEp = ()=>project.episodes.find(item=>item.id === episode.id);
             const label = (index+1)+'/'+episodes.length+' 集 · '+episode.title;
@@ -8480,7 +8578,8 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                             .catch(error=>issues.push({error,location:{...current,phase:'image',stage:'assets'}}));
                     };
                     try {
-                        await runAnalysis(true,[episode.id],(_,step)=>progress(label+' · '+step,'split'),false,prepare);
+                        await runAnalysis(true,[episode.id],(_,step)=>progress(label+' · '+step,'split'),false,prepare,
+                            prepared.has(episode.id) ? 'segments' : 'all');
                     } finally {
                         // 即使划段失败或暂停，也等已受理任务保存回执，续跑按 ID 复查。
                         if(early) await early;
@@ -8709,6 +8808,8 @@ function earlyImageAssets(knownAssets,script,episode = selectedEpisode()){
         .map(line=>line.text.replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu,''));
     const visual = [...actions,...headings.map(info=>info.fullLabel)];
     const deferred = cleanEngine()?.plan?.offscreenSpeakerIds?.(project.assets,lines);
+    const confirmedImages = new Set((episode?.segments || [])
+        .filter(s=>!s.archived && !s.deletedAt && !segmentAssetRecognitionNeeded(s)).flatMap(visualAssetIds));
     const candidates = project.assets.filter(asset=>{
         if(knownAssets.has(asset.id) || deferred?.has(asset.id) || !asset.name || asset.archived || asset.deletedAt || !asset.versions || asset.versions.length ||
             asset.referenceMode === 'text' || pendingImage(asset) || assetPromptNeedsRewrite(asset) ||
@@ -8724,7 +8825,9 @@ function earlyImageAssets(knownAssets,script,episode = selectedEpisode()){
         if(asset.kind === 'character' && (!baseCharacterLook(asset) || asset.castLink || asset.resolvedName ||
             asset.episodeNames?.[episode?.id]?.length || project.assets.some(other=>
             other.id !== asset.id && other.kind === 'character' && characterIdentity(other) === characterIdentity(asset)))) return false;
-        return asset.kind === 'scene' || asset.kind === 'prop' || asset.kind === 'character';
+        // 物品名称也可能只是动作背景。等本集绑定确认用图后，再依本段引用派发。
+        if(asset.kind === 'prop') return confirmedImages.has(asset.id);
+        return asset.kind === 'scene' || asset.kind === 'character';
     });
     const actors = candidates.filter(asset=>asset.kind === 'character');
     if(!actors.length) return candidates;

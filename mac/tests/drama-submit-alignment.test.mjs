@@ -31,6 +31,75 @@ const editorPrompt = [
 ].join('\n\n');
 const input = {assets,refs,editorPrompt,style:'3D 漫剧'};
 
+function savedTextSession(textId){
+    const catalog=assets.map(a=>({...a,description:a.description || '绿衬衫青年',
+        ...(a.id===textId && {referenceMode:'text'})}));
+    const seg={id:'s',assets:catalog.map(a=>a.id),source:'小齐扶船。',prompt:editorPrompt,
+        seconds:11,outputs:[],promptBindingVersion:1,dialogue:[]};
+    const initial={id:'demo',style:'真人写实',ratio:'9:16',assets:catalog,
+        episodes:[{id:'ep',confirmed:true,assetsConfirmed:true,segments:[seg]}]};
+    return runInNewContext(studio.replace(/\binit\(\);\s*\}\)\(\);\s*$/u,`
+        project=initial;
+        activeEpisode='ep';
+        config={video:{providerKind:'api',providerId:'chenyu',modelId:'h3'}};
+        const saved=project.episodes[0].segments[0];
+        function snapshot(segment){
+            const pictures=videoReferences(segment,false);
+            return {...segment,promptPictures:pictures,promptReferenceReview:referenceReviewKey(pictures),
+                promptBasis:segmentBasis(segment)};
+        }
+        return {saved:snapshot(saved),snapshot,pending:promptWorkPending,needsVideo:fullAutoNeedsVideo,
+            prepare:(segment,direct=false)=>prepareSegmentVideo(segment,false,selectedEpisode(),{direct})};
+    })();`),{initial,window,location:{hash:''},document:{getElementById:()=>({value:''})}});
+}
+
+test('已选文字但仍保留旧 Subject 的未出片稿待重编，直接提交和常规提交都要核对',()=>{
+    for(const id of ['c','s','p']){
+        const h=savedTextSession(id);
+        assert.equal(h.pending(h.saved),true,id);
+        for(const direct of [false,true]) assert.throws(()=>h.prepare(h.saved,direct),/不用图|重写|重编/u);
+        const declarations={c:'Xiao Qi是小齐，青年，绿衬衫。',s:'是河畔（夜）场景。',p:'是钥匙道具。'};
+        const headers=Object.keys(declarations).filter(key=>key!==id).map((key,i)=>'<Subject '+(i+1)+'>'+declarations[key]);
+        const updated=[...headers,'人物站位：小齐左手扶船。','[Shot 1]','河畔（夜）芦苇丛里，穿绿衬衫的小齐拿起铜钥匙。'].join('\n');
+        const rewritten=h.snapshot({...h.saved,prompt:updated});
+        assert.equal(h.pending(rewritten),false);
+        assert.equal(h.prepare(rewritten).refs.some(ref=>ref.asset===id),false);
+    }
+});
+
+test('旧画外角色按本段保存的真实声源核对，别集同名人物和 Shot 里的原文不受影响',()=>{
+    const h=savedTextSession('c');
+    const voice='<Subject1>小齐是画外声音来源。本段仅闻其声，该人物始终不出镜。';
+    const old={...h.saved,assets:['s','p'],prompt:editorPrompt.replace('<Subject1>Xiao Qi是小齐，青年，绿衬衫。',voice)};
+    assert.equal(h.pending(h.snapshot(old)),false);
+    const board={shots:[{dialogue:[{characterId:'c',text:'钥匙？',voiceover:true}]}]};
+    const linked=h.snapshot({...old,storyboardData:board});
+    assert.equal(h.pending(linked),true);
+    assert.throws(()=>h.prepare(linked,true),/不用图/u);
+    const quoted=h.snapshot({...linked,prompt:'[Shot 1]\n工作记录的原文如下。\n'+voice});
+    assert.equal(h.pending(quoted),false);
+});
+
+test('旧成片和原任务快照可沿用，重新生成才核对文字声明，固定版本及主动少传图不误拦',()=>{
+    const h=savedTextSession('p');
+    const previous={editorPrompt,prompt:'原请求快照',basis:h.saved.promptBasis,references:h.saved.promptPictures,chenyu:true};
+    const delivered={...h.saved,adopted:'movie',outputs:[{id:'movie',url:'/output/video.mp4',snapshot:previous}]};
+    assert.equal(h.pending(delivered),false);
+    assert.equal(Boolean(h.needsVideo(delivered)),false);
+    assert.throws(()=>h.prepare(delivered,true),/不用图|重编/u);
+    const pending={...h.saved,requestKey:'old',requestSnapshot:previous};
+    assert.equal(h.pending(pending),false);
+    assert.equal(h.prepare(pending,true).snapshot,previous);
+    assert.equal(h.prepare(pending).prompt,previous.prompt);
+    const pinned=h.snapshot({...h.saved,versions:{p:'v1'}});
+    assert.equal(h.pending(pinned),false);
+    assert.equal(h.prepare(pinned).refs.find(ref=>ref.asset==='p').version,'v1');
+    const images=savedTextSession(null);
+    const partial=images.snapshot({...images.saved,chenyuRefs:['s']});
+    assert.equal(images.pending(partial),false);
+    assert.deepEqual(Array.from(images.prepare(partial).refs,r=>r.asset),['s']);
+});
+
 test('仅对实际上传的声音样本绑定音色，保留画外音、声源编号及台词',()=>{
     const text = compile({...input,audioRefs:[{assetId:'c'}]});
     assert.match(text, /<Audio 1>是<Subject1>的声音音色参考/u);

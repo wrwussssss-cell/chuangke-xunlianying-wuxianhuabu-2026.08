@@ -378,6 +378,35 @@
         return value.replace(/\s+/gu,' ').trim().slice(0,600);
     }
 
+    const subjectLine = /^<Subject\s*(\d+)>([^\n]*)/gmu;
+    function subjectHeader(text) {
+        const boundary = text.search(/^(?:人物站位[：:]|\[Shot\s+\d+\]|【禁止项】)/mu);
+        return boundary < 0 ? '' : text.slice(0,boundary);
+    }
+    function subjectBinding(description,assets) {
+        if (/^，S\d+ (?:永远是说话人|为画外声)。/u.test(description)) return null;
+        const offscreen = description.endsWith('是画外声音来源。本段仅闻其声，该人物始终不出镜。');
+        const suppliedName = /^([A-Za-z][A-Za-z .'-]*)是/u.exec(description)?.[1] || '';
+        const candidates = assets.filter(asset => {
+            if (asset.kind !== 'character') {
+                return description === '是' + asset.name + (asset.kind === 'scene' ? '场景。' : '道具。');
+            }
+            if (offscreen) return description === asset.name + '是画外声音来源。本段仅闻其声，该人物始终不出镜。';
+            // Reboarding can fill a missing English name on this prompt before the asset is amended.
+            const name = asset.englishName || suppliedName;
+            const prefix = (name ? name + '是' : '') + asset.name;
+            return description.startsWith(prefix) && /^[，。]/u.test(description.slice(prefix.length));
+        });
+        return {offscreen,suppliedName,candidates};
+    }
+    function findInlineSubject(editorPrompt,assets,isInline) {
+        const head = subjectHeader(editorPrompt.replace(/\r\n/g,'\n'));
+        for (const [, ,description] of head.matchAll(subjectLine)) {
+            const matches = subjectBinding(description,assets)?.candidates;
+            if (matches?.length && matches.every(isInline)) return matches[0];
+        }
+    }
+
     // The editor lists subjects in dramatic order (including voices without pictures).
     // A provider receives independently ordered uploads. Never infer one index from the other.
     function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], project, style = project?.style}) {
@@ -395,26 +424,14 @@
         };
         const pictures = slots(refs, false), voices = slots(audioRefs, true);
         const text = editorPrompt.replace(/\r\n/g, '\n');
-        const boundary = text.search(/^(?:人物站位[：:]|\[Shot\s+\d+\]|【禁止项】)/mu);
-        const head = boundary < 0 ? '' : text.slice(0, boundary);
+        const head = subjectHeader(text);
         let body = text.slice(head.length);
         if (body.trimEnd().endsWith(legacyTail)) body = body.slice(0,body.lastIndexOf(legacyTail)) + videoPromptTail;
         const bound = new Set(), audioSubjects = new Map();
-        const header = head.replace(/^<Subject\s*(\d+)>([^\n]*)/gmu, (line, number, description) => {
-            const spoken = /^，S\d+ (?:永远是说话人|为画外声)。/u.test(description);
-            if (spoken) return line;
-            const offscreen = description.endsWith('是画外声音来源。本段仅闻其声，该人物始终不出镜。');
-            const suppliedName = /^([A-Za-z][A-Za-z .'-]*)是/u.exec(description)?.[1] || '';
-            const candidates = assets.filter(asset => {
-                if (asset.kind !== 'character') {
-                    return description === '是' + asset.name + (asset.kind === 'scene' ? '场景。' : '道具。');
-                }
-                if (offscreen) return description === asset.name + '是画外声音来源。本段仅闻其声，该人物始终不出镜。';
-                // Reboarding can fill a missing English name on this prompt before the asset is amended.
-                const name = asset.englishName || suppliedName;
-                const prefix = (name ? name + '是' : '') + asset.name;
-                return description.startsWith(prefix) && /^[，。]/u.test(description.slice(prefix.length));
-            });
+        const header = head.replace(subjectLine, (line, number, description) => {
+            const binding = subjectBinding(description,assets);
+            if (!binding) return line;
+            const {offscreen,suppliedName,candidates} = binding;
             if (candidates.length > 1) {
                 // Some historical text-only projects contain duplicate names, but no media slots to resolve.
                 if (!candidates.some(a => pictures.has(a.id) || voices.has(a.id))) return line;
@@ -471,6 +488,7 @@
         videoProhibitions,videoDeclaration,legacyVideoProhibitions,legacyVideoDeclaration,videoPromptTail,
         pictureAppearance,
         soundSource,
+        findInlineSubject,
         compileSubmissionPrompt,
         TRUNCATED_REASONS,
         EPISODE_PACE,

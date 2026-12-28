@@ -16,29 +16,29 @@ const scene={id:'plant',kind:'scene',name:'操作间'};
 const block='2-3、海堤平台 清晨 外\n\n人物：周良\n\n△周良踏上海堤观测平台。';
 const alias='海堤平台（清晨）';
 const platform={kind:'scene',name:'海堤观测平台（次日清晨）'};
-const mapping={kind:'scene',name:alias,evidence:block,assetId:'draft-scene-2'};
-async function scenes(first,links,existing=[],source=block,extra=[]) {
+const mapping={kind:'scene',name:alias,evidence:block,assetId:'platform'};
+async function scenes(existing,links,source=block,assets=[]) {
     const {bible,skills,plan,script}=setup();
     skills.getAssetPlanningInstructions=async()=>'';
     const episode={id:'e',adaptedScript:source};
     let n=0,calls=0;
     const result=await bible.buildOrMergeProjectBible({project:{episodes:[episode],assets:existing},episode,
-        newAsset:a=>({...a,id:'new'+(++n)}),llm:async()=>++calls===1?{assets:first}:{assets:extra,assetLinks:links}});
-    assert.equal(calls,2);
+        newAsset:a=>({...a,id:'new'+(++n)}),llm:async()=>{calls++;return {assets,assetLinks:links};}});
+    assert.equal(calls,1);
     const matched=script.extractScriptHeadings(source).map(h=>plan.findSceneForHeading(result.assets,h));
     return {cards:result.assets.filter(a=>a.kind==='scene'),matched};
 }
 
-test('补缺回包按本次分组目录认领已有场景，不能把人物编号或重发的全表当新卡',async()=>{
-    const first=[actor,scene,{kind:'scene',name:''},platform];
-    const {cards,matched}=await scenes(first,[mapping],[],block,[{kind:'scene',name:alias}]);
+test('首轮按已有场景目录和真实动作认领场头，重发目录不多建卡',async()=>{
+    const first=[actor,scene,{...platform,id:'platform'}];
+    const {cards,matched}=await scenes(first,[mapping],block,[...first,{kind:'scene',name:''},{kind:'scene',name:alias}]);
     assert.equal(cards.length,2);
     assert.equal(matched[0].name,platform.name);
     assert.deepEqual([...matched[0].aliases],[alias]);
     assert.equal(matched[0].intExt,'外');
     assert.equal(matched[0].assetId,undefined);
     const old={...platform,id:'existing',prompt:'旧提示词',adopted:'v1',versions:[{id:'v1',url:'old'}]};
-    const saved=await scenes([],[{...mapping,assetId:'existing'}],[old]);
+    const saved=await scenes([old],[{...mapping,assetId:'existing'}]);
     assert.equal(saved.cards.length,1);
     assert.equal(saved.matched[0].id,'existing');
     assert.equal(saved.matched[0].prompt,old.prompt);
@@ -51,21 +51,23 @@ test('不接受跨时段、内外景、回忆、错号、冲突或伪造场头�
         [{...platform,name:'海堤观测平台（午后）'},[mapping]],
         [{...platform,intExt:'内'},[mapping]],
         [{...platform,name:'海堤观测平台（闪回）'},[mapping]],
-        [platform,[{...mapping,assetId:'draft-scene-1'}]],
+        [platform,[{...mapping,assetId:'plant'}]],
+        [platform,[{...mapping,assetId:'worker'}]],
         [platform,[{...mapping,assetId:'draft-scene-12'}]],
-        [platform,[mapping,{...mapping,assetId:'draft-scene-3'}]],
+        [platform,[mapping,{...mapping,assetId:'east'}]],
         [platform,[{...mapping,evidence:block.replace('踏上','离开')}]],
         [platform,[{...mapping,evidence:block.split('\n')[0]}]],
         [platform,[{...mapping,name:'海堤平台（夜）'}]],
     ]) {
-        const {matched}=await scenes([scene,target,{kind:'scene',name:'海堤观测平台东端（清晨）'}],links);
-        assert.equal(matched[0]?.name,alias,JSON.stringify({target,links}));
+        const {matched,cards}=await scenes([actor,scene,{...target,id:'platform'},{id:'east',kind:'scene',name:'海堤观测平台东端（清晨）'}],links);
+        assert.equal(cards.length,3);
+        assert.equal(matched[0]?.name,undefined,JSON.stringify({target,links}));
     }
 });
 
 test('同名同光照的内外景分别保留，不能靠先出现的同名场头遮住另一侧',async()=>{
     const source=block+'\n2-4、海堤平台 清晨 内\n△工作人员向他致意。';
-    const {matched}=await scenes([scene,platform],[mapping],[],source);
+    const {matched}=await scenes([scene,{...platform,id:'platform',intExt:'外',aliases:[alias]}],[],source,[{name:alias,intExt:'内',kind:'scene'}]);
     assert.equal(matched[0]?.name,platform.name);
     assert.equal(matched[0]?.intExt,'外');
     assert.equal(matched[1]?.name,alias);

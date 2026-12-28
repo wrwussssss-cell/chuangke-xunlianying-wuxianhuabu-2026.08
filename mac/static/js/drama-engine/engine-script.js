@@ -57,7 +57,7 @@
         if (locParts.length >= 2 && /^(?:内|外|内\/外|外\/内|内外)$/u.test(locParts[locParts.length - 1])) {
             intExt = locParts.pop();
         }
-        if (locParts.length >= 2 && /(?:日|夜|晨|清晨|上午|中午|午后|下午|傍晚|黄昏|深夜|凌晨|前夜|雨夜|雨天|回忆)/u.test(locParts[locParts.length - 1])) {
+        if (locParts.length >= 2 && (engine.plan?.scenePeriod?.(locParts.at(-1)) || /(?:日|夜|晨|清晨|上午|中午|午后|下午|傍晚|黄昏|深夜|凌晨|前夜|雨夜|雨天|回忆)/u.test(locParts[locParts.length - 1]))) {
             timeOfDay = locParts.pop();
         }
         // Handle multi-token time like "暮春 日" or "回忆 日"
@@ -704,7 +704,7 @@
         return {width,letters,offsets,positions};
     }
 
-    function traceOriginalSource(episode, segment, index) {
+    function traceOriginalSource(episode, segment, index, {context=true}={}) {
         const raw = typeof episode?.originalSource === 'string' ? episode.originalSource : '';
         const source = String(segment?.source || '').trim();
         const unresolved = status => ({originalSourceText:'', originalSourceTrace:{status}});
@@ -773,6 +773,9 @@
         // quoted speech before or after an action in the same paragraph.
         const first = offsets[best.start];
         const last = offsets[best.end-1] + letters[best.end-1].length;
+        // Ordering needs the matching span itself. The surrounding paragraph
+        // is useful for direction but may contain several distinct utterances.
+        if (!context) return quote('anchored',first,last);
         const before = raw.slice(Math.max(0,first-160),first);
         const after = raw.slice(last,last+160);
         let left = Math.max(before.lastIndexOf('\n'),before.lastIndexOf('\r'));
@@ -1087,7 +1090,7 @@
         for (const row of lines) {
             if (row.kind==='heading' || (row.kind==='action' && timelineChange.test(row.text))) last.clear();
             if (!row.dialogueText) continue;
-            const where=traceOriginalSource(episode,{source:row.text},index).originalSourceTrace;
+            const where=traceOriginalSource(episode,{source:row.text},index,{context:false}).originalSourceTrace;
             if (where.start===undefined) continue;
             const lane=row.mode==='inner' ? row.speaker : '';
             const prior=last.get(lane);

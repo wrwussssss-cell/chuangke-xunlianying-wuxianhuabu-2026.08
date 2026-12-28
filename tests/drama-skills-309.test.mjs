@@ -396,26 +396,40 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     assert.match(backfillCompiled.prompt, /Chen Xi是陈夕/, 'On-screen 陈夕 missing from initial refs must auto-backfill from projectAssets');
     assert.ok(Array.from(backfillCompiled.syncedAssetIds || []).includes('a_cx'));
 
-    // 5) Engine-script heading normalization (S-07) + Engine-bible deterministic missing-scene retry (S-05)
+    // 5) Normalize headings, then resolve a missing scene only after binding actual segments.
     const normScript = eng.script.normalizeEpisodeHeadingNumbers('1-1、老面馆 夜 内\n人物：颜枫\n△吃面。\n1-2、颜枫家客厅 夜 内\n△开门。', 3);
     assert.match(normScript, /^3-1、老面馆 夜 内/mu);
     assert.match(normScript, /^3-2、颜枫家客厅 夜 内/mu);
 
-    let bibleCalls = 0;
-    const bibleRetryRes = await eng.bible.buildOrMergeProjectBible({
-        episode: { id: 'e2', title: '第2集' },
-        scriptText: '2-1、老面馆 夜 内\n人物：颜枫、陈夕\n△吃面。',
-        project: { style: '真人写实', bible: { characters: [{ name: '颜枫', description: '深色外套' }, { name: '陈夕', description: '蓝校服' }], scenes: [{ name: '饭店包间（夜）', timeOfDay: '夜' }], props: [] }, assets: [] },
-        newAsset: s => ({ id: 'x_' + s.name, versions: [], ...s }),
-        llm: async (sys) => {
-            bibleCalls += 1;
-            if (bibleCalls === 1) return { characters: [], scenes: [], props: [] };
-            assert.match(sys, /老面馆（夜）/);
-            return { characters: [], scenes: [{ name: '老面馆（夜）', timeOfDay: '夜', description: '老式面馆' }], props: [] };
-        },
-    });
-    assert.equal(bibleCalls, 2, 'Missing scene heading 老面馆（夜） must trigger automatic bible retry');
-    assert.ok(bibleRetryRes.bible.scenes.some(s => s.name === '老面馆（夜）'));
+    async function sceneAfterBinding(number,adaptedScript,scene) {
+        const episode={id:'e'+number,title:'第'+number+'集',adaptedScript};
+        const old={id:'old',kind:'scene',name:'饭店包间（夜）',timeOfDay:'夜',adopted:'still',versions:[{id:'still'}]};
+        const project={style:'真人写实',episodes:[episode],assets:[old],bible:{
+            characters:[{name:'颜枫',description:'深色外套'},{name:'陈夕',description:'蓝校服'}],scenes:[old],props:[]}};
+        const newAsset=s=>({...s,id:'x_'+s.name,versions:[]});
+        const sent=[];
+        const initial=await eng.bible.buildOrMergeProjectBible({project,episode,newAsset,
+            llm:async()=>{sent.push('assets');return {characters:[],scenes:[],props:[]};}});
+        assert.deepEqual(sent,['assets']);
+        assert.deepEqual(Array.from(initial.bible.scenes,s=>s.name),[old.name]);
+        const result=await eng.plan.planEpisodeAndAssets({project:{...project,...initial},episode,newAsset,uid:()=>'current',
+            llm:async(_,input)=>{
+                const data=JSON.parse(input.slice(input.indexOf('{')));
+                sent.push(data.operation || 'segments');
+                if (!data.operation) return {segments:[{startLine:1,endLine:3,assetIds:[]}]};
+                if (data.operation==='bind-segment-assets') return {bindings:[{
+                    segmentId:'current',primarySceneId:null,sceneMode:'missing'}]};
+                return {segments:scene ? [{segmentId:'current',scene}] : []};
+            }});
+        assert.deepEqual(sent,['assets','segments','bind-segment-assets','supplement-visual-bindings']);
+        assert.equal(result.assets.find(a=>a.id===old.id).adopted,'still');
+        return result;
+    }
+    const noodleScene={name:'老面馆（夜）',description:'老式面馆',evidence:'吃面。'};
+    const restoredRoom=await sceneAfterBinding(2,'2-1、老面馆 夜 内\n人物：颜枫、陈夕\n△吃面。',noodleScene);
+    assert.ok(restoredRoom.bible.scenes.some(s=>s.name===noodleScene.name));
+    assert.equal(restoredRoom.segments[0].sceneId,'x_'+noodleScene.name);
+    assert.deepEqual(Array.from(restoredRoom.segments[0].assets),['x_'+noodleScene.name]);
 
     // 6) Runtime extra exclusion (AIFISHER Ibe): bare generic extras & numbered extras must NEVER be registered!
     const bExtra = eng.bible.mergeBibleIncremental(null, {
@@ -433,15 +447,16 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     assert.equal(eng.skills.isExcludedGenericExtra('张叔'), false);
     assert.equal(eng.skills.isExcludedGenericExtra('男保安'), false);
 
-    // 7) Deterministic missing-scene safety net: even if LLM omits 颜枫家客厅（夜） on all attempts, bible must synthesize it!
-    const bibleFallbackRes = await eng.bible.buildOrMergeProjectBible({
-        episode: { id: 'e3', title: '第3集' },
-        scriptText: '3-2、颜枫家客厅 夜 内\n人物：颜枫、陈夕\n△颜枫推开门打开顶灯，客厅沙发上搭着外套，阳台立着一盆高大的仙人掌。',
-        project: { style: '真人写实', bible: { characters: [{ name: '颜枫', description: '西装' }, { name: '陈夕', description: '校服' }], scenes: [{ name: '饭店包间（夜）', timeOfDay: '夜' }], props: [] }, assets: [] },
-        newAsset: s => ({ id: 'x_' + s.name, versions: [], ...s }),
-        llm: async () => ({ characters: [], scenes: [], props: [] }),
-    });
-    assert.ok(bibleFallbackRes.bible.scenes.some(s => s.name === '颜枫家客厅（夜）'), 'Deterministic scene safety net must synthesize 颜枫家客厅（夜）');
+    // 7) A missing reply and evidence from a different episode both leave a visible gap.
+    const homeScript='3-2、颜枫家客厅 夜 内\n人物：颜枫、陈夕\n△颜枫推开门打开顶灯，客厅沙发上搭着外套，阳台立着一盆高大的仙人掌。';
+    for (const reply of [null,{name:'颜枫家客厅（夜）',description:'客厅里有沙发。',evidence:noodleScene.evidence}]) {
+        const unresolved=await sceneAfterBinding(3,homeScript,reply);
+        assert.deepEqual(Array.from(unresolved.assets.filter(a=>a.kind==='scene'),a=>a.id),['old']);
+        assert.deepEqual(Array.from(unresolved.bible.scenes,s=>s.name),['饭店包间（夜）']);
+        assert.ok(!unresolved.segments[0].sceneId);
+        assert.equal(unresolved.segments[0].visualPlan.sceneMode,'missing');
+        assert.ok(unresolved.questions.some(q=>q.includes('主场景')));
+    }
 
     // 8) Inline negative block stripped from prop prompts
     assert.equal(

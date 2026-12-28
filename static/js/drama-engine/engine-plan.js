@@ -189,12 +189,12 @@
     const sceneOffset = /^(?:(?:次|翌|隔)(?:日|天|年|月|周)|[0-9零〇一二两三四五六七八九十百千万半几数多]+个?(?:年|月|周|星期|天|日|小时|时辰|分钟|秒钟?)[之以]?[前后])/u;
     // Read explicit light and interior/exterior tokens, not fragments of place
     // names. Descriptive qualifiers (weather, furnishings) can coexist with them.
-    function scenePeriod(label) {
+    function scenePeriod(label, keepVariant = false) {
         const words = String(label || '').split(/[（）()·\s]+/u);
         const time = words.map(w=>w.replace(sceneOffset,'').replace(/^(?:当日(?=.)|当(?=夜|晚|日))/u,'')).find(w=>
             daylight.test(w) || night.test(w) || /^(?:晨|傍晚|黄昏)$/u.test(w));
         return ({晨:'清晨',早晨:'清晨',白天:'日',正午:'中午',午后:'下午',黄昏:'傍晚',
-            晚:'夜',晚上:'夜',夜晚:'夜',雨夜:'夜',雪夜:'夜'})[time] || time || '';
+            晚:'夜',晚上:'夜',夜晚:'夜',...(!keepVariant && {雨夜:'夜',雪夜:'夜'})})[time] || time || '';
     }
     function sceneSide(label) {
         return String(label || '').match(/(?:^|[（(·\s])(?:室)?([内外])(?:$|[）)·\s])/u)?.[1] || '';
@@ -209,14 +209,22 @@
         }
         return {place:nameKey(text), qualifier:text.includes('(') ? qualifierKey(text) : ''};
     }
+    function sceneEdition(row) {
+        const title = sceneLabel(row.name).qualifier;
+        const tokens = [title,row.timeOfDay].filter(Boolean).flatMap(x=>String(x).split(/[·\s]+/u));
+        const parts = tokens.filter(token=>token && !sceneSide(token))
+            .map(token=>scenePeriod(token,true) || token);
+        return [...new Set(parts)].join('·');
+    }
     function compatibleScenes(a,b) {
         const left = [a.name,a.timeOfDay].join(' '), right = [b.name,b.timeOfDay].join(' ');
         const sideA=sceneSide(a.intExt || left), sideB=sceneSide(b.intExt || right);
         if (sideA && sideB && sideA!==sideB) return false;
         if ((daylight.test(left) && night.test(right)) || (night.test(left) && daylight.test(right))) return false;
         if (/回忆|闪回|前夜/u.test(left) !== /回忆|闪回|前夜/u.test(right)) return false;
-        const qa = sceneLabel(a.name).qualifier || a.timeOfDay || '';
-        const qb = sceneLabel(b.name).qualifier || b.timeOfDay || '';
+        // Use the same period and side interpretation as heading selection. Keep
+        // non-time qualifiers (layout, weather, etc.) as separate scene editions.
+        const qa = sceneEdition(a), qb = sceneEdition(b);
         if (qa === qb) return true;
         // Untimed lookups can use a unique explicit alias. Never substitute
         // another edition of the same location merely because the base matches.
@@ -347,7 +355,8 @@
                         ...(found.appearance || appearance ? { appearance: found.appearance || appearance } : {}),
                         ...(!found.stageLook && raw.stageLook && {stageLook:cleanText(raw.stageLook,200)}),
                     } : {}),
-                    ...(kind === 'prop' ? { propRole: found.propRole || 'extracted' } : {}),
+                    ...(kind === 'prop' ? { propRole: found.propRole || 'extracted',
+                        ...engine.bible?.propDetails?.(raw,found) } : {}),
                     ...(mergedAliases.length || found.aliases?.length ? { aliases: mergedAliases } : {}),
                 };
                 return next[idx];
@@ -372,6 +381,7 @@
             if (kind==='character' && raw.stageLook) created.stageLook=cleanText(raw.stageLook,200);
             if (kind==='character' && raw.firstAppearance) created.firstAppearance=cleanText(raw.firstAppearance,80);
             if (kind === 'scene' && Array.isArray(raw.inventory)) created.inventory = raw.inventory.slice();
+            if (kind === 'prop') Object.assign(created,engine.bible?.propDetails?.(raw));
             // Studio's factory deliberately accepts only its known display fields.
             if (hints.length) created.identityHints = hints;
             if (raw.episodeNames) created.episodeNames = raw.episodeNames;
@@ -566,6 +576,14 @@
         });
     }
 
+    // 未出图也要预留图位。明确使用文字的角色仍计入出镜人数，本段固定图片优先。
+    function reservesPicture(asset, segment) {
+        return asset?.referenceMode !== 'text' || Boolean(segment?.versions?.[asset.id]);
+    }
+    function pictureIds(ids, byId, segment) {
+        return [...ids].filter(id=>reservesPicture(byId.get(id),segment));
+    }
+
     function bindSegmentAssets(rawSeg, dialogue, assets, segSource = '', activeHeading = null, codeMap = null) {
         const check = singleSceneCheck(segSource);
         if (check) assets = assets.filter(a=>!check.conflicts(a));
@@ -685,7 +703,7 @@
             }
         }
 
-        // 3) Action-line backfill (characters, flashback scenes, and props explicitly depicted in △ lines, up to 6 items)
+        // 3) Action-line backfill (characters, flashback scenes, and props explicitly depicted in △ lines, up to 6 images)
         if (actionLines) {
             // Shared shorthand is not evidence that every costume / time variant is visible.
             const terms = asset => {
@@ -701,15 +719,19 @@
                     seen.add(key);
                 }
             }
+            let pictures = pictureIds(ids,byId).length;
             for (const asset of (assets || [])) {
-                if (ids.length >= 6) break;
+                if (pictures >= 6 && reservesPicture(asset)) continue;
                 if (ids.includes(asset.id)) continue;
+                // 明确的用图选择优先于动作行词面匹配。路过的物件仍可留在正文和在场记录里。
+                if (asset.kind === 'prop' && (Array.isArray(rawSeg?.props) || Array.isArray(rawSeg?.assetIds))) continue;
                 const visible = asset.kind === 'character' ? allowedPeople.has(asset.id) :
                     terms(asset).some(n => (asset.kind !== 'scene' || n.length >= 3) &&
                     !ambiguous.has(asset.kind + ':' + n) && actionLines.includes(n));
                 if (!visible) continue;
                 if (asset.kind === 'scene' && !sceneId) sceneId = asset.id;
                 add(asset);
+                if (reservesPicture(asset)) pictures++;
             }
         }
 
@@ -1303,7 +1325,7 @@
      * performance allowance. A silent picture can still bridge adjacent speech.
      */
     function planStudioBeatGroups(beats, assets) {
-        const kindById = new Map((assets || []).map(a => [a.id, a.kind]));
+        const byId = new Map((assets || []).map(a => [a.id, a]));
         const turns = beats.map(beat => performanceTiming(beat.lines));
         function* ranges(a) {
             const clock = performanceClock();
@@ -1315,7 +1337,7 @@
                 if (d > a) {
                     if (u.ritual || beats[d - 1].ritual) reason = '仪式镜组需要独立节奏';
                     else if (u.boundary === 'break') reason = u.reason || '按剧情节拍独立分段';
-                    else if (!u.assetIds.some(id => kindById.get(id) === 'scene') || !beats[a].assetIds.some(id => kindById.get(id) === 'scene')) {
+                    else if (!u.assetIds.some(id => byId.get(id)?.kind === 'scene') || !beats[a].assetIds.some(id => byId.get(id)?.kind === 'scene')) {
                         reason = '仍有镜头缺少主场景绑定';
                     }
                     // iht §2 allows two short same-time locations. Count the
@@ -1342,8 +1364,9 @@
                 if (switchedAt !== null && sec-switchedAt >= 8) reason ??= '跨地点的单场表演已达到 8 秒';
                 for (const id of (u.assetIds || [])) assetSet.add(id);
                 if (d > a && sec > BR_MAX) reason ??= '合并后原文估时超过 15 秒';
-                if (d > a && assetSet.size > 6) reason ??= `合并需要 ${assetSet.size} 张参考图，最多 6 张`;
-                if (d > a && [...assetSet].filter(id => kindById.get(id) === 'character').length > 5) reason ??= '合并后人物超过 5 个';
+                const pictures = pictureIds(assetSet,byId).length;
+                if (d > a && pictures > 6) reason ??= `合并需要 ${pictures} 张参考图，最多 6 张`;
+                if (d > a && [...assetSet].filter(id => byId.get(id)?.kind === 'character').length > 5) reason ??= '合并后人物超过 5 个';
                 yield { end: d + 1, seconds: sec, crowded, reason };
                 if (reason) return;
             }
@@ -1648,10 +1671,14 @@
             break;
         }
 
-        const additions = !Array.isArray(raw.assets) && raw.assets ? {...raw.assets,assetLinks:raw.assetLinks} : raw;
         const warnings = [];
-        const groups = engine.bible?.extractionGroups?.(additions,project,episode,source,warnings) || raw.assets || {};
-        let mergedAssets = mergeExtractedAssets(baseAssets, groups, newAsset);
+        // 行号划段只能引用所发目录。仅旧版整段正文格式曾合并返回资产。
+        let mergedAssets;
+        if (!useLineMode) {
+            const additions = !Array.isArray(raw.assets) && raw.assets ? {...raw.assets,assetLinks:raw.assetLinks} : raw;
+            const groups = engine.bible?.extractionGroups?.(additions,project,episode,source,warnings) || raw.assets || {};
+            mergedAssets = mergeExtractedAssets(baseAssets, groups, newAsset);
+        } else mergedAssets = baseAssets.map(a=>({...a}));
         const visualAssets = forBinding(mergedAssets.filter(activeVisualAsset),episode?.id);
         const questions = new Set();
         const collectQuestions = values => {
@@ -1680,7 +1707,7 @@
                     fittedRawSegments !== raw.segments ? seg.orderedSeconds : 0)
             );
             // AIFISHER JSe: bind assets to the finalized segments.
-            if (ctx.enableTwoStepBinding !== false && mergedAssets.length > 0 && segments.length > 0 && !isCancelled?.()) {
+            if (ctx.enableTwoStepBinding !== false && segments.length > 0 && !isCancelled?.()) {
                 segments = await bindEpisodeSegmentsPass({
                     episode: {...episode, adaptedScript:source},
                     segments,
@@ -1986,8 +2013,9 @@
                 if (!finalSceneId && sceneMode!=='none') warn(sceneGapNotice);
                 if (chars.length > 5) warn('人物超过 5 个，请核对说话人与出镜角色。');
                 const combined = [...new Set([...chars.slice(0,5), finalSceneId, ...scenes, ...props].filter(Boolean))];
-                if (combined.length > limit) warn('参考超出 ' + limit + ' 张，待核对：' +
-                    combined.slice(limit).map(id => byId.get(id).name).join('、') + '。');
+                const overflow = pictureIds(combined,byId,seg).slice(limit);
+                if (overflow.length) warn('参考超出 ' + limit + ' 张，待核对：' +
+                    overflow.map(id => byId.get(id).name).join('、') + '。');
                 return {
                     ...seg,
                     ...state,
@@ -1996,7 +2024,7 @@
                         ...(sceneMode && {sceneMode}),...(b.missingLook===true && {missingLook:true}),
                     }}),
                     sceneId: finalSceneId,
-                    assets: combined.slice(0,limit),
+                    assets: combined.filter(id=>!overflow.includes(id)),
                 };
             });
         } catch (_err) {
@@ -2106,7 +2134,9 @@
         project.bible=engine.bible?.recordAssetQuestions?.(project.bible || {},scope,assets,[...questions]);
         for (const [index,seg] of segments.entries()) {
             if (visualBindingLocked(seg) || !/^\s*△/mu.test(seg.source || '')) continue;
-            const missingScene=seg.visualPlan?.sceneMode==='missing';
+            const mode = seg.visualPlan?.sceneMode;
+            const missingScene = mode==='missing' || (!mode && !seg.sceneId && !selected(seg,'scene').length &&
+                engine.script?.extractScriptHeadings?.(seg.source)?.length>0);
             const prev=segments[index-1];
             const actors=selected(seg,'character');
             const prior=selected(prev,'character');
@@ -2188,9 +2218,11 @@
             };
             let ids=seg.assets.slice(),sceneId=seg.sceneId;
             const visualPlan={...seg.visualPlan};
-            if (target.missingScene && ids.length<limit) {
+            if (target.missingScene) {
+                visualPlan.sceneMode='missing';
                 const room=find(scene);
-                if (room && !singleSceneCheck(seg.source)?.conflicts(room)) {
+                if (room && (!reservesPicture(room,seg) || pictureIds(ids,byId,seg).length<limit) &&
+                    !singleSceneCheck(seg.source)?.conflicts(room)) {
                     sceneId=room.id;
                     ids.push(sceneId);
                     delete visualPlan.sceneMode;
@@ -2199,6 +2231,11 @@
                         questions.delete(q);
                         return false;
                     });
+                } else if (!visualPlan.questions?.some(q=>q.endsWith(sceneGapNotice))) {
+                    // An empty catalogue skips the binding pass that normally records this gap.
+                    const note='第 '+(index+1)+' 段「'+(seg.title || seg.id)+'」'+sceneGapNotice;
+                    questions.add(note);
+                    visualPlan.questions=[...(visualPlan.questions || []),note];
                 }
             }
             const pending=new Set(target.reviewIds);
@@ -2214,7 +2251,7 @@
                 if (unresolvedDetail(seg,named.get(baseId) || [],base,choices,beats)) continue;
                 if (!separateLookEvidence(choices,{source:seg.source,visualPlan:{looks:beats}})) continue;
                 const next=ids.flatMap(id=>id===baseId ? choices.map(a=>a.id) : [id]);
-                if (next.length>limit || next.length!==new Set(next).size ||
+                if (pictureIds(next,byId,seg).length>limit || next.length!==new Set(next).size ||
                     cards.filter(a=>a.kind==='character' && next.includes(a.id)).length>5) continue;
                 ids=next;
                 visualPlan.looks=[...(visualPlan.looks || []).filter(b=>b.assetId!==baseId),...beats];
@@ -2303,7 +2340,7 @@
         for (const sources of voices) for (const v of sources) retained.add(v.characterId);
         for (const a of mergedAssets) {
             if (a.castLink?.sourceId) retained.add(a.castLink.sourceId);
-            if (a.imageTask || a.imageRequest || a.adopted || a.versions?.length || a.voiceAudio?.url ||
+            if (a.referenceMode==='text' || a.imageTask || a.imageRequest || a.adopted || a.versions?.length || a.voiceAudio?.url ||
                 a.castLink || a.castDistinct?.length || a.episodeNames?.[episode.id]?.length) retained.add(a.id);
         }
         const dropSet = new Set((Array.isArray(raw?.drop) ? raw.drop : [])
@@ -2340,8 +2377,10 @@
             const bound = bindSegmentAssets(binding, seg.dialogue || [], bindingAssets, seg.source, headings[0] || null);
             const explicitNull=binding.scene===null;
             const sceneId = explicitNull ? '' : bound.sceneId || fallback.sceneId;
+            const noProps = [binding.props,binding.assetIds].some(values=>Array.isArray(values) && !values.length);
             const assets = (bound.assets.length ? bound.assets : fallback.assets)
-                .filter(id=>!explicitNull || assetsById.get(id)?.kind!=='scene');
+                .filter(id=>!explicitNull || assetsById.get(id)?.kind!=='scene')
+                .filter(id=>bound.assets.length || !noProps || assetsById.get(id)?.kind!=='prop');
             if (sceneId && !assets.includes(sceneId)) assets.push(sceneId);
             const notes=bindingNotes(raw,binding,index);
             const sceneMode=explicitNull ? binding.sceneMode==='none' ? 'none' : 'missing' : '';

@@ -52,11 +52,14 @@ test('legacy, mixed and text-only boards retain their fallback', () => {
     assert.deepEqual(ids({ shots: [shot, { action: '转身。' }] }), ['lead']);
 });
 
-test('proper names, scenes and props still backfill and keep contiguous subject numbers', () => {
+test('legacy boards backfill only selected props and keep contiguous subject numbers', () => {
     const shots = [{ sceneId: 'room', action: '许宁把铜钥匙交给林安。' }];
-    assert.deepEqual(ids({shots:[{...shots[0],visibleCharacterIds:['lead']}]}),['lead','room','key']);
-    const result = compile({ shots });
+    assert.deepEqual(ids({shots:[{...shots[0],visibleCharacterIds:['lead']}],assets:['key']}),['lead','room','key']);
+    assert.deepEqual(ids({shots}),['lead','guest','room']);
+    assert.deepEqual(ids({shots,selected:['key']}),['lead','guest','room','key']);
+    const result = compile({ shots,assets:['key'] });
     assert.deepEqual(Array.from(result.syncedAssetIds), ['lead', 'guest', 'room', 'key']);
     assert.deepEqual(Array.from(result.compiledRefs, ref => ref.subject), [1, 2, 3, 4]);
-    assert.deepEqual(ids({ shots, board: { propIds: [] } }), ['lead', 'guest', 'room']);
+    assert.deepEqual(ids({ shots, selected:['key'],board: { propIds: [] } }), ['lead', 'guest', 'room']);
+    assert.deepEqual(ids({ shots, board: { propIds: ['key'] } }), ['lead', 'guest', 'room','key']);
 });

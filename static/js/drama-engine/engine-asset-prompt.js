@@ -329,13 +329,17 @@
         const characterNotes = asset.kind === 'character'
             ? engine.script?.collectCharacterNotes?.(project, episode, [asset.name, ...(asset.aliases || [])]) || []
             : [];
+        const prop = asset.kind==='prop' ? engine.bible?.propDetails?.(entry || {},asset) : null;
         const description = [...new Set([asset.description || entry?.description,
-            entry?.spatialAnchors, entry?.lighting, ...(entry?.inventory || []), ...(entry?.visibleText || []),
+            entry?.spatialAnchors, entry?.lighting, ...(entry?.inventory || []), ...((prop || entry)?.visibleText || []),
             asset.kind === 'character' && gender ? '性别：' + gender : '',
             asset.kind === 'character' && (asset.appearance || entry?.appearance),
             base?.description && '同一人物 ' + base.baseName + '：' + base.description].filter(Boolean))].join('\n');
-        const episodes = (project?.episodes || []).map(ep => ({ title: ep.title || '', script: ep.adaptedScript || ep.script || ep.originalSource || '' }));
-        if (!episodes.length && episode) episodes.push({ title: episode.title || '', script: episode.adaptedScript || episode.originalSource || gatherEpisodeSourceForAsset(asset,episode) });
+        const episodes = (project?.episodes || []).map(ep => ({ title: ep.title || '',
+            script: ep.adaptedScript || ep.script || ep.originalSource || (asset.kind==='prop'
+                ? (ep.segments || []).filter(seg=>!seg.archived && !seg.deletedAt).map(seg=>seg.source).join('\n') : '') }));
+        if (!episodes.length && episode) episodes.push({ title: episode.title || '', script: episode.adaptedScript ||
+            (asset.kind==='prop' && episode.script) || episode.originalSource || gatherEpisodeSourceForAsset(asset,episode) });
         // Stage-independent scenery and temporary action props use different evidence.
         const uses=(episode?.segments || []).filter(seg=>!seg.archived && !seg.deletedAt &&
             (seg.sceneId===asset.id || seg.assets?.includes(asset.id)));
@@ -351,7 +355,7 @@
             }}),
             title: project?.title || '',
             ratio: asset.kind === 'prop' ? undefined : '16:9',
-            target: { name: asset.name, description },
+            target: { name: asset.name, description, ...prop },
             others: (project?.assets || []).filter(a => a.kind === asset.kind && a.id !== asset.id && !a.archived)
                 .map(a => ({ name: a.name, description: a.description || '' })),
             episodes,

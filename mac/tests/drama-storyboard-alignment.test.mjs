@@ -361,14 +361,17 @@ test('本段锁定旧图时用该版本的外观与布局，初编及定向修�
 test('明确的道具清单优先于描述和同名物品，空清单和旧稿分开处理',()=>{
     const eng=createEngineSandbox();
     const item={id:'key',kind:'prop',name:'七号钥匙'};
-    const compile=(props,act)=>eng.videoPrompt.compileSegmentPrompt({
-        segment:{sceneId:'room'},references:references.slice(2),mappedDialogue:[],
-        projectAssets:[...assets,item],storyboard:{...board(shot(act)),...props}
+    const other={id:'old',kind:'prop',name:'七号钥匙',adopted:'v',versions:[{id:'v',url:'/assets/old.jpg'}]};
+    const compile=(props,act,selected=[])=>eng.videoPrompt.compileSegmentPrompt({
+        segment:{sceneId:'room',assets:['room',...selected]},references:references.slice(2),mappedDialogue:[],
+        projectAssets:[...assets,item,other],storyboard:{...board(shot(act)),...props}
     }).compiledRefs.map(r=>r.id);
     assert.ok(compile({propIds:['key']},'铜片反光，齿口清晰').includes('key'));
-    assert.ok(!compile({propIds:[]},'保安提到七号钥匙').includes('key'));
-    assert.ok(compile({},'他捡起七号钥匙').includes('key'));
-    assert.ok(!compile({},'他摸着口袋里的七号钥匙').includes('key'));
+    assert.ok(!compile({propIds:[]},'保安提到七号钥匙',['key']).includes('key'));
+    assert.deepEqual([...compile({},'他捡起七号钥匙',['key'])],['room','key']);
+    assert.deepEqual([...compile({},'他捡起七号钥匙')],['room']);
+    assert.deepEqual([...compile({},'他摸着口袋里的七号钥匙',['key'])],['room']);
+    assert.deepEqual([...compile({propIds:['key']},'他捡起七号钥匙',['old'])],['room','key']);
 });
 
 test('主场景按本次编排，省略镜头场景时切回，纯画外段可清空图片',()=>{
