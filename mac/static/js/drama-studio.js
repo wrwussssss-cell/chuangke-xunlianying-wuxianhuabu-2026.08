@@ -306,6 +306,15 @@ async function loadStudioLibrary(){
             const key = prefix+'project:'+entry.id;
             const local = cachedProject(entry.id), base = studioRevision(entry.id);
             const sameState = local?.rev === entry.rev && JSON.stringify(local) === JSON.stringify(entry.state);
+            // A quota-reduced cache omits shot data. Only rehydrate an exact,
+            // fully synced copy. Never replace an unsynced or divergent draft.
+            if(!sameState && local && local.rev === base && base === entry.rev &&
+                hasFailedLookReview(entry.state.autoProduction) &&
+                JSON.stringify(local) === JSON.stringify(slimProjectForLocalCache(entry.state))){
+                projectMemoryCache.set(entry.id,entry.state);
+                projectSyncErrors.delete(entry.id);
+                continue;
+            }
             if(!local || local.rev === base && entry.rev > local.rev || sameState){
                 if(!local || local.rev !== entry.rev || base !== entry.rev){
                     store(key,entry.state);
@@ -654,11 +663,13 @@ function segmentAssetRecognitionNeeded(segment){
     return segment.assetPlanPending || missingSegmentSpeaker(segment);
 }
 function checkEpisodeAssetBindings(episode){
+    const multipleLooks = [];
     for(const [index,segment] of episode.segments.entries()){
         const missing = missingSegmentSpeaker(segment);
         if(missing) throw new Error('第 '+(index+1)+' 段的说话人「'+missing.speaker+'」缺少唯一对应的造型。请核对本集资产与该段的引用。');
-        checkCharacterLooks(visualAssetIds(segment),project.assets,segment);
+        if(checkCharacterLooks(visualAssetIds(segment),project.assets,segment)) multipleLooks.push(segment);
     }
+    return multipleLooks;
 }
 function confirmEpisodeAssets(episode){
     if(evidenceDiscoveryPending(episode)) throw new Error('请先准备本集的关键证据图。');
@@ -696,6 +707,8 @@ function open(next, section = stage){
     project = next;
     if(next.rev){
         store(prefix + 'current', next.id);
+        restoreCompletedLookReview();
+        next = project;
         for(const ep of (project.episodes || [])) healWipedPromptsFromAdoptedOutput(ep);
     }
     activeAsset = ''; activeEpisode = decode(prefix + 'episode:' + next.id,''); activeSegment = '';
@@ -1711,7 +1724,9 @@ function separateLookBeats(looks,segment){
     return beats.every(ids=>looks.filter(a=>ids.has(a.id)).length<=1) &&
         looks.every(a=>beats.some(ids=>ids.has(a.id)));
 }
+const lookSeparationMessage = '本段同时引用了同一角色的多个造型，未能确认各自独立出镜。请核对对应造型或按剧情阶段拆段。';
 function checkCharacterLooks(ids,assets,segment){
+    let multiple = false;
     const groups = new Map();
     for(const asset of assets){
         if(asset.kind!=='character' || !ids.includes(asset.id)) continue;
@@ -1721,10 +1736,13 @@ function checkCharacterLooks(ids,assets,segment){
     }
     for(const looks of groups.values()){
         const shared = looks.filter(a=>looks.some(b=>a !== b && !distinctCast(a,b)));
-        if(shared.length>1 && !separateLookBeats(shared,segment)){
-            throw new Error('本段同时引用了同一角色的多个造型，未能确认各自独立出镜。请核对对应造型或按剧情阶段拆段。');
+        if(shared.length < 2) continue;
+        multiple = true;
+        if(!separateLookBeats(shared,segment)){
+            throw Object.assign(new Error(lookSeparationMessage),{code:'look-separation',lookSegmentId:segment?.id});
         }
     }
+    return multiple;
 }
 function isBathingLookAsset(asset){
     if(asset?.kind !== 'character') return false;
@@ -8429,6 +8447,108 @@ function autoEpisodeFinished(ep,promptsOnly){
     if(promptsOnly) return !ep.segments.some(promptWorkPending) && !episodeBoundAssets(ep).some(needsAutoAssetPrompt);
     return assetsApproved(ep) && !confirmedImageQueue(ep).length && !ep.segments.some(fullAutoNeedsVideo);
 }
+// Only the pre-storyboard look check can become obsolete once shots are written.
+function isLookFailure(item){
+    return item?.phase === 'image' && item.stage === 'assets' && item.currentEpisodeId &&
+        (item.issueCode === 'look-separation' || (!item.issueCode && item.error === lookSeparationMessage &&
+            typeof item.detail === 'string' && item.detail.endsWith(' · 确认本集参考')));
+}
+function hasFailedLookReview(run){
+    return run?.status === 'failed' && Array.isArray(run.failures) && run.failures.some(isLookFailure);
+}
+function stillApprovedPictures(ep,key){
+    // Planning can reorder pictures or drop an unused location. Never borrow an
+    // approval from another segment, accept a new picture or approve a new version.
+    const rows = JSON.parse(key);
+    if(!Array.isArray(rows) || rows.length !== ep.segments.length) return false;
+    const byId = new Map(rows.map(([id,ids,pictures])=>[id,{ids,pictures}]));
+    if(byId.size !== rows.length) return false;
+    return ep.segments.every(seg=>{
+        const old = byId.get(seg.id);
+        if(!old || !Array.isArray(old.ids) || !visualAssetIds(seg).every(id=>old.ids.includes(id))) return false;
+        const approved = JSON.parse(old.pictures);
+        if(!Array.isArray(approved)) return false;
+        const keys = new Set(approved.map(row=>JSON.stringify(row)));
+        return JSON.parse(pictureKey(videoReferences(seg,false))).every(row=>keys.has(JSON.stringify(row)));
+    });
+}
+// Reconciliation requires an explicit adopted output for every segment. The
+// preview's fallback to the newest output cannot certify a completed batch.
+function completedLookSegments(ep){
+    if(!autoEpisodeFinished(ep,false) || ep.segments.some(seg=>
+        seg.lastError || promptWorkPending(seg) || !seg.adopted ||
+        !seg.outputs.some(out=>out.id === seg.adopted && localMedia(out.url)))) return null;
+    const multipleLooks = checkEpisodeAssetBindings(ep);
+    for(const seg of multipleLooks){
+        const shots = seg.storyboardData?.shots;
+        if(!Array.isArray(shots) || !shots.length || !shots.every(s=>Array.isArray(s?.visibleCharacterIds))) return null;
+    }
+    return multipleLooks;
+}
+function reviewedLookEpisode(ep,issue,needsApproval,key){
+    if(!ep || !isLookFailure(issue) || issue.currentEpisodeId !== ep.id) return null;
+    try {
+        // Do not guess from a successful render. Re-run every binding against
+        // the final shots and require positive per-shot evidence for the looks.
+        const confirmed = {...ep,assetsConfirmed:true};
+        const separated = completedLookSegments(confirmed)?.some(seg=>{
+            if(issue.lookSegmentId) return issue.lookSegmentId === seg.id;
+            // Legacy records didn't identify the segment. Reproduce the original
+            // ambiguity without the new storyboard, never use the browsing cursor.
+            try { checkCharacterLooks(visualAssetIds(seg),project.assets,{...seg,storyboardData:null}); }
+            catch(error){ return error.code === 'look-separation'; }
+            return false;
+        });
+        if(!separated || (needsApproval && !stillApprovedPictures(ep,key))) return null;
+        return confirmed;
+    } catch {
+        // Missing metadata, ambiguous looks and unreadable approvals stay pending.
+        return null;
+    }
+}
+function restoreCompletedLookReview(){
+    const run = project.autoProduction;
+    if(!hasFailedLookReview(run) || run.promptsOnly ||
+        autoWorking || busy || run.comfyReleasePending || productionSync.has(project.id) ||
+        studioLibraryError || projectSyncErrors.has(project.id) || !project.rev ||
+        studioRevision(project.id) !== project.rev || readProject(project.id)?.rev !== project.rev) return;
+    let repaired;
+    try {
+        const ids = fullAutoEpisodeIds(run);
+        if(!ids.length || fullAutoScopeOutdated(run) || new Set(ids).size !== ids.length) return;
+        const approvals = new Map(run.approvedImageVersions || []);
+        const resolved = new Map();
+        const failures = run.failures.filter(item=>{
+            if(!isLookFailure(item) || !ids.includes(item.currentEpisodeId)) return true;
+            const ep = project.episodes.find(e=>e.id === item.currentEpisodeId);
+            const checked = reviewedLookEpisode(ep,item,run.pauseBeforePrompts !== false,approvals.get(ep.id));
+            if(!checked) return true;
+            resolved.set(ep.id,checked);
+            return false;
+        });
+        if(!resolved.size) return;
+        const episodes = project.episodes.map(ep=>resolved.get(ep.id) || ep);
+        const scope = episodes.filter(ep=>ids.includes(ep.id));
+        const updated = Date.now();
+        const record = {...run,updated,failures,log:[{at:updated,text:'已按最终分镜复核造型，保留已有成片'},...(run.log || [])].slice(0,80)};
+        delete record.issueCode;
+        delete record.lookSegmentId;
+        delete record.at;
+        if(failures.length){
+            Object.assign(record,failures[0]);
+        } else {
+            if(!isLookFailure(run) || run.deferredEpisodeIds?.length || scope.length !== ids.length ||
+                !scope.every(ep=>resolved.has(ep.id) || completedLookSegments(ep)!==null)) return;
+            const count = scope.reduce((n,ep)=>n+ep.segments.length,0);
+            const {reviewCount,paceCount,questionCount,reviewNote} = productionReviewSummary(scope,project.questions);
+            Object.assign(record,{status:'done',error:'',phase:'',stage:'segments',currentEpisodeId:'',
+                currentAssetId:'',currentSegmentId:'',reviewCount,paceCount,questionCount,
+                detail:scope.length+' 集 · '+count+' 段视频可交付'+reviewNote});
+        }
+        repaired = {...project,episodes,autoProduction:record};
+    } catch { return; } // A partial save must never prevent opening the project.
+    commit(repaired);
+}
 function productionReviewSummary(episodes,questions=[]){
     const reviewCount = episodes.reduce((sum,ep)=>sum+ep.segments.filter(seg=>seg.needsReview ||
         seg.storyboardData?.checks?.length || seg.visualPlan?.missingLook ||
@@ -8683,7 +8803,14 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
                                 addAutoLog(activity,episode.title+' · 参考素材已确认');
                             }
                         } catch(error){
-                            issues.push({error,location:{...current,currentEpisodeId:episode.id}});
+                            const location = {...current,currentEpisodeId:episode.id};
+                            if(error.code === 'look-separation'){
+                                const index = autoEp().segments.findIndex(s=>s.id === error.lookSegmentId);
+                                Object.assign(location,{issueCode:error.code,lookSegmentId:error.lookSegmentId,
+                                    currentSegmentId:error.lookSegmentId || '',currentAssetId:'',stage:'assets'});
+                                if(index >= 0) location.detail += ' · 第 '+(index+1)+' 段';
+                            }
+                            issues.push({error,location});
                         }
                     }
                     const readyEpisode = autoEp();
@@ -8708,10 +8835,20 @@ async function runFullAuto(episodeIds,concurrency,reviewOptions = null){
             } catch(error){
                 issues.push({error,location:current});
             }
+            // Non-staged runs may have completed the storyboard and rendered
+            // every clip after the initial episode binding check failed.
+            if(!pauseBatch && !promptsOnly){
+                const look = issues.findIndex(item=>item.location?.issueCode === 'look-separation');
+                if(look >= 0 && reviewedLookEpisode(autoEp(),issues[look].location,pauseBeforePrompts,approvals.get(episode.id))){
+                    confirmEpisodeAssets(autoEp());
+                    issues.splice(look,1);
+                    addAutoLog(activity,label+' · 最终分镜已确认不同造型分开出镜');
+                }
+            }
             const next = issues.map(({error,location})=>fail(error,location));
             const latestEpisode = project.episodes.find(item=>item.id === episode.id);
             const resolvedFailure = item=>{
-                if(!latestEpisode) return false;
+                if(!latestEpisode || isLookFailure(item)) return false;
                 if(item.phase === 'split' || item.stage === 'script'){
                     if(/整集概览/.test(item.detail || '')) return Boolean(latestEpisode.overview?.done);
                     return episodeComplete(latestEpisode);
@@ -8883,7 +9020,7 @@ function healWipedPromptsFromAdoptedOutput(episode){
     const episodes = project.episodes.map(item=>item.id === episode.id ? {...item,segments} : item);
     let autoProduction = project.autoProduction;
     if(autoProduction){
-        const remaining = (autoProduction.failures || []).filter(item=>!healedIds.has(item.currentSegmentId));
+        const remaining = (autoProduction.failures || []).filter(item=>isLookFailure(item) || !healedIds.has(item.currentSegmentId));
         if(remaining.length !== (autoProduction.failures || []).length || healedIds.has(autoProduction.currentSegmentId)){
             const nextFocus = remaining[0];
             autoProduction = {
