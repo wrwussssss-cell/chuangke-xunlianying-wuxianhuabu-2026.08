@@ -330,7 +330,8 @@
             ? engine.script?.collectCharacterNotes?.(project, episode, [asset.name, ...(asset.aliases || [])]) || []
             : [];
         const prop = asset.kind==='prop' ? engine.bible?.propDetails?.(entry || {},asset) : null;
-        const description = [...new Set([asset.description || entry?.description,
+        const scene = asset.kind==='scene' && engine.plan?.sceneFacts?.(asset,entry);
+        const description = scene ? engine.plan.sceneDescription({...scene,kind:'scene'}) : [...new Set([asset.description || entry?.description,
             entry?.spatialAnchors, entry?.lighting, ...(entry?.inventory || []), ...((prop || entry)?.visibleText || []),
             asset.kind === 'character' && gender ? '性别：' + gender : '',
             asset.kind === 'character' && (asset.appearance || entry?.appearance),
@@ -357,7 +358,7 @@
             ratio: asset.kind === 'prop' ? undefined : '16:9',
             target: { name: asset.name, description, ...prop },
             others: (project?.assets || []).filter(a => a.kind === asset.kind && a.id !== asset.id && !a.archived)
-                .map(a => ({ name: a.name, description: a.description || '' })),
+                .map(a => ({ name: a.name, description: engine.plan?.sceneDescription?.(a) || a.description || '' })),
             episodes,
             ...(characterNotes.length ? { characterNotes } : {}),
         };

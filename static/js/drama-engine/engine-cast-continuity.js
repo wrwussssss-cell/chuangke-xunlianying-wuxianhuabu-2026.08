@@ -221,6 +221,11 @@
                     if (temporary(target.name)) entry.resolvedName = extra[0];
                     entry.identityHints = [...new Set([...(target.identityHints || []),...extra])];
                 } else {
+                    if (kind==='scene') {
+                        for (const [view,owner] of assignments) {
+                            if (owner===target) Object.assign(entry,engine.plan.sceneFacts(entry,view));
+                        }
+                    }
                     const confirmed = kind==='scene' && verifiedScenes.find(v=>v.assetId===target.id &&
                         headings.some(h=>v.aliases.includes(h.fullLabel) && (extra.includes(h.fullLabel) || extra.includes(h.sceneName))));
                     if (confirmed) {

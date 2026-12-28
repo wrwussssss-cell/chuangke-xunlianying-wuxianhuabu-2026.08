@@ -186,7 +186,7 @@
             else next.characters.push(entry);
         }
 
-        for (const raw of groups.scenes) {
+        for (const raw of engine.plan.orderedScenes(groups.scenes)) {
             const name = cleanText(raw?.name, 80);
             if (!name) continue;
             const aliases = uniqueStrings(raw?.aliases, 60);
@@ -202,7 +202,7 @@
                 timeOfDay: found?.timeOfDay || cleanText(raw?.timeOfDay, 60),
                 ...((found?.intExt || raw?.intExt) && {intExt:found?.intExt || cleanText(raw.intExt,8)}),
                 lighting: found?.lighting || cleanText(raw?.lighting, 300),
-                spatialAnchors: found?.spatialAnchors || cleanText(raw?.spatialAnchors, 400),
+                spatialAnchors: cleanText(engine.plan.sceneFacts(found,raw).spatialAnchors, 1200),
                 inventory: uniqueStrings([...(found?.inventory || []), ...(raw?.inventory || [])], 240),
                 visibleText: uniqueStrings([...(found?.visibleText || []), ...(raw?.visibleText || [])], 300),
                 description: found?.description
@@ -335,6 +335,8 @@
         let verified = [];
         if (headings.length && Array.isArray(raw?.assetLinks) && raw.assetLinks.some(l=>l?.kind==='scene')) {
             const existingAssets = (project.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt);
+            const known = new Set(existingAssets.map(a=>a.id));
+            existingAssets.push(...groups.scenes.filter(a=>a?.id && !known.has(a.id)));
             const targets = new Map(existingAssets.map(a=>[a.id,{...a,assetId:a.id}]));
             verified = linkedSceneTitles({existingAssets,targets,headings},
                 raw.assetLinks,source,engine.script.parseScriptLines(source));
@@ -375,7 +377,9 @@
         for (const choices of assignments.values()) {
             if (choices.size!==1) continue;
             const [[target,h]]=choices;
-            if ([...assignments.values()].some(other=>other!==choices && other.has(target))) continue;
+            // Distinct views may point to one room. Never conflate incompatible editions.
+            if ([...assignments.values()].some(other=>other!==choices && other.has(target) &&
+                !engine.plan.compatibleScenes({...h,name:h.fullLabel},{...other.get(target),name:other.get(target).fullLabel}))) continue;
             result.push({name:target.name,assetId:target.assetId,aliases:[h.fullLabel],
                 timeOfDay:target.timeOfDay || h.timeOfDay,intExt:target.intExt || h.intExt});
         }
@@ -393,7 +397,7 @@
 
     function catalogEntry(a, episodeId) {
         const names = a.episodeNames?.[episodeId] || [];
-        return {id:a.id,kind:a.kind,name:a.name,description:a.description || '',...lookContext(a),
+        return {id:a.id,kind:a.kind,name:a.name,description:engine.plan.sceneDescription(a),...lookContext(a),
             ...(a.resolvedName ? {resolvedName:a.resolvedName} : {}),
             ...(names.length ? {episodeNames:names} : {}),
             ...(a.aliases?.length ? {aliases:a.aliases} : {})};
@@ -473,14 +477,22 @@
 
         // Only adopt completed first-pass prompts for new assets. Existing cards and selected versions remain untouched.
         const known = new Set((project?.assets || []).map(a => a.id));
+        const initialScenes = new Map(normalizeExtractedGroups(raw).scenes.map(s=>[s?.name,s]));
         for (const asset of mergedAssets) {
             if (known.has(asset.id) || asset.prompt || !engine.assetPrompt?.formatAssetPromptResult) continue;
             const item = prompts.get(asset.kind + ':' + asset.name);
             const promptRule = ruleFor(asset.kind);
             if (!item || promptRule === 'realistic-scene') continue;
+            if (asset.kind==='scene') {
+                // A prompt written for one view cannot stand for a set of
+                // coalesced views. Let the normal scene writer read all of them.
+                const primary=initialScenes.get(asset.name);
+                if (primary && engine.plan.sceneDescription({...primary,kind:'scene'})!==engine.plan.sceneDescription(asset)) continue;
+            }
             try {
                 const result = engine.assetPrompt.formatAssetPromptResult(item,asset,promptRule,options);
-                Object.assign(asset,result,{promptStyle:style});
+                Object.assign(asset,result,{promptStyle:style},
+                    asset.kind==='scene' ? {promptSource:'scene-extraction'} : {});
             } catch (err) {
                 // Leave the prompt empty so the normal single-card step can complete it with its dedicated skill.
                 warnings.push('「' + asset.name + '」待单卡编写：' + err.message);

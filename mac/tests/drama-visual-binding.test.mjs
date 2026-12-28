@@ -179,3 +179,39 @@ test('重识别明确缺场景不继承旧图，有历史成片的段落与用�
     assert.deepEqual(plain(result.segments[1]),locked);
     assert.deepEqual(plain(result.assets.find(a=>a.id==='dock')),room);
 });
+
+// Check the actual candidate list before a second model reply can hide a lost reference.
+async function sceneProposal(source,names,assetIds,expected) {
+    const {plan}=setup();
+    const cards=names.map((name,i)=>({id:'room'+i,name,kind:'scene'}));
+    const episode={id:'e',adaptedScript:source};
+    const sent=[];
+    const result=await plan.planEpisodeAndAssets({project:{assets:cards,episodes:[episode]},episode,uid:()=> 'part',
+        llm:async(_,input)=>{
+            const body=JSON.parse(input.slice(input.indexOf('{')));
+            sent.push(body);
+            if (body.lines) return {segments:[{startLine:1,endLine:body.lines.length,assetIds}]};
+            return {bindings:[]};
+        }});
+    assert.deepEqual(sent[0].assets.map(a=>a.id),['A01','A02']);
+    assert.deepEqual(sent[1].segments[0].candidateAssetIds,expected);
+    assert.equal(result.segments[0].sceneId,expected[0]);
+    assert.deepEqual(plain(result.segments[0].assets),expected);
+}
+
+test('宽泛场头只与第二张图部分重名时，保留主场景及切镜顺序',async()=>{
+    await sceneProposal('1-1、展馆外 日 外\n△她沿门廊走下坡道，踏上石桥。',
+        ['展馆入口与坡道（日）','展馆外石桥（日）'],['A01','A02'],['room0','room1']);
+});
+
+test('宽泛场头不替换已选的同阶段单图，也不追加未出镜的相邻地点',async()=>{
+    await sceneProposal('1-1、展馆外 日 外\n△她在门廊尽头的坡道上停下脚步。',
+        ['展馆入口与坡道（日）','展馆外石桥（日）'],['A01'],['room0']);
+});
+
+test('明确场头仍排除同地错时图，并纠正同一建筑中选错的独立房间',async()=>{
+    const source='1-1、展馆展厅 日 内\n△灯光照亮展台。';
+    for (const wrong of ['展馆展厅（夜）','展馆仓库（日）']) {
+        await sceneProposal(source,[wrong,'展馆展厅（日）'],['A01'],['room1']);
+    }
+});

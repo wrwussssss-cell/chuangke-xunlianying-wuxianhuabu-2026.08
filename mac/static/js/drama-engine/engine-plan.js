@@ -169,12 +169,59 @@
         }));
     }
 
+    // Resolve the whole extraction before inserting cards. A detail can be
+    // returned before its parent, or two rooms may both contain the same item.
+    function orderedScenes(rows) {
+        const scenes=rows || [];
+        const pending=new Set(scenes);
+        const order=[];
+        function visit(scene) {
+            if (!pending.delete(scene)) return;
+            for (const candidate of pending) {
+                if (candidate?.name && scene?.name && sceneDetailOf(candidate,scene) &&
+                    compatibleScenes(candidate,scene)) visit(candidate);
+            }
+            order.push(scene);
+        }
+        scenes.forEach(visit);
+        return order;
+    }
+
+    // This definition goes to the existing scene description field. Keep
+    // static facts when folding a view, without concatenating image prompts.
+    function sceneFacts(base,extra) {
+        const join=(a,b)=>[...new Set([a,b].filter(Boolean).flatMap(x=>String(x).split('\n')))].join('\n');
+        const facts={};
+        for (const key of ['inventory','visibleText']) {
+            const values=[base?.[key],extra?.[key]].filter(Array.isArray).flat().filter(v=>typeof v==='string' && v.trim());
+            if (values.length) facts[key]=[...new Set(values)];
+        }
+        const anchors=join(base?.spatialAnchors,extra?.spatialAnchors);
+        if (anchors) facts.spatialAnchors=anchors;
+        const lighting=base?.lighting || extra?.lighting;
+        if (lighting) facts.lighting=lighting;
+        const description=join(base?.description,extra?.description);
+        if (description) facts.description=description;
+        return facts;
+    }
+
+    function sceneDescription(asset) {
+        if (asset.kind!=='scene') return asset.description || '';
+        const facts=sceneFacts(asset);
+        let text=facts.description || '';
+        for (const part of [facts.spatialAnchors,facts.lighting,...(facts.inventory || []),...(facts.visibleText || [])]) {
+            if (part && !text.includes(part)) text+=(text ? '\n' : '')+part;
+        }
+        return text;
+    }
+
     // A camera detail must belong to a documented object in this precise space.
     // Prefix overlap alone would collapse separate rooms in the same building.
     function sceneDetailOf(space, detail) {
-        const parent = nameKey(space.name);
-        const label = nameKey(detail.name);
-        if (parent.length < 2 || !Array.isArray(space.inventory)) return false;
+        if (!Array.isArray(space.inventory) || !space.inventory.length) return false;
+        const parent = sceneLabel(space.name).place;
+        const label = sceneLabel(detail.name).place;
+        if (parent.length < 2) return false;
         return space.inventory.some(item=>{
             const object = nameKey(item);
             if (object.length < 2 || !label.endsWith(object)) return false;
@@ -334,12 +381,19 @@
                 other !== found && other.kind === 'character' && (other.name === al || other.aliases?.includes(al))));
             if (found) {
                 const idx = next.indexOf(found);
+                const scene = kind==='scene' && !found.adopted && !found.versions?.length && !found.imageTask && !found.imageRequest
+                    ? sceneFacts(found,raw) : null;
                 const mergedAliases = [...new Set([...(found.aliases || []), ...safeAliases, name])]
                     .filter(x => x !== found.name && (kind !== 'character' || (!temporaryCharacter(x) && !temporaryCharacter(primary))));
                 next[idx] = {
                     ...found,
                     description: found.description || description,
-                    ...(kind === 'scene' && Array.isArray(raw.inventory) ? {inventory:[...new Set([...(found.inventory || []),...raw.inventory])]} : {}),
+                    ...scene,
+                    // A later view contributed facts before the first render. Only
+                    // discard the extraction draft, never a user edit or an order.
+                    ...(scene && found.promptSource==='scene-extraction' &&
+                        sceneDescription({...found,...scene})!==sceneDescription(found) &&
+                        {prompt:'',promptSource:undefined}),
                     ...(kind === 'scene' && raw.timeOfDay && !found.timeOfDay ? {timeOfDay:cleanText(raw.timeOfDay,60)} : {}),
                     ...(kind === 'scene' && raw.intExt && !found.intExt ? {intExt:cleanText(raw.intExt,8)} : {}),
                     ...(kind === 'character' ? {
@@ -380,7 +434,7 @@
             if (kind === 'scene' && raw.intExt) created.intExt = cleanText(raw.intExt,8);
             if (kind==='character' && raw.stageLook) created.stageLook=cleanText(raw.stageLook,200);
             if (kind==='character' && raw.firstAppearance) created.firstAppearance=cleanText(raw.firstAppearance,80);
-            if (kind === 'scene' && Array.isArray(raw.inventory)) created.inventory = raw.inventory.slice();
+            if (kind === 'scene') Object.assign(created,sceneFacts(null,raw));
             if (kind === 'prop') Object.assign(created,engine.bible?.propDetails?.(raw));
             // Studio's factory deliberately accepts only its known display fields.
             if (hints.length) created.identityHints = hints;
@@ -391,7 +445,7 @@
         };
 
         for (const c of (extracted?.characters || [])) upsert('character', c);
-        for (const s of (extracted?.scenes || [])) upsert('scene', s);
+        for (const s of orderedScenes(extracted?.scenes)) upsert('scene', s);
         for (const p of (extracted?.props || [])) {
             const pName = cleanText(typeof p === 'string' ? p : p?.name, 80);
             if (pName && engine.skills?.isExcludedEverydayProp?.(pName,p)) continue;
@@ -682,10 +736,13 @@
         if (!isPureFlashback && activeHeading) {
             const headingScene = findSceneForHeading(assets, activeHeading);
             if (headingScene) {
-                // If no scene bound yet, or bound scene has 0 lexical overlap with heading while headingScene matches strongly, anchor headingScene as primary!
+                // A broad heading can cover multiple shots. A partial name is a
+                // fallback, not grounds for discarding an ordered scene choice.
                 const curSceneObj = sceneId ? assets.find(a => a.id === sceneId) : null;
                 const curMatchesHeading = curSceneObj && findSceneForHeading([curSceneObj], activeHeading);
-                if (!sceneId || !curMatchesHeading) {
+                const exact = [headingScene.name,...(headingScene.aliases || [])].some(label=>
+                    sceneLabel(label).place===sceneLabel(activeHeading.sceneName).place);
+                if (!sceneId || (!curMatchesHeading && (exact || !sceneContext(activeHeading).matchesCard(curSceneObj)))) {
                     // Remove any unrelated non-flashback scene that collided with the explicit active heading
                     if (curSceneObj && !curMatchesHeading) {
                         const bare = curSceneObj.name.replace(/[（(][^）)]*[）)]/gu, '').trim();
@@ -1602,7 +1659,7 @@
                 ...(a.localNames?.length ? {episodeNames:a.localNames} : {}),
                 kind: a.kind,
                 name: a.name,
-                description: a.description || '',
+                description: sceneDescription(a),
             };
         });
 
@@ -1934,7 +1991,7 @@
                 id: a.id,
                 kind: a.kind,
                 name: a.name,
-                description: cleanText(a.description, 2000),
+                description: cleanText(sceneDescription(a), 2000),
                 ...engine.bible?.lookContext?.(a),
                 ...(a.localNames?.length ? {episodeNames:a.localNames} : {}),
             })),
@@ -2174,7 +2231,7 @@
             '仅返回 {"segments":[{"segmentId":"","scene":{"assetId":"","evidence":""},"looks":[{"baseId":"","assetId":"","evidence":"","anchor":"","continues":false}]}]}。';
         const payload={operation:'supplement-visual-bindings',segments:[...targets.values()],
             assets:[...pool].map(a=>({id:a.id,kind:a.kind,name:a.name,
-                definition:cleanText(a.appearance || a.description,240),
+                definition:cleanText(a.kind==='scene' ? sceneDescription(a) : a.appearance || a.description,a.kind==='scene' ? 2000 : 240),
                 stageLook:a.stageLook || engine.bible?.findBibleEntry?.(project,a)?.stageLook,
                 selected:engine.bible?.lookContext?.(a)?.selected}))};
         let raw;
@@ -2430,6 +2487,9 @@
         characterHints,
         findAssetByName,
         findMergeTarget,
+        orderedScenes,
+        sceneFacts,
+        sceneDescription,
         scenePeriod,
         compatibleScenes,
         findSceneForHeading,
