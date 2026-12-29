@@ -361,6 +361,17 @@
     const videoPromptTail = tail(videoProhibitions,videoDeclaration);
     const legacyTail = tail(legacyVideoProhibitions,legacyVideoDeclaration);
 
+    // Only undo the standard submission block when restoring a saved request.
+    // An actor may say “【画风】” or read a document with that heading.
+    function stripSubmissionStyle(prompt) {
+        const text = prompt.replace(/\r\n/g,'\n');
+        const marker = '\n\n' + STYLE_3D;
+        const start = text.lastIndexOf(marker);
+        if (start < 0) return text;
+        const rest = text.slice(start + marker.length);
+        return !rest.trim() || /^\s*【禁止项】/u.test(rest) ? text.slice(0,start) + rest : text;
+    }
+
     // Resolve exactly the uploaded version, including a pin that differs from
     // the project default. Old asset definitions and sheet prompts cannot prove
     // what is visible on a replacement picture.
@@ -407,15 +418,39 @@
         }
     }
 
+    // Subject order comes from the editor's cast (including off-screen speakers).
+    // The picture list can be reordered or shortened independently.
+    function editorSubjectNumbers(editorPrompt,assets) {
+        const numbers = new Map();
+        for (const [,number,description] of subjectHeader(editorPrompt.replace(/\r\n/g,'\n')).matchAll(subjectLine)) {
+            const matches = subjectBinding(description,assets)?.candidates;
+            if (matches?.length === 1) numbers.set(matches[0].id, Number(number));
+        }
+        return numbers;
+    }
+
+    function readableEvidence(asset,segment) {
+        const labels = asset.storyEvidence?.text ?? asset.visibleText;
+        if (asset.kind !== 'prop' || !Array.isArray(labels) || !segment?.source) return '';
+        const present = labels.filter(label => typeof label === 'string' && label.trim() && segment.source.includes(label)
+            && !/[\r\n]|<\s*\/?(?:Subject|Picture|Audio|Video|d)(?:\s|\d|>)|\[Shot\s|【(?:禁止项|强制声明|画风)】/iu.test(label));
+        return present.length ? '，按原文清晰显示「' + [...new Set(present)].join('」「') + '」' : '';
+    }
+
     // The editor lists subjects in dramatic order (including voices without pictures).
     // A provider receives independently ordered uploads. Never infer one index from the other.
-    function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], project, style = project?.style}) {
+    function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], segment, project, style = project?.style}) {
+        if (refs.length > 8) throw new Error('本段最多可提交 8 张参考图。');
+        const text = stripSubmissionStyle(editorPrompt);
+        const isInline = asset => asset.referenceMode === 'text' && !segment?.versions?.[asset.id];
+        const conflict = assets.some(isInline) && findInlineSubject(text,assets,isInline);
+        if (conflict) throw new Error('「' + conflict.name + '」已选不用图，只能写进 Shot，不能占用 Subject。');
         const selected = new Map(assets.map(asset => [asset.id, asset]));
         const slots = (entries, audio) => {
             const map = new Map();
             entries.forEach((entry, index) => {
                 const id = entry.asset ?? entry.assetId ?? entry.mediaId;
-                if (!selected.has(id) || map.has(id) || (audio && selected.get(id).kind !== 'character')) {
+                if (!selected.has(id) || map.has(id) || isInline(selected.get(id)) || (audio && selected.get(id).kind !== 'character')) {
                     throw new Error((audio ? '音频' : '图片') + '引用重复或与本段资产不匹配。');
                 }
                 map.set(id, index + 1);
@@ -423,11 +458,10 @@
             return map;
         };
         const pictures = slots(refs, false), voices = slots(audioRefs, true);
-        const text = editorPrompt.replace(/\r\n/g, '\n');
         const head = subjectHeader(text);
         let body = text.slice(head.length);
         if (body.trimEnd().endsWith(legacyTail)) body = body.slice(0,body.lastIndexOf(legacyTail)) + videoPromptTail;
-        const bound = new Set(), audioSubjects = new Map();
+        const bound = new Set(), numbers = new Set(), audioSubjects = new Map();
         const header = head.replace(subjectLine, (line, number, description) => {
             const binding = subjectBinding(description,assets);
             if (!binding) return line;
@@ -439,13 +473,17 @@
             }
             const asset = candidates[0];
             if (!asset) return line;
+            if (numbers.has(number)) throw new Error('Subject ' + number + ' 重复声明，请核对本段引用。');
+            numbers.add(number);
             const picture = pictures.get(asset.id), audio = voices.get(asset.id);
             if (offscreen && picture) throw new Error('「' + asset.name + '」仅为画外声音，不能绑定人物图片。');
             if (bound.has(asset.id) && (picture || audio)) throw new Error('「' + asset.name + '」在提示词中重复绑定。');
             const image = picture ? '<Picture ' + picture + '>中的' : '';
             bound.add(asset.id);
             if (asset.kind !== 'character') {
-                const detail = !picture && asset.description?.trim() ? '，' + asset.description.trim().replace(/\s+/gu,' ').replace(/。$/u,'') : '';
+                const layout = picture && asset.kind === 'scene' && pictureAppearance(asset,refs[picture-1]);
+                const detail = layout ? '。以参考图所示布局为准：' + layout.replace(/。$/u,'') :
+                    readableEvidence(asset,segment) || (!picture && asset.description?.trim() ? '，' + asset.description.trim().replace(/\s+/gu,' ').replace(/。$/u,'') : '');
                 return '<Subject ' + number + '>是' + image + asset.name + (asset.kind === 'scene' ? '场景' : '道具') + detail + '。';
             }
             const tag = '<Subject' + number + '>';
@@ -468,16 +506,14 @@
             seenVoices.add(match[1]);
             return true;
         }).join('\n');
-        if (/^<Subject\s*\d+>/mu.test(head)) {
-            for (const id of [...pictures.keys(), ...voices.keys()]) {
-                if (!bound.has(id)) throw new Error('「' + selected.get(id).name + '」未能匹配当前提示词的 Subject，请核对资产名称和本段引用。');
-            }
+        for (const id of [...pictures.keys(), ...voices.keys()]) {
+            if (!bound.has(id)) throw new Error('「' + selected.get(id).name + '」未能匹配当前提示词的 Subject，请核对资产名称和本段引用。');
         }
         body = body.replace(/^<Subject\s+(\d+)>\s+\(S\1\) says(?: in an off-screen voiceover)?:/gmu, (line, number) =>
             audioSubjects.has(number) ? '<Subject ' + number + '>这句话的声音音色参考<Audio ' + audioSubjects.get(number) + '>。\n' + line : line);
         body = body.replace(/<d>[\s\S]*?<\/d>|系统音（画外，(?:冰冷平稳的电子合成女声|低沉平稳的电子合成男声)）(?=[：:])/gu,
             source => source.startsWith('<d>') ? source : soundSource('系统', '', project).voice);
-        if (/^(?:3d|3D\s*漫剧)$/iu.test(style) && !body.includes(STYLE_3D)) {
+        if (/^(?:3d|3D\s*漫剧)$/iu.test(style)) {
             const beforeTail = body.search(/^【禁止项】/mu);
             body = beforeTail < 0 ? body + '\n\n' + STYLE_3D : body.slice(0, beforeTail) + STYLE_3D + '\n\n' + body.slice(beforeTail);
         }
@@ -486,6 +522,7 @@
 
     engine.core = {
         videoProhibitions,videoDeclaration,legacyVideoProhibitions,legacyVideoDeclaration,videoPromptTail,
+        stripSubmissionStyle,editorSubjectNumbers,
         pictureAppearance,
         soundSource,
         findInlineSubject,

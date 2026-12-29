@@ -36,20 +36,24 @@ function session(count = 1){
         const ep = () => project.episodes[0];
         const first = () => ep().segments[0];
         const request = cameraRequest('ep',true);
-        window.DramaEngine.skills = {RUNTIME_RULES:{CAMERA_PLAN:'plan',CAMERA_REVIEW:'review'}};
-        llm = async (kind,input) => {
+        window.DramaEngine.skills = {
+            normalizeGenreMode:()=> 'drama',getVideoPromptInstructions:async()=> 'offline',
+            RUNTIME_RULES:{CAMERA_PLAN:'plan',CAMERA_REVIEW:'review',
+                VIDEO_STORYBOARD_RUNTIME:'draft',REBOARD_CONTRACT:'offline'},
+        };
+        llm = async (system,input) => {
+            const payload = input && JSON.parse(input.slice(input.indexOf('{')));
+            const phase = system.split('\\n')[0];
+            const kind = phase==='draft' ? 'draft'+payload.requestedSegmentIds[0] : phase;
             calls.push(kind);
             hooks[kind]?.();
-            if(kind.startsWith('draft')) return {prompt:'已保存'+kind};
-            const payload = JSON.parse(input.slice(input.indexOf('{')));
+            if(phase==='draft') return {segments:payload.requestedSegmentIds.map(id=>({id,storyboard:{
+                characterIds:[],voiceOnlyCharacterIds:[],sceneId:'ref',propIds:[],blocking:'走廊左端是门。',
+                shots:[{action:'走廊全景，门打开。音效：门响。',visibleCharacterIds:[],dialogue:[]}],
+            }}))};
             return {segments:payload.segments.map(({id})=>kind === 'plan'
-                ? {id,plan:['镜头1']} : {id,changes:[],questions:['已核对'+id]})};
-        };
-        window.DramaEngine.videoPrompt.composeSegmentVideoPrompt = async ctx => {
-            const plan = await ctx.cameraBatch.plan(ctx);
-            const result = await ctx.llm('draft'+ctx.segment.id);
-            return {...result,cameraPending:true,cameraPlan:plan.plan,compiledRefs:ctx.references,
-                storyboard:{shots:[{action:'推镜',dialogue:[]}]}};
+                ? {id,shots:[{visible:'走廊',event:'门打开',sound:'门响'}]}
+                : {id,edits:[{shot:1,action:'门锁特写，门打开。音效：门响。'}]})};
         };
         return {
             run:()=>runFullAutoPromptsOnly('ep','测试',hooks.progress || (()=>{})),
@@ -99,13 +103,15 @@ test('暂停时保存完整首稿，继续只做待核对步骤，不重写该�
     h.hooks.draftp0=h.pause;
     assert.equal((await h.run()).length,0);
     assert.deepEqual(h.calls,['plan','draftp0']);
-    assert.equal(h.first().prompt,'已保存draftp0');
-    assert.ok(h.first().cameraReviewPending);
+    assert.match(h.first().prompt,/走廊全景，门打开。/u);
+    assert.equal(h.first().cameraReviewPending.plan.shots[0].event,'门打开');
     h.resume();
     assert.equal((await h.run()).length,0);
     assert.deepEqual(h.calls,['plan','draftp0','review']);
     assert.equal(h.first().cameraReviewPending,undefined);
-    assert.ok(h.project().questions.includes('已核对p0'));
+    assert.equal(h.first().cameraReviewStatus,'reviewed');
+    assert.match(h.first().prompt,/门锁特写，门打开。/u);
+    assert.doesNotMatch(h.first().prompt,/走廊全景/u);
 });
 
 test('在途导演核对返回完整结果后保存当前段，暂停不派发下一段，恢复不重复已审段', async()=>{
@@ -113,7 +119,8 @@ test('在途导演核对返回完整结果后保存当前段，暂停不派发�
     h.hooks.review=h.pause;
     assert.equal((await h.run()).length,0);
     assert.deepEqual(h.calls,['plan','draftp0','review']);
-    assert.deepEqual([...h.project().questions],['已核对p0']);
+    assert.equal(h.first().cameraReviewStatus,'reviewed');
+    assert.match(h.first().prompt,/门锁特写，门打开。/u);
     assert.ok(h.first().prompt && !h.first().cameraReviewPending);
     assert.ok(h.episode().segments.slice(1).every(s=>!s.prompt && !s.cameraReviewPending));
     delete h.hooks.review;
@@ -121,7 +128,7 @@ test('在途导演核对返回完整结果后保存当前段，暂停不派发�
     assert.equal((await h.run()).length,0);
     assert.equal(h.calls.filter(k=>k==='draftp0').length,1);
     assert.equal(h.calls.filter(k=>k==='review').length,9);
-    assert.equal(h.project().questions.length,9);
+    assert.equal(h.episode().segments.filter(s=>s.cameraReviewStatus==='reviewed' && s.prompt.includes('门锁特写')).length,9);
     assert.ok(h.episode().segments.every(s=>s.prompt && !s.cameraReviewPending));
 });
 

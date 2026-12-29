@@ -4392,10 +4392,12 @@ function renderRefs(segment){
     const canEdit = scriptApproved() && !busy && !(videoWorkFor(segment) || segment?.task || segment?.requestKey);
     const limit = segmentImageLimit();
     const current = !segment.prompt || segment.promptBindingVersion && !promptChanged(segment);
+    const subjects = current && segment.prompt ? savedSubjectNumbers(segment) : null;
     const unchecked = new Set(uncheckedReferenceImages(segment).map(ref=>ref.asset));
     let images = 0;
     for(const [index,binding] of bindings.entries()){
-        const {id,picture,subject,versionNumber} = binding;
+        const {id,picture,versionNumber} = binding;
+        const subject = subjects ? subjects.get(id) : binding.subject;
         const asset = project.assets.find(item=>item.id === id);
         const version = binding.mode === 'phone' ? null : refVersion(segment,asset);
         const item = node('div',null,'ref-card');
@@ -4539,7 +4541,9 @@ const {videoProhibitions,videoDeclaration,legacyVideoProhibitions,legacyVideoDec
 function videoPromptBody(prompt){
     const lines = [];
     let inFixedBlock = false, hasFixedText = false, inDialogue = false;
-    for(const line of String(prompt || '').split(/\r?\n/u)){
+    const raw = String(prompt || '');
+    const editor = cleanEngine()?.core?.stripSubmissionStyle?.(raw) ?? raw;
+    for(const line of editor.split(/\r?\n/u)){
         const text = line.trim();
         if(inDialogue || /<d>/iu.test(line)){
             inDialogue = !/<\/d>/iu.test(line);
@@ -4889,7 +4893,10 @@ async function preparePromptInputs(episode,draft,vpEng,planner,allowWithoutImage
 function saveComposedPrompt(input,composed){
     const current = input.latest();
     const {seconds,holdFinalFrame,finalFrameDescription} = input.segment;
-    const assets = Array.isArray(composed.syncedAssetIds) ? composed.syncedAssetIds : current.assets;
+    // The editor sorts Subjects by role. Keep the original binding and upload order for surviving IDs.
+    const selected = composed.syncedAssetIds;
+    const assets = Array.isArray(selected)
+        ? [...new Set([...current.assets.filter(id=>selected.includes(id)),...selected])] : current.assets;
     const sceneId = composed.syncedSceneId ?? (assets.includes(current.sceneId) ? current.sceneId : '');
     const updated = {...current,assets,sceneId,seconds,holdFinalFrame,finalFrameDescription};
     const pictures = videoReferences(updated,!input.allowWithoutImages);
@@ -6595,6 +6602,10 @@ function checkPromptPictures(prompt,refs,assetIds){
         }
     }
 }
+function savedSubjectNumbers(segment,prompt = segment.prompt){
+    const cards = project.assets.filter(asset=>segment.assets.includes(asset.id) && !usesTextReference(segment,asset));
+    return cleanEngine()?.core?.editorSubjectNumbers?.(prompt,cards);
+}
 function renderPictureCheck(segment,prompt){
     const check = $('pictureCheck');
     const refs = videoReferences(segment,false);
@@ -6610,14 +6621,16 @@ function renderPictureCheck(segment,prompt){
         } catch(error){ problem = error.message; }
     }
     const synchronized = !segment.prompt || segment.promptBindingVersion && !promptChanged(segment);
+    const subjects = synchronized && segment.prompt ? savedSubjectNumbers(segment,prompt) : null;
     const lines = refs.map((ref,index)=>{
         const asset = project.assets.find(item=>item.id === ref.asset);
         const version = asset?.versions?.findIndex(item=>item.id === ref.version) ?? -1;
-        return (synchronized ? 'S'+(index+1)+' · ' : '')+'图 '+(index+1)+' · '+ref.name+(version >= 0 ? ' · 版本 '+(version+1) : '');
+        const subject = subjects ? subjects.get(ref.asset) : synchronized && index+1;
+        return (subject ? 'S'+subject+' · ' : '')+'图 '+(index+1)+' · '+ref.name+(version >= 0 ? ' · 版本 '+(version+1) : '');
     });
     check.hidden = !lines.length && !problem;
     check.classList.toggle('changed',Boolean(problem));
-    const text = [problem || (!synchronized ? '当前参考图 · 重写后统一 Subject 与图号' : '本段提交的参考图'),...lines].join('\n');
+    const text = [problem || (!synchronized ? '当前参考图 · 重写后核对 Subject 与图号' : '本段提交的参考图'),...lines].join('\n');
     if(check.textContent !== text) check.textContent = text;
     return problem;
 }
@@ -7268,10 +7281,15 @@ function prepareSegmentVideo(segment,allowDraftSave = false,episode = null,{dire
     }
     // FL2VA sends start/end frames only. Never bind unloaded pictures or local-only voice samples.
     const uploads = isTelaFl2vaRoute(mapping) ? [] : refs;
-    const automaticHeader = /^<Subject\s*\d+>/iu.test(editorPrompt) && !/<Picture\s*\d+>/iu.test(pictureText(editorPrompt));
+    const declarations = pictureText(editorPrompt);
+    const legacyHeader = /^<Subject\s*\d+>[^\n]*对应<Picture\s*\d+>/iu.test(declarations);
+    const automaticHeader = /^<Subject\s*\d+>/iu.test(editorPrompt) && !legacyHeader;
+    if((automaticHeader || seg.promptBindingVersion && !legacyHeader) && /<\/?(?:Picture|Audio|Video)(?:\s|\d|>)/iu.test(declarations)){
+        throw new Error('Picture、Audio 和 Video 编号由实际上传的素材决定，请移除手写标记。');
+    }
     const input = automaticHeader || seg.promptBindingVersion ? editorPrompt : compileVideoPictures(editorPrompt,uploads);
     const prompt = requireCleanEngine('core').core.compileSubmissionPrompt({
-        editorPrompt:input, project,
+        editorPrompt:input, project, segment:seg,
         assets:project.assets.filter(asset=>seg.assets.includes(asset.id) && !usesTextReference(seg,asset)),
         refs:automaticHeader ? uploads : [],
     });

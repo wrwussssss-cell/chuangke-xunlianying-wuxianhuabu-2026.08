@@ -409,7 +409,7 @@ test('T-01：01 跨集整理只带本集正文、前集剧本尾部与分集计�
     assert.equal(res.adaptedVoiceovers.length, 1);
 });
 
-test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至 05，场景与物品自动剥离人物梦幻尾句', async () => {
+test('02 与 04A/B/C 定稿联动：分镜只发本段人物造型与场景，场景与物品自动剥离人物梦幻尾句', async () => {
     const engine = loadCleanEngine();
     const uid = () => randomUUID();
     const newAsset = (spec) => ({ id: uid(), versions: [], adopted: '', ...spec });
@@ -492,11 +492,11 @@ test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至
     assert.doesNotMatch(propPrompt, /梦幻/u);
     assert.match(propPrompt, /负面提示词：人物，手/u);
 
-    // 05 视频分镜透传 stageLook / baseCharacter / spatialAnchors、visualTone 默认通透明亮与同场前段站位复用
+    // xj 只传本段绑定的造型和场景，保留上段提示词。
     let seenVideoPayload = null;
     const prevPrompt = '人物站位：北侧红木大门紧闭，中央深棕皮沙发前林昭站立朝南。\n\n[Shot 1]\n林昭推开北侧大门。\n音效：木门轻响。';
     const videoRes = await engine.videoPrompt.composeSegmentVideoPrompt({
-        segment: { id: 'seg2', sceneId: sceneAsset.id, title: '进门后', seconds: 12, paceMode: 'dialogue', source: '林昭走向沙发。', dialogue: [{ speaker: '林昭（整容后）', text: '我回来了。', voiceover: true, mode: 'inner' }] },
+        segment: { id: 'seg2', assets:[derivedAsset.id,sceneAsset.id], sceneId: sceneAsset.id, title: '进门后', seconds: 12, paceMode: 'dialogue', source: '林昭走向沙发。', dialogue: [{ speaker: '林昭（整容后）', text: '我回来了。', voiceover: true, mode: 'inner' }] },
         episode: {
             title: '第1集',
             segments: [
@@ -523,9 +523,10 @@ test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至
         },
     });
     assert.match(seenVideoPayload.segments[0].prompt, /北侧红木大门紧闭/u);
-    assert.equal(seenVideoPayload.assets.find(a=>a.id===derivedAsset.id).baseCharacter, '林昭');
-    assert.match(seenVideoPayload.assets.find(a=>a.id===derivedAsset.id).stageLook, /整容变美后形态/u);
-    assert.match(seenVideoPayload.assets.find(a=>a.id===sceneAsset.id).spatialAnchors, /北侧红木大门/u);
+    assert.deepEqual(seenVideoPayload.assets.map(a=>a.id).sort(),[derivedAsset.id,sceneAsset.id].sort());
+    assert.equal(seenVideoPayload.assets.find(a=>a.id===derivedAsset.id).name,'林昭（整容后）');
+    for (const item of seenVideoPayload.assets)
+        assert.ok(!('stageLook' in item || 'spatialAnchors' in item || 'baseCharacter' in item));
     // 即使本段无 dialogue，每个人物 <Subject> 仍紧跟固定声线行（与 FISHER 对齐），且 Voice continues+\n<d> 自动修正
     assert.match(videoRes.prompt, /<Subject1>，S1 永远是说话人。S1始终使用一种固定的声音：清冷低沉。/u);
     assert.match(videoRes.prompt, /<Subject 1> \(S1\) says in an off-screen voiceover: <d>\[Chinese\]我回来了。<\/d>/u);

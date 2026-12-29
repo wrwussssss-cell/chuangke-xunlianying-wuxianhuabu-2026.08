@@ -70,19 +70,25 @@ const assets=[
 const shot=(action,visibleCharacterIds=['a','b'])=>({action,visibleCharacterIds,sceneId:'r',dialogue:[]});
 const prior=(id,visible,endState)=>({id,sceneId:'r',source:'△两人在等车。',storyboardData:{
     sceneId:'r',sceneAxis:'主机位在检票口内朝外。',shots:[shot('近景，两人等车。',visible)],endState}});
-async function run({previous=[],dialogue=[],draft,review={changes:[]},sceneId='r'}={}) {
+async function run({previous=[],dialogue=[],draft,review={edits:[]},sceneId='r'}={}) {
     const ids=['a','b',sceneId];
     const segment={id:'now',title:'进站',sceneId,assets:ids,seconds:7,dialogue,
-        source:'△阿林和孟雨同时看向前方。\n'+dialogue.map(d=>d.speaker+'：'+d.text).join('\n')};
+        source:'△阿林和孟雨同时看向前方。\n'+dialogue.map(d=>d.speaker+(d.voiceover?'（画外音）':'')+'：'+d.text).join('\n')};
     const episode={id:'ep',segments:[...previous,segment]};
     const references=ids.map((id,i)=>({...assets.find(a=>a.id===id),subject:i+1,version:'new'}));
     const project={assets,episodes:[episode]};
     const inputs=[];
     const llm=async(system,user)=>{
+        if(inputs.length===3){
+            assert.equal(system,rules.CAMERA_REVIEW);
+            assert.match(user,/edits/);
+            inputs.push({retry:true});
+            return {segments:[{id:'now',...review}]};
+        }
         const data=JSON.parse(user.slice(user.indexOf('{')));
         const writing=system!==rules.CAMERA_PLAN && system!==rules.CAMERA_REVIEW;
-        inputs.push(writing?{neighbours:data.neighbours.now,soundLines:data.requiredSoundLines.now}:data.segments[0]);
-        if (system===rules.CAMERA_PLAN) return {segments:[{id:'now',plan:['两人抬头。','两人点头。']}]};
+        inputs.push(writing?{neighbours:data.neighbours.now,soundLines:data.requiredSoundLines.now,segments:data.segments}:data.segments[0]);
+        if (system===rules.CAMERA_PLAN) return {segments:[{id:'now',shots:[{event:'两人抬头。'},{event:'两人点头。'}]}]};
         if (system===rules.CAMERA_REVIEW) return {segments:[{id:'now',...review}]};
         return {storyboard:{sceneId,characterIds:['a','b'],propIds:[],blocking:'两人在检票口等候。',
             endState:'两人已停下。',shots:[
@@ -91,49 +97,41 @@ async function run({previous=[],dialogue=[],draft,review={changes:[]},sceneId='r
             ]}};
     };
     const result=await engine.videoPrompt.composeSegmentVideoPrompt({episode,segment,references,project,llm,cameraDirection:true});
-    assert.equal(inputs.length,3);
+    assert.equal(inputs.length,dialogue.some(d=>d.voiceover)?(review.recut ? 4 : 3):1);
     return {result,inputs};
 }
 
-test('剧本画外标记贯穿三个阶段，复核收窄声源可落稿，换人或换词保留首稿',async()=>{
+test('剧本画外标记贯穿三个阶段，复核换人或换词时恢复首稿原声，采纳视觉改进',async()=>{
     const dialogue=[{speaker:'乘客甲',text:'请稍等！',voiceover:true,mode:'voiceover'}];
     const draft='中景，阿林和孟雨转头。乘客甲（声源在画面中或画外，低沉男声）：“请稍等！”音效：风声。';
     const improved='近景，阿林和孟雨抬头。乘客甲（画外，低沉男声）：“请稍等！”音效：风声。';
     const oldLabel=improved.replace('（画外，','（声源在画面中或画外，');
     for(const action of [improved,oldLabel,improved.replace('甲','乙'),improved.replace('请稍等','快走')]) {
-        const review={changes:[{shot:1,action}],handoff:{positions:'仍在检票口'}};
+        const review={edits:[{shot:1,action}],handoff:{positions:'仍在检票口'}};
         const {result,inputs}=await run({dialogue,draft,review});
         for(const row of inputs) assert.match(row.soundLines[0].voice,/乘客甲（画外，/u);
         assert.match(inputs[2].storyboard.shots[0].action,/乘客甲（画外，低沉男声）/u);
         assert.doesNotMatch(result.prompt,/乘客乙|快走|声源在画面中或画外/u);
         assert.equal(result.compiledRefs.some(x=>x.name==='乘客甲'),false);
-        if (action===improved || action===oldLabel) {
-            assert.equal(result.storyboard.shots[0].action,improved);
-            assert.equal(result.storyboard.handoff.positions,'仍在检票口');
-        } else {
-            assert.match(result.questions.join(''),/行内人声/u);
-            assert.equal(result.storyboard.handoff,undefined);
-        }
+        assert.equal(result.storyboard.shots[0].action,improved);
+        assert.equal(result.cameraReviewStatus,'reviewed');
+        assert.equal(result.storyboard.handoff,undefined);
+        assert.equal(result.prompt.split('请稍等！').length,2);
     }
 });
 
-test('重排按顺序保护行内说话人和原句，允许把未定声源明确为画外',async()=>{
-    const dialogue=[{speaker:'乘客甲',text:'请稍等！'}];
-    const draft='中景，阿林和孟雨转头。乘客甲（声源在画面中或画外，低沉男声）：“请稍等！”音效：风声。';
-    for (const changed of [false,true]) {
-        const action=draft.replace('声源在画面中或画外','画外').replace('甲',changed?'乙':'甲');
-        const review={recut:[shot(action),shot('全景，阿林和孟雨转身。音效：风声。')],endState:'两人已经转身。'};
-        const {result}=await run({dialogue,draft,review});
-        if (changed) assert.match(result.questions.join(''),/行内人声/u);
-        else {
-            assert.match(result.prompt,/乘客甲（画外，低沉男声）/u);
-            assert.equal(result.storyboard.handoff.basis,'endState');
-            assert.equal(result.storyboard.handoff.inProgress,review.endState);
-        }
-    }
+test('不使用 recut 改写整段音轨，非法复核只重试一次',async()=>{
+    const dialogue=[{speaker:'乘客甲',text:'请稍等！',voiceover:true,mode:'voiceover'}];
+    const draft='中景，阿林和孟雨转头。乘客甲（画外，低沉男声）：“请稍等！”音效：风声。';
+    const review={recut:[shot(draft.replace('甲','乙')),shot('全景，阿林和孟雨转身。音效：风声。')]};
+    const {result,inputs}=await run({dialogue,draft,review});
+    assert.equal(inputs.length,4);
+    assert.equal(result.cameraReviewStatus,'retained');
+    assert.match(result.prompt,/乘客甲（画外，低沉男声）/u);
+    assert.doesNotMatch(result.prompt,/乘客乙|阿林和孟雨转身/u);
 });
 
-test('同景仅一人离画，按其最后一次实际入镜补足历史，离场、移除、换图与废段均截断追溯',async()=>{
+test('同景仅一人离画，只送前段末镜和有效分镜，不传更早的物件或人物历史',async()=>{
     for(const kind of ['hidden','departed','archived','newPhoto','newSet']){
         const earlier=prior('earlier',['a','b'],'孟雨仍穿雨衣，持伞。');
         earlier.presence={presentPropIds:['p']};
@@ -144,22 +142,23 @@ test('同景仅一人离画，按其最后一次实际入镜补足历史，离�
         if(kind==='newPhoto' || kind==='newSet')earlier.promptPictures=[{asset:kind==='newPhoto'?'b':'r',version:'old'}];
         const {result,inputs}=await run({previous:[earlier,prev]});
         for (const {neighbours:n} of inputs) {
-            assert.equal(n.previous.endState,prev.storyboardData.endState);
-            assert.equal(n.lastSeen?.[0].endState,kind==='hidden'?earlier.storyboardData.endState:undefined);
-            assert.deepEqual(n.priorProps,['hidden','newPhoto'].includes(kind)?['车票']:undefined);
-            if(kind==='hidden')assert.deepEqual(n.lastSeen[0].characterIds,['b']);
+            assert.deepEqual(n.previous,{lastShot:prev.storyboardData.shots.at(-1).action,sourceTail:prev.source});
+            assert.equal(n.lastSeen,undefined);
+            assert.equal(n.priorProps,undefined);
+            assert.deepEqual(inputs[0].segments.map(s=>s.id),['prev','now']);
+            assert.equal(inputs[0].segments[0].storyboard.endState,undefined);
         }
         assert.doesNotMatch(result.prompt,/车票|雨衣|持伞/u);
     }
 });
 
-test('换景延续同一组人时提供上个视角，单人镜头不假定二人同框方向',async()=>{
+test('换景延续同一组人时只传前段可见名单，单人镜头不假定二人同框方向',async()=>{
     for (const shared of [false,true]) {
         const prev=prior('prev',shared?['a','b']:['a'],'两人停在检票口。');
         const {result,inputs}=await run({previous:[prev],sceneId:'s'});
         for(const {neighbours:n} of inputs) {
-            assert.equal(n.previousView?.axis,shared?prev.storyboardData.sceneAxis:undefined);
-            assert.deepEqual(n.previousView?.characterIds,shared?['a','b']:undefined);
+            assert.equal(n.previousView,undefined);
+            assert.deepEqual(inputs[0].segments[0].storyboard.shots[0].visibleCharacterIds,shared?['a','b']:['a']);
             assert.equal(n.lastSeen,undefined);
         }
         assert.doesNotMatch(result.prompt,/检票口内朝外/u);
@@ -171,9 +170,10 @@ test('声源位置说明可在画外标记之前，审核仍核对说话者与�
     const draft='中景，阿林和孟雨转头。乘客甲（画外，低沉男声）：“请稍等！”音效：风声。';
     const action='近景，阿林和孟雨抬头。乘客甲（侧后方画外，低声说话）：“请稍等！”音效：风声。';
     for(const edit of [action,action.replace('甲','乙'),action.replace('请稍等','请进')]){
-        const {result}=await run({dialogue,draft,review:{changes:[{shot:1,action:edit}],handoff:{positions:'仍在检票口'}}});
+        const {result}=await run({dialogue,draft,review:{edits:[{shot:1,action:edit}],handoff:{positions:'仍在检票口'}}});
         assert.equal(result.prompt.split('请稍等！').length,2);
-        assert.equal(result.storyboard.shots[0].action,edit===action ? action : draft);
-        assert.equal(!!result.storyboard.handoff,edit===action);
+        assert.equal(result.cameraReviewStatus,'reviewed');
+        assert.match(result.storyboard.shots[0].action,/近景，阿林和孟雨抬头/);
+        assert.doesNotMatch(result.prompt,/乘客乙|请进|侧后方画外/);
     }
 });

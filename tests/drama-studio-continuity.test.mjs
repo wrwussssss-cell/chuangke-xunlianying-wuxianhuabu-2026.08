@@ -29,6 +29,7 @@ function harness(segments,options={}){
     if(options.model){
         window.DramaEngine.skillLoader = path=>read('../drama-skills/'+path);
         runInNewContext(read('drama-engine/engine-skills.js'),{window});
+        runInNewContext(read('drama-engine/engine-script.js'),{window});
     } else {
         vp.composeSegmentVideoPrompt = vp.reviseDramaTarget = compose;
         vp.createCameraBatch = options.createCameraBatch;
@@ -294,14 +295,21 @@ function offlineCameraModel(events,review){
         const data=JSON.parse(input.slice(input.indexOf('{')));
         if(label.startsWith('规划')){
             events.push('计划'+data.segments.map(s=>s.id));
-            return {segments:data.segments.map(s=>({id:s.id,plan:['站台全景']}))};
+            assert.deepEqual(Object.keys(data),['segments']);
+            assert.match(system,/把群聊文字拍成各家同时发生的事/);
+            return {segments:data.segments.map(s=>({id:s.id,shots:[{visible:'站台',event:'列车进站',sound:'制动声'}]}))};
         }
         if(label.startsWith('核对')){
             events.push('审核'+data.segments.map(s=>s.id));
             if(review) return review(data);
-            return {segments:data.segments.map(s=>({id:s.id,changes:[{shot:1,action:'全景，列车停稳。音效：制动声。'}],questions:['核对列车位置']}))};
+            assert.deepEqual(data.scenes,{s:'站台'});
+            return {segments:data.segments.map(s=>({id:s.id,edits:[{shot:1,action:'全景，列车停稳。音效：制动声。'}]}))};
         }
         const id=data.requestedSegmentIds[0];
+        if(data.cameraPlan){
+            assert.match(system,/群聊文字按发帖人实际经历选景/);
+            assert.equal(data.cameraPlan[0].shots[0].event,'列车进站');
+        }else assert.doesNotMatch(system,/输入中的 cameraPlan 是画面与声轨的草稿/);
         events.push('编排'+id+(data.cameraPlan?'有计划':''));
         return {storyboard:{blocking:'站台左侧为列车，右侧为空地。',sceneId:'s',characterIds:[],propIds:[],
             shots:['全景，列车进站。','近景，车窗反光。','特写，车门打开。','全景，站台安静。'].map(action=>({
@@ -309,16 +317,17 @@ function offlineCameraModel(events,review){
     };
 }
 const chat={source:'△群聊文字：车到了。'};
-test('工作台与实际导演引擎联调，群聊逐段完成审核，普通段也接入同一导演流程',async()=>{
+test('工作台与实际导演引擎联调，群聊逐段完成审核，纯动作仅请求编排',async()=>{
     const events=[];
     const h=harness([part('1',chat),part('2'),part('3',chat)],{model:offlineCameraModel(events)});
     const issues=await h.runFullAutoPromptsOnly('ep','本集',()=>{});
     assert.deepEqual(Array.from(issues,i=>i.error.message),[]);
-    assert.deepEqual(events,['计划1','编排1有计划','审核1','计划2','编排2有计划','审核2','计划3','编排3有计划','审核3']);
+    assert.deepEqual(events,['计划1','编排1有计划','审核1','编排2','计划3','编排3有计划','审核3']);
     assert.match(h.seg().prompt,/列车停稳/u);
     assert.doesNotMatch(h.seg().prompt,/核对列车位置/u);
-    assert.deepEqual([...h.seg().storyboardData.checks],['核对列车位置']);
-    assert.match(h.ep().segments[1].prompt,/列车停稳/u);
+    assert.equal(h.seg().cameraReviewPending,undefined);
+    assert.match(h.ep().segments[1].prompt,/列车进站/u);
+    assert.doesNotMatch(h.ep().segments[1].prompt,/列车停稳/u);
     events.length=0;
     await h.writePrompt();
     assert.deepEqual(events,['计划1','编排1有计划','审核1']);
@@ -328,7 +337,7 @@ test('审核中暂停，已完整返回的核对落盘，重启不再重复审�
     const events=[];
     const h=harness([part('1',chat),part('2',chat)],{model:offlineCameraModel(events,data=>{
         h.pause();
-        return {segments:data.segments.map(s=>({id:s.id,changes:[],handoff:{time:"早晨"}}))};
+        return {segments:data.segments.map(s=>({id:s.id,edits:[{shot:1,action:'全景，列车停稳。音效：制动声。'}]}))};
     })});
     await h.runFullAutoPromptsOnly('ep','本集',()=>{});
     assert.deepEqual(events,['计划1','编排1有计划','审核1']);
@@ -338,13 +347,13 @@ test('审核中暂停，已完整返回的核对落盘，重启不再重复审�
     assert.ok(!initial.episodes[0].segments[1].prompt);
     for(const s of initial.episodes[0].segments.slice(0,1)){
         assert.equal(s.cameraReviewPending,undefined);
-        assert.ok(s.prompt.includes('列车进站'));
+        assert.ok(s.prompt.includes('列车停稳'));
         assert.equal(s.storyboardData,undefined);
-        assert.equal(s.cameraHandoff.handoff.time,"早晨");
+        assert.match(s.cameraHandoff.shots.at(-1).action,/站台安静/);
     }
     events.length=0;
     const k=harness([],{initial,model:offlineCameraModel(events,data=>({
-        segments:data.segments.map(s=>({id:s.id,changes:[],handoff:{time:"早晨"}})),
+        segments:data.segments.map(s=>({id:s.id,edits:[]})),
     }))});
     for(let i=0;i<2;i++){
         const issues=await k.runFullAutoPromptsOnly('ep','本集',()=>{});
@@ -379,7 +388,8 @@ test('未提交审核时暂停，恢复后先核对首稿再编排后续段，�
     assert.deepEqual(Array.from(issues,e=>e.error.message),[]);
     assert.deepEqual(events,['审核1','计划2','编排2有计划','审核2']);
     assert.match(k.seg().prompt,/列车停稳/u);
-    assert.deepEqual([...k.seg().storyboardData.checks],['核对列车位置']);
+    assert.equal(k.seg().cameraReviewPending,undefined);
+    assert.match(k.seg().storyboardData.shots[0].action,/列车停稳/u);
     assert.ok(!k.ep().segments.some(k.promptWorkPending));
 });
 

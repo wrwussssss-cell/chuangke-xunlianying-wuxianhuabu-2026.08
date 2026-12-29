@@ -48,16 +48,16 @@ test('跨镜继续同句只算一次起音，空镜期间的动作只计一次�
     assert.equal(fallback.shots[0].spokenSeconds,0.93);
 });
 
-test('断点续审以实际分镜重新计时，仅退回造成超时的重排，不重复请求或挤快台词',async()=>{
-    const line=text=>({characterId:host.id,text,voiceover:false});
+test('断点续审按 edits 落稿，估时差异不退回分镜，不重复请求或挤快台词',async()=>{
+    const line=text=>({characterId:host.id,text,voiceover:true});
     const left=line('先介绍今天到场的每一位候选人。');
     const right=line('请观众朋友依次为他们投票并等待结果。');
     const shot=(action,...dialogue)=>({action:'中景，齐悦'+action+'。音效：掌声。',visibleCharacterIds:[host.id],dialogue});
-    const source='△齐悦展示奖杯 6 秒。\n齐悦：'+left.text+right.text+'\n△齐悦鞠躬。';
+    const source='△齐悦展示奖杯 6 秒。\n齐悦（画外音）：'+left.text+right.text+'\n△齐悦鞠躬。';
     const references=[host,hall].map((asset,i)=>({...asset,subject:i+1}));
     for(const seconds of [8,12]){
         const segment={id:'s',sceneId:hall.id,seconds,source,assets:[host.id,hall.id],
-            dialogue:[{speaker:host.name,text:left.text+right.text}]};
+            dialogue:[{speaker:host.name,text:left.text+right.text,voiceover:true}]};
         const episode={id:'e',segments:[segment]};
         const project={assets:[host,hall],episodes:[episode]};
         const storyboard={characterIds:[host.id],sceneId:hall.id,blocking:'齐悦站在台上。',endState:'齐悦鞠躬。',
@@ -67,23 +67,20 @@ test('断点续审以实际分镜重新计时，仅退回造成超时的重排�
             assert.equal(system,skills.RUNTIME_RULES.CAMERA_REVIEW);
             calls++;
             const input=JSON.parse(message.slice(message.indexOf('{'))).segments[0];
-            assert.equal(input.proposal.plan.length,2);
-            assert.equal(input.shotTiming.shots.length,3);
-            assert.equal(input.shotTiming.overBudget,false);
-            return {segments:[{id:'s',recut:[shot('高举奖杯'),shot('面向观众',left),shot('放下奖杯鞠躬',right)],
-                endState:'齐悦鞠躬。'}]};
+            assert.equal(input.plan.length,2);
+            assert.equal(input.shotTiming,undefined);
+            assert.equal(input.storyboard.shots.length,3);
+            return {segments:[{id:'s',edits:[{shot:1,action:shot('高举奖杯').action}]}]};
         }};
         const batch=videoPrompt.createCameraBatch(ctx);
-        assert.ok(batch.resume(ctx,{id:'s',plan:['展示','发言'],beatSeconds:[3,5]},
+        assert.ok(batch.resume(ctx,{id:'s',shots:[{event:'展示'},{event:'发言'}]},
             {compiledRefs:references,storyboard,cameraPending:true},v=>{saved=v;}));
         await batch.flush();
         assert.equal(calls,1);
         assert.equal(saved.cameraPending,false);
         assert.equal(saved.storyboard.shots.flatMap(s=>s.dialogue).map(d=>d.text).join(''),left.text+right.text);
-        if(seconds===8) {
-            assert.match(saved.questions.join(''),/重排后逐镜表演估时/);
-            assert.match(saved.storyboard.shots[0].action,/展示奖杯/);
-        } else assert.match(saved.storyboard.shots[0].action,/高举奖杯/);
+        assert.equal(saved.cameraReviewStatus,'reviewed');
+        assert.match(saved.storyboard.shots[0].action,/高举奖杯/);
     }
 });
 

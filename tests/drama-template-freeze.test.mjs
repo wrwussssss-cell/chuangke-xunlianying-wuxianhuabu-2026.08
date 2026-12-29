@@ -1,6 +1,6 @@
 // 提交前先跑 node --test tests/drama-template-freeze.test.mjs
 // AIFISHER_309_DIR 可指向明文目录做额外的逐字节复核。没有原档的机器使用同一组冻结摘要。
-// 第 4 项默认拦截。第 3 步的待核项按入口和字段逐项列示。
+// 第 4 项覆盖全部入口，包括规划、编排和恢复复核。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -293,8 +293,10 @@ const userKeys = {
     正式拆段: 'title lines estimate shotList assets',
     绑定: 'operation episodeId episodeScript segments assets',
     重新识别: 'episodeTitle style existingAssets otherEpisodes segments missingSceneSegments',
-    镜头规划: '',
-    视频编排: 'sourceScript ratio assets episodes segments reservedIds requestedSegmentIds requiredDialogue requiredSoundLines neighbours scenePhotoLayouts holdFinalFrame',
+    // 3.0.9 Zbe / xj + yWe / eCe. Only xj has a document envelope.
+    镜头规划: 'segments',
+    视频编排: 'characterLooksBySegment sceneLayoutsBySegment appearanceInstruction reconsiderLiveSpeakers precedingSceneText messageSequences sourceScript ratio assets episodes segments reservedIds requestedSegmentIds plannedBeats requiredDialogue neighbours scriptEdited requiredSoundLines cameraPlan',
+    镜头复核: 'scenes segments',
     生图词: 'title ratio target others episodes characterNotes',
 };
 const contractKeys = new Set((
@@ -314,19 +316,25 @@ const originalKeys = {
     CAMERA_REVIEW: ['edits','shot'],
     REBOARD_CONTRACT: ['line'],
 };
-const pendingStage3 = {
-    视频编排: ['performance','pictureAssetIds','direction'],
-    镜头规划: ['segments','episodeScript'],
-};
+const STRICT_FIELDS = true;
+const cameraRow = 'id sourceText duration instruction referencePrompt scenePhotoLayouts precedingSceneText dialogue soundLines messages';
 
-test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
+test('4 / 自造字段、未登记的契约键和旧硬编码名单', async t => {
+    assert.equal(STRICT_FIELDS, true, '字段守卫必须全量强拦截');
     const hits = new Map();
-    const pending = new Map();
-    function flag(key, where, target = hits) {
-        if (!target.has(key)) target.set(key, new Set());
-        target.get(key).add(where);
+    function flag(key, where) {
+        if (!hits.has(key)) hits.set(key, new Set());
+        hits.get(key).add(where);
     }
-    for (const { name, system, user } of calls) {
+    // 从恢复入口截获真实复核 POST，沿用离线样本，网络仍在 fetch 前截断。
+    const review = await capture('镜头复核', async (e, c) => {
+        const batch = e.videoPrompt.createCameraBatch(c);
+        const plan = {id:c.segment.id,shots:[{visible:['林青'],event:'关窗',sound:'心声'}]};
+        const storyboard = {characterIds:['c'],sceneId:'s',shots:[{action:'林青关上窗户。',dialogue:[]}]};
+        assert.ok(batch.resume(c,plan,{storyboard,compiledRefs:[]},()=>{}));
+        await batch.flush();
+    });
+    for (const { name, system, user } of [...calls, review]) {
         for (const field of system.match(forbidden) || []) flag(field, name + '.system');
         const payload = JSON.parse(user.slice(user.indexOf('{')));
         function walk(value) {
@@ -341,7 +349,18 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
         const allowed = userKeys[stage].split(' ');
         for (const key of Object.keys(payload)) {
             if (!allowed.includes(key) && !fields.includes(key))
-                flag('user 顶层 ' + key, name, pendingStage3[stage]?.includes(key) ? pending : hits);
+                flag('user 顶层 ' + key, name);
+        }
+        if (stage === '镜头规划' || stage === '镜头复核') {
+            assert.deepEqual(Object.keys(payload).sort(), allowed.sort(), name);
+            const keys = (cameraRow + (stage === '镜头复核' ? ' originalSourceText characters plan storyboard' : '')).split(' ');
+            assert.ok(payload.segments.length);
+            for (const row of payload.segments) for (const key of Object.keys(row))
+                if (!keys.includes(key)) flag('segments[].' + key, name);
+        }
+        if (stage === '视频编排') {
+            for (const key of allowed.filter(k=>!['cameraPlan','scriptEdited','reconsiderLiveSpeakers','messageSequences'].includes(k)))
+                if (!Object.hasOwn(payload,key)) flag('缺少 ' + key,name);
         }
         if (stage === '提取') assert.ok(Array.isArray(payload.requiredCast), name + ' 缺少原版人物线索');
         if (stage === '绑定' || stage === '正式拆段') {
@@ -369,11 +388,6 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
             for (const match of line.matchAll(forbidden)) {
                 const key = match[0];
                 const before = line.slice(0, match.index), after = line.slice(match.index + key.length);
-                if (file === 'engine-video-prompt.js' && key === 'movementEvidence' &&
-                    /^\s*isScript && 'sourceScript .*。movementEvidence 如有摘录，/.test(line)) {
-                    flag(key, where, pending);
-                    continue;
-                }
                 // 定向改写保留的旧 blocking 动作定位记录。若进入模型请求，前面的递归核对仍会拦截。
                 if (file === 'drama-studio.js' && key === 'evidence' &&
                     /(?:route\.push\(\{scene,evidence,action,from\}\)|return route\.sort\(.*\{scene,evidence,action\})/.test(line)) continue;
@@ -396,7 +410,6 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
         });
     }
     const list = map => Array.from(map, ([key, locations]) => key + ' → ' + [...locations].join('、'));
-    t.diagnostic('第 2 步强拦截，7 个字段 / 5 组旧名单及特判，偏差 ' + hits.size + ' 组。第 3 步待核 ' + pending.size + ' 组');
-    report(t, list(pending), true);
+    t.diagnostic('STRICT_FIELDS = ' + STRICT_FIELDS + '，全量强拦截，红灯 ' + hits.size + '，未核警告 0');
     report(t, list(hits));
 });
