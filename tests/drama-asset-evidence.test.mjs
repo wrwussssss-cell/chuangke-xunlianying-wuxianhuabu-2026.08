@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 function setup(){
     const env=vm.createContext({});
-    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-cast-continuity','engine-video-prompt']) {
+    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-asset-prompt','engine-cast-continuity','engine-video-prompt']) {
         vm.runInContext(readFileSync(new URL('../static/js/drama-engine/'+name+'.js',import.meta.url),'utf8'),env);
     }
     env.DramaEngine.skills.getPlanInstructions=async()=>'';
@@ -28,20 +28,19 @@ async function scenes(existing,source=block,assets=[]) {
     return {cards:result.assets.filter(a=>a.kind==='scene'),matched};
 }
 
-test('首轮按已有场景目录和真实动作认领场头，重发目录不多建卡',async()=>{
+test('返还同名旧卡时直接复用，异名不按场头猜合并，空名按 FIt 拒绝',async()=>{
     const first=[actor,scene,{...platform,id:'platform'}];
-    const {cards,matched}=await scenes(first,block,[...first,{kind:'scene',name:''},{kind:'scene',name:alias}]);
-    assert.equal(cards.length,2);
-    assert.equal(matched[0].name,platform.name);
-    assert.deepEqual([...matched[0].aliases],[alias]);
-    assert.equal(matched[0].intExt,'外');
-    assert.equal(matched[0].assetId,undefined);
+    await assert.rejects(scenes(first,block,[{kind:'scene',name:''}]),/资产定义不能为空/);
+    const {cards}=await scenes(first,block,[...first,{kind:'scene',name:alias}]);
+    assert.equal(cards.length,3);
+    assert.deepEqual(Array.from(cards,a=>a.name),[scene.name,platform.name,alias]);
+    assert.equal(cards[1].id,'platform');
+    assert.equal(cards[1].aliases,undefined);
+    assert.equal(cards[2].intExt,undefined);
     const old={...platform,id:'existing',prompt:'旧提示词',adopted:'v1',versions:[{id:'v1',url:'old'}]};
-    const saved=await scenes([old]);
+    const saved=await scenes([old],block,[platform]);
     assert.equal(saved.cards.length,1);
-    assert.equal(saved.matched[0].id,'existing');
-    assert.equal(saved.matched[0].prompt,old.prompt);
-    assert.equal(saved.matched[0].adopted,'v1');
+    assert.deepEqual(saved.cards[0],old);
     assert.equal(old.aliases,undefined);
 });
 
@@ -62,13 +61,11 @@ test('跨时段、内外景、回忆、多候选或缺少同场动作时不认�
     }
 });
 
-test('同名同光照的内外景分别保留，不能靠先出现的同名场头遮住另一侧',async()=>{
+test('旧卡保留已有内外景，新增场景仅按合同字段保存',async()=>{
     const source=block+'\n2-4、海堤平台 清晨 内\n△工作人员向他致意。';
     const {matched}=await scenes([scene,{...platform,id:'platform',intExt:'外',aliases:[alias]}],source,[{name:alias,intExt:'内',kind:'scene'}]);
-    assert.equal(matched[0]?.name,platform.name);
-    assert.equal(matched[0]?.intExt,'外');
-    assert.equal(matched[1]?.name,alias);
-    assert.equal(matched[1]?.intExt,'内');
+    assert.deepEqual(Array.from(matched,m=>m?.name),[alias,alias]);
+    assert.ok(matched.every(m=>m.intExt===undefined));
 });
 
 const note='周良的「橘色防护服」没有专用造型，是否需要新建？';

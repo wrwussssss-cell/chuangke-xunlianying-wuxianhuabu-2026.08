@@ -25,7 +25,7 @@ test('两拍已绑定同场时按原文估时合段，接近 15 秒可合，超�
     const lines=['△齐悦走到演示台。',dialogue,'△齐悦挥手向台下致意。',dialogue];
     const merged=pack(lines);
     assert.deepEqual(merged.map(s=>[s.start,s.end,s.duration]),[[0,2,15]]);
-    assert.equal(merged[0].seconds.toFixed(2),'14.58');
+    assert.equal(plan.segmentSeconds(parse(lines.join('\n'))).toFixed(2),'14.58');
     const cut=pack(lines.map(line=>line===dialogue ? line.replace('。','继续说。') : line));
     assert.deepEqual(cut.map(s=>[s.start,s.end]),[[0,1],[1,2]]);
     assert.match(cut[1].reason,/原文估时超过 15 秒/);
@@ -84,7 +84,7 @@ test('断点续审按 edits 落稿，估时差异不退回分镜，不重复请�
     }
 });
 
-test('镜头起止码按区间差计时，秒数与旁边的静默表演分开，保留实际停顿',()=>{
+test('镜头区间差用于镜头诊断，原剧本静默按 3.0.9 整行秒数保留',()=>{
     const shot=(action,text='')=>({action,dialogue:text?[{text}]:[]});
     const line='欢迎大家';
     const lines=parse('齐悦：'+line+'。');
@@ -98,5 +98,5 @@ test('镜头起止码按区间差计时，秒数与旁边的静默表演分开�
     assert.equal(plan.shotTiming(lines,[shot('近景 2 秒，观众无声点头。',line)],2).requiredSeconds,2);
     assert.equal(plan.shotTiming(lines,[shot('近景 1—3秒，停顿1.5秒后开口。',line)],2).requiredSeconds,2.43);
     assert.equal(plan.shotTiming(lines,[shot('1秒的静默。',line)],1).overBudget,true);
-    assert.equal(plan.shotTiming(parse('△黑场 8.5—10秒。'),[shot('黑场。')],2).requiredSeconds,1.5);
+    assert.equal(plan.shotTiming(parse('△黑场 8.5—10秒。'),[shot('黑场。')],2).requiredSeconds,10);
 });

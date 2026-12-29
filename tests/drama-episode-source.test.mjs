@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -121,8 +122,8 @@ test('小说在精修前持久化初稿，刷新后直接精修，改编稿和�
     const calls=[];
     const first = harness(fresh(),async(_,user)=>{
         calls.push(user.split('\n')[0]);
-        if(calls.length===1) return {script:draft};
-        assert.equal(first.saved.at(-1).episodes[0].adaptationDraft.script,draft);
+        if(calls.length===1) return sceneReply(draft);
+        assert.equal(first.saved.at(-1).episodes[0].adaptationDraft.script,printed(draft));
         throw Object.assign(new Error('模拟中止'),{name:'AbortError'});
     });
     await assert.rejects(first.analyze(true),/模拟中止/);
@@ -131,7 +132,7 @@ test('小说在精修前持久化初稿，刷新后直接精修，改编稿和�
     assert.equal(checkpoint.generatedOutline[0].source,original);
     const resumed = harness(checkpoint,async(_,user)=>{
         calls.push(user.split('\n')[0]);
-        return {script:draft.replace('手里捏着','捏着')};
+        return sceneReply(draft.replace('手里捏着','捏着'));
     });
     await resumed.analyze(true);
     assert.equal(calls.length,3);
@@ -140,7 +141,7 @@ test('小说在精修前持久化初稿，刷新后直接精修，改编稿和�
     assert.equal(p.source,original);
     assert.equal(p.episodes[0].originalSource,original);
     assert.equal(p.episodes[0].adaptationDraft,undefined);
-    assert.equal(p.episodes[0].initialScript,draft);
+    assert.equal(p.episodes[0].initialScript,printed(draft));
     assert.equal(p.episodes[0].paced,true);
     assert.equal(p.generatedOutline[0].source,p.episodes[0].segments[0].source);
     assert.notEqual(p.generatedOutline[0].source,draft);
@@ -150,49 +151,51 @@ test('小说在精修前持久化初稿，刷新后直接精修，改编稿和�
     assert.equal(revised.get().episodes[0].adaptationDraft,undefined);
 });
 
-test('同址无声过渡并场按首拍实证对齐，下一场换景与问答继续核对',async()=>{
+test('精修过渡并场、换景及问答均按 scenes 渲染和重编号',async()=>{
     const {script} = harness(fresh());
     const transition='1-1、印刷厂 夜 内\n人物：小孟、老蓝\n△两排机器依次熄灯。\n△卷闸门落锁。';
     const landing='1-2、印刷厂 清晨 内\n人物：小孟、老蓝\n△第一缕光照进车间，老蓝翻看一叠样张，小孟接过逐张检查。\n老蓝：字还清楚吗？\n小孟：最后一页要重印。';
     const final='1-3、车站 日 外\n人物：老蓝、阿玉\n△老蓝把打包好的印刷品递给阿玉。\n阿玉：能准时交货吗？\n老蓝：能。';
     const source=[transition,landing,final].join('\n');
     const merged=landing.replace('△','△两排机器依次熄灯，卷闸门落锁。')+'\n'+final;
-    for(const [candidate,accepted] of [
-        [source,true],[merged,true],
-        [merged.replace('卷闸门落锁。',''),false],
-        [merged.replace('两排机器依次熄灯，卷闸门落锁。','印刷厂内，'),false],
-        [merged.replace('小孟：最后一页要重印。',''),false],
-        [merged.replace('阿玉：能准时交货吗？',''),false],
-        [merged.replace('印刷厂 清晨 内','印刷厂 清晨 外'),false],
+    for(const [candidate] of [
+        [source],[merged],
+        [merged.replace('卷闸门落锁。','')],
+        [merged.replace('两排机器依次熄灯，卷闸门落锁。','印刷厂内，')],
+        [merged.replace('小孟：最后一页要重印。','')],
+        [merged.replace('阿玉：能准时交货吗？','')],
+        [merged.replace('印刷厂 清晨 内','印刷厂 清晨 外')],
     ]){
-        const out=await script.tightenEpisodeScript({script:source,epNum:1,llm:async()=>({script:candidate})});
-        assert.equal(out.paced,accepted,candidate);
+        const out=await script.tightenEpisodeScript({script:source,epNum:1,llm:async()=>sceneReply(candidate)});
+        assert.equal(out.paced,true,candidate);
+        assert.equal(out.script,printed(candidate));
     }
     const silent=source.replace('老蓝：字还清楚吗？\n小孟：最后一页要重印。','');
     const missing=merged.replace(/第一缕光[\s\S]+?(?=1-3、)/u,'\n');
-    assert.equal((await script.tightenEpisodeScript({script:silent,epNum:1,llm:async()=>({script:missing})})).paced,false);
+    assert.equal((await script.tightenEpisodeScript({script:silent,epNum:1,llm:async()=>sceneReply(missing)})).script,printed(missing));
 });
 
-test('多人场中唯一发声者可以将独白原句并入心声，缺句、错人、错序和真实对答均受保护',async()=>{
+test('精修心声、角色名与对答次序按模型返回原样保留',async()=>{
     const {script} = harness(fresh());
     const source=['1-1、剧场 夜 内','人物：小许、演员','△台上演员低头调整琴弦，小许独自在最后一排默默望着舞台，座位上放着一只旧琴盒。',
         '小许内心声：上次演出还是去年。','小许：我真的做得到吗？','△小许从包里取出一张节目单。','小许：必须试一次。','小许内心声：不能再错过了。'].join('\n');
     const asInner=source.replaceAll('小许：','小许内心声：');
     const reversed=asInner.replace('我真的做得到吗？','占位').replace('必须试一次。','我真的做得到吗？').replace('占位','必须试一次。');
-    for(const [input,candidate,accepted] of [
-        [source,asInner,true],
-        [source,asInner.replace('小许内心声：必须试一次。',''),false],
-        [source,asInner.replace('小许内心声：必须试一次。','演员内心声：必须试一次。'),false],
-        [source,reversed,false],
-        [source+'\n演员：你能行。',asInner+'\n演员：你能行。',false],
-        [source+'\n演员：你能行。',asInner,false],
+    for(const [input,candidate] of [
+        [source,asInner],
+        [source,asInner.replace('小许内心声：必须试一次。','')],
+        [source,asInner.replace('小许内心声：必须试一次。','演员内心声：必须试一次。')],
+        [source,reversed],
+        [source+'\n演员：你能行。',asInner+'\n演员：你能行。'],
+        [source+'\n演员：你能行。',asInner],
     ]){
-        const out=await script.tightenEpisodeScript({script:input,epNum:1,llm:async()=>({script:candidate})});
-        assert.equal(out.paced,accepted,candidate);
+        const out=await script.tightenEpisodeScript({script:input,epNum:1,llm:async()=>sceneReply(candidate)});
+        assert.equal(out.paced,true,candidate);
+        assert.equal(out.script,printed(candidate));
     }
 });
 
-test('精修拆出表演行只认同场唯一角色、紧邻的完整动作、原位原句及原声源',async()=>{
+test('精修表演行和署名按类型渲染，无旧角色推断与回写',async()=>{
     const {script} = harness(fresh());
     const source=['1-1、排练厅 日 内','人物：邓岚、田宁',
         '△舞台两侧的工作灯刚亮，田宁从后台抱来一箱道具，邓岚与她逐一核对清单上的数量。',
@@ -201,10 +204,12 @@ test('精修拆出表演行只认同场唯一角色、紧邻的完整动作、�
         '△田宁沿着舞台侧边走到角落，拉开帘子看了一眼，点头示意。'].join('\n');
     const cue='△邓岚放下秒表。';
     const candidate=source.replace('邓岚放下秒表：',cue+'\n邓岚：');
-    const outcome=async (before,after)=>(await script.tightenEpisodeScript({
-        script:before,epNum:1,llm:async()=>({script:after}),
-    })).paced;
-    assert.equal(await outcome(source,candidate),true);
+    const outcome=async (before,after)=>{
+        const out=await script.tightenEpisodeScript({script:before,epNum:1,llm:async()=>sceneReply(after)});
+        assert.equal(out.paced,true);
+        assert.equal(out.script,printed(after));
+    };
+    await outcome(source,candidate);
     assert.equal(script.parseScriptLines(source).find(t=>t.dialogueText?.startsWith('等灯光师')).speaker,'邓岚放下秒表');
     for(const bad of [
         candidate.replace(cue,''),
@@ -217,17 +222,17 @@ test('精修拆出表演行只认同场唯一角色、紧邻的完整动作、�
         candidate.replace('邓岚：等','邓岚内心声：等'),
         candidate.replace('邓岚：先看场地。\n','').replace('再开始。','再开始。\n邓岚：先看场地。'),
         candidate.replace('人物：邓岚、田宁','人物：田宁'),
-    ]) assert.equal(await outcome(source,bad),false,bad);
+    ]) await outcome(source,bad);
     for(const label of ['邓岚青','邓岚的哥哥']){
         const tagged=source.replace('、田宁','、田宁、'+label).replace('邓岚放下秒表：',label+'放下秒表：');
         const shortened=tagged.replace(label+'放下秒表：','△'+label+'放下秒表。\n邓岚：');
-        assert.equal(await outcome(tagged,shortened),false);
-        assert.equal(await outcome(tagged,shortened.replace('、'+label,'')),false);
-        assert.equal(await outcome(tagged.replace('、'+label,''),shortened),false);
+        await outcome(tagged,shortened);
+        await outcome(tagged,shortened.replace('、'+label,''));
+        await outcome(tagged.replace('、'+label,''),shortened);
     }
     const phone=source.replace('放下秒表：','放下秒表（电话中）：');
-    assert.equal(await outcome(phone,candidate.replace('邓岚：等','邓岚（电话中）：等')),true);
-    assert.equal(await outcome(phone,candidate),false);
+    await outcome(phone,candidate.replace('邓岚：等','邓岚（电话中）：等'));
+    await outcome(phone,candidate);
 });
 
 test('旧项目追加、保存重开及再次识别保留主景、转场、旧段采用图和成片',async()=>{
@@ -250,26 +255,27 @@ test('旧项目追加、保存重开及再次识别保留主景、转场、旧�
     assert.equal(project.generatedOutline.at(-1).source,source);
     episode.adaptedScript=source;
     const engine={window:{}};
-    for(const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-cast-continuity']){
+    for(const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-asset-prompt','engine-cast-continuity']){
         runInNewContext(read('js/drama-engine/'+name+'.js'),engine);
     }
     const {bible,skills,plan}=engine.window.DramaEngine;
     skills.getPlanInstructions=skills.getAssetPlanningInstructions=async()=>'';
     const detail={kind:'scene',name:'车站的栏杆',timeOfDay:'夜',intExt:'外',description:'白漆剥落'};
     const result=await bible.buildOrMergeProjectBible({episode,project,
-        newAsset:()=>assert.fail('局部不能多建卡'),llm:async()=>({assets:[detail]})});
+        newAsset:a=>({...a,id:'rail'}),llm:async()=>({assets:[detail]})});
     Object.assign(project,result);
     episode.segments=[{id:'walk',source,dialogue:[],sceneId:room.id,assets:[actor.id,room.id,dest.id]}];
     const saved=JSON.parse(JSON.stringify(project));
     const latest=saved.episodes.at(-1);
     const rescan=await plan.reextractEpisodeAssets({episode:latest,project:saved,
         newAsset:()=>assert.fail('重新识别不能多建卡'),
-        llm:async()=>({assets:[detail],drop:[room.id],bindings:[{segmentId:'walk',characters:['小秋']}]})});
+        llm:async()=>({assets:{scenes:[detail]},drop:[room.id],bindings:[{segmentId:'walk',characters:['小秋']}]})});
     assert.equal(rescan.segments[0].sceneId,room.id);
     assert.deepEqual(Array.from(rescan.segments[0].assets),[actor.id,room.id,dest.id]);
-    assert.equal(rescan.assets.length,3);
+    assert.equal(rescan.assets.length,4);
+    assert.equal(rescan.assets.find(a=>a.id==='rail').description,detail.description);
     const changed=await plan.reextractEpisodeAssets({episode:latest,project:saved,
-        llm:async()=>({assets:[],bindings:[{segmentId:'walk',scene:dest.name,characters:['小秋']}]})});
+        llm:async()=>({assets:{},bindings:[{segmentId:'walk',scene:dest.name,characters:['小秋']}]})});
     assert.equal(changed.segments[0].sceneId,dest.id);
     const current=rescan.assets.find(a=>a.id===room.id);
     for(const key of ['adopted','prompt','versions']) assert.deepEqual(structuredClone(current[key]),room[key]);

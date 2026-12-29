@@ -123,11 +123,11 @@ test('仅画外音进预案，复核 originalSourceText 取已采用的段落原
     assert.ok(segments[0].source.startsWith('△'));
 });
 
-test('明确事件顺序只影响拍摄输入，同句重复、叙述跨场、含角色内心声时保持已采用稿',()=>{
-    const {performanceOrder}=world.DramaEngine.script;
+test('3.0.9 表演行沿用已确认剧本，原文顺序不同、同句重复、内心声均不倒排',()=>{
+    const performanceOrder=text=>world.DramaEngine.script.performanceLines(text).join('\n');
     const source='△船长解开系在岸上的缆绳。\n船长：启航！';
     const original='“启航！”船长解开系在岸上的缆绳。';
-    assert.equal(performanceOrder(source,original),'船长：启航！\n△船长解开系在岸上的缆绳。');
+    assert.equal(performanceOrder(source,original),source);
     for(const text of [original+'“启航！”',original.replace('船长','“等等！”船长'),'']){
         assert.equal(performanceOrder(source,text),source);
     }

@@ -1,3 +1,4 @@
+import {sandbox} from './drama-system-capture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -38,7 +39,7 @@ function extractHelpers() {
             setStyle(s){ project.style = s; },
         });
     `;
-    return vm.runInNewContext(snippet);
+    return vm.runInNewContext(snippet,{requireCleanEngine:()=>sandbox().engine});
 }
 
 test('3-way ComfyUI asset routing matches scene/prop (both styles), 3D character, and live-action character', () => {
@@ -70,7 +71,7 @@ test('3-way ComfyUI asset routing matches scene/prop (both styles), 3D character
     assert.equal(h.isTurnaroundSingleStageWorkflow(charLive), true);
 });
 
-test('adaptCharacterPromptForComfyTurnaround converts 16:9 multi-view prompt into clean single-character portrait prompt', () => {
+test('F-07 仅在真人 ComfyUI 加一次尾词，3D 原样交给工作流', () => {
     const h = extractHelpers();
     const multiViewPrompt = [
         '制作画风：真人写实，使用真实人物、环境和摄影光影。',
@@ -83,15 +84,19 @@ test('adaptCharacterPromptForComfyTurnaround converts 16:9 multi-view prompt int
     ].join('\n\n');
 
     const adapted = h.adaptCharacterPromptForComfyTurnaround(multiViewPrompt, { kind: 'character', name: '林昭', gender: '女性' }, '真人写实');
-    assert.match(adapted, /林昭是一位28岁中国女性建筑设计师/);
-    assert.match(adapted, /杏眼/);
-    assert.match(adapted, /单人正面站立全身定妆照/);
-    assert.match(adapted, /光影层次感，电影质感，艺术氛围，高级的氛围感，梦幻，$/);
-    assert.doesNotMatch(adapted, /制作画风：/);
-    assert.doesNotMatch(adapted, /出图主体：/);
-    assert.doesNotMatch(adapted, /定妆构图：/);
-    assert.doesNotMatch(adapted, /左半幅/);
-    assert.doesNotMatch(adapted, /正背面全身/);
+    const tail=sandbox().engine.assetPrompt.CHAR_LORA_TAIL;
+    assert.equal(adapted,multiViewPrompt.slice(0,-1)+'，'+tail);
+    assert.equal(h.adaptCharacterPromptForComfyTurnaround(adapted,{kind:'character'},'真人写实'),adapted);
+    const sheet=multiViewPrompt+'\n\n负面提示词：文字、水印';
+    h.setStyle('3D 漫剧');
+    const a={kind:'character'};
+    assert.equal(h.adaptCharacterPromptForComfyTurnaround(sheet,a,'3D 漫剧'),sheet);
+    for(const providerKind of ['gpt-image','comfyui']){
+        assert.equal(h.splitPropNegativePrompt(sheet,a,{providerKind}).prompt,sheet);
+    }
+    const split=h.splitPropNegativePrompt(sheet,a,{providerKind:'comfyui',bind:{negative:'2'}});
+    assert.equal(split.prompt,multiViewPrompt);
+    assert.equal(split.negativePrompt,'文字、水印');
 });
 
 test('splitPropNegativePrompt never outputs negative prompt for characters, and protects requested visible text on props', () => {

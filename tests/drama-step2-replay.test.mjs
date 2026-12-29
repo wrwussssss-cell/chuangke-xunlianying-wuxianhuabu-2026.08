@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import {projection} from './helpers/exit-plan.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const read = file => fs.readFileSync(file, 'utf8').replace(/^\uFEFF/u, '');
@@ -219,7 +220,7 @@ test('被攻略 · 修订 551 前八集导出，逐集重载后检查 50 段的 
     assert.equal(data.otherEpisodes.length, 7);
 });
 
-test('1656 批次 · 19 个原始提案全部先送绑定，旧 18 条绑定仅按其原请求独立回放', async t => {
+test('1656 批次 · 19 个原始提案按原版估时得到 23 拍后送绑定，旧 18 条绑定仅按其原请求独立回放', async t => {
     requireArchive(beats, 'DRAMA_BEATS_REPLAY_DIR', ['资产.json', '请求005.json', '请求006.json', '返回005.txt', '返回006.txt']);
     const archive = file => JSON.parse(read(path.join(beats, file)));
     const request = file => {
@@ -237,7 +238,7 @@ test('1656 批次 · 19 个原始提案全部先送绑定，旧 18 条绑定仅�
     assert.deepEqual(historical.segments.map(s => s.sourceText),
         [...slices.slice(0, 6), slices.slice(6, 8).join('\n\n'), ...slices.slice(8)]);
 
-    // 19 拍与历史的 18 条绑定不相配，在新绑定请求到达时立即停止，不改编号或补造回包。
+    // 重切的 23 拍与历史的 18 条绑定不相配，在新绑定请求到达时立即停止，不改编号或补造回包。
     const stopped = Object.assign(new Error('已截获绑定请求'), {name: 'AbortError'});
     let serial = 0, first, binding;
     await assert.rejects(plan.planEpisodeAndAssets({
@@ -257,40 +258,58 @@ test('1656 批次 · 19 个原始提案全部先送绑定，旧 18 条绑定仅�
     assert.deepEqual(catalog(first), catalog(original));
     assert.equal(binding.operation, 'bind-segment-assets');
     assert.equal(binding.episodeScript, historical.episodeScript);
-    assert.deepEqual(binding.segments.map(s => s.sourceText), slices);
-    assert.equal(new Set(binding.segments.map(s => s.id)).size, 19);
-    t.diagnostic('原文 101 行、25 项资产。旧请求提前合并第 7、8 拍为 1 条，新请求保留全部 19 拍，未派发');
+    const ref=projection(read(process.env.AIFISHER_309_SERVER ||
+        'F:/AIFISHER最新安装包/AIFISHER/versions/3.0.9/app/server/index.js'));
+    const ep={id:episode.id,title:episode.title,script:episode.adaptedScript};
+    let n=0;
+    ref.UC=()=>String(++n);
+    const projected=ref.pj({episodes:[ep],assets:original.assets,segments:[]},
+        {operation:'segments',episodeId:ep.id},read(path.join(beats,'返回005.txt')),{divisionBeats:new Map()});
+    assert.deepEqual(binding.segments.map(s=>s.sourceText),Array.from(projected.segments,s=>s.sourceText));
+    assert.equal(new Set(binding.segments.map(s=>s.id)).size,23);
+    t.diagnostic('原文 101 行、25 项资产。19 个原始提案经 3.0.9 计时切出 23 拍，旧请求含 18 拍，新请求未派发');
 
-    // 只把旧请求给出的必需说话人 ID 还原为引擎入参，不推断台词或额外角色。
+    // 仅按历史的 18 拍输入原版 SCe 和 bCe。按当前署名补回必需说话人时，
+    // 第 3 拍超过 6 项。逐字验证同一拒绝，不能把旧版结果冒充新出口。
+    const prior={episodes:[ep],assets:historical.assets,segments:historical.segments.map(s=>({
+        ...s,episodeId:ep.id,assetIds:s.candidateAssetIds,
+    }))};
+    const expected=JSON.parse(ref.SCe(prior,ep.id)[1].content);
     const segments = historical.segments.map(s => ({
         id: s.id, title: s.title, source: s.sourceText, assets: s.candidateAssetIds,
         dialogue: s.requiredCharacterIds.map(characterId => ({characterId})),
     }));
     const response = archive('返回006.txt');
-    let calls = 0;
-    const result = await plan.bindEpisodeSegmentsPass({
+    const before=copy(segments);
+    let message;
+    assert.throws(()=>ref.bCe(prior,ep.id,response),error=>{
+        message=error.message;
+        return error.code==='DRAMA_STUDIO_PLAN_INVALID' && /7 个引用/.test(message);
+    });
+    let calls=0;
+    await assert.rejects(plan.bindEpisodeSegmentsPass({
         episode, project, assets: project.assets, segments, requireBindings: true,
         llm: async (system, user) => {
-            assert.equal(++calls, 1);
+            if (calls++) {
+                assert.ok(user.includes(message),'返修须携带原版拒绝原因');
+                return structuredClone(response);
+            }
             const data = input(system, user);
-            assert.deepEqual(data.segments, historical.segments);
-            assert.deepEqual(catalog(data), catalog(historical));
+            assert.deepEqual(data.segments,expected.segments);
+            assert.deepEqual(catalog(data),catalog(historical));
             return structuredClone(response);
         },
+    }),{message});
+    assert.equal(calls,2);
+    assert.deepEqual(segments,before);
+    assert.throws(()=>plan.applyStudioSegmentBindings(response,segments,project.assets),{message});
+    const changed=response.bindings.filter(row=>{
+        const ids=[row.primarySceneId,...row.sceneIds,...row.characterIds,...row.propIds].filter(Boolean).sort();
+        const previous=historical.segments.find(s=>s.id===row.segmentId);
+        return ids.join()!==[...previous.candidateAssetIds].sort().join();
     });
-    assert.equal(calls, 1);
-    assert.equal(result.length, 18);
-    let changed = 0;
-    for (const [i, segment] of result.entries()) {
-        const row = response.bindings.find(b => b.segmentId === segment.id);
-        assert.equal(segment.id, historical.segments[i].id);
-        assert.equal(segment.sceneId, row.primarySceneId || '');
-        const expected = [row.primarySceneId, ...row.sceneIds, ...row.characterIds, ...row.propIds].filter(Boolean).sort();
-        assert.deepEqual([...segment.assets].sort(), expected);
-        if (expected.join() !== [...historical.segments[i].candidateAssetIds].sort().join()) changed++;
-    }
-    assert.equal(changed, 6);
-    t.diagnostic('独立回放 18/18 条历史绑定，主景与完整资产集合均对应原包，6 条绑定改变了初选');
+    assert.equal(changed.length,6);
+    t.diagnostic('旧回包 18 项完整、6 项改变初选。原版与画布都因补回说话人后达到 7 项引用而拒绝旧回包。');
 });
 
 // DRAMA_STEP2_LIVE_DIR 指向本轮真实单集抓包。真实请求 004 缺 requiredCast，原包保留不改。
@@ -318,7 +337,13 @@ test('白曦的女儿 · 实跑 004–006 原样回放，正式绑定修正候�
             const {requiredCast,...rest}=input(system,user);
             assert.deepEqual(requiredCast,['颜枫','顾倾','陈夕']);
             assert.deepEqual(rest,extract);
-        } else assert.equal(user,requests[i][1], '拟拍及绑定正文必须与原始发包一致');
+        } else if (i===1) {
+            assert.equal(user,requests[i][1], '拟拍正文必须与原始发包一致');
+        } else {
+            const expected=structuredClone(binding);
+            for (const row of expected.segments) row.sourceText=row.sourceText.replaceAll('\n\n','\n');
+            assert.deepEqual(JSON.parse(user),expected,'绑定各拍按 3.0.9 用单个换行连接');
+        }
         const answer = file('返回'+id+'.txt');
         assert.equal(sha(answer),fingerprints[i]);
         return JSON.parse(read(answer));
@@ -346,8 +371,8 @@ test('白曦的女儿 · 实跑 004–006 原样回放，正式绑定修正候�
     const last=segments.at(-1), removed=project.assets.find(a=>a.name==='白曦').id;
     assert.ok(binding.segments[7].candidateAssetIds.includes(removed));
     assert.ok(!last.assets.includes(removed));
-    assert.deepEqual(last.plannedBeats.map(b=>b.sourceText),binding.segments.slice(7).map(s=>s.sourceText));
+    assert.deepEqual(last.plannedBeats.map(b=>b.sourceText),binding.segments.slice(7).map(s=>s.sourceText.replaceAll('\n\n','\n')));
     assert.deepEqual(segments.map(s=>s.sceneId),JSON.parse(read(file('返回006.txt'))).bindings
         .filter(b=>segments.some(s=>s.id===b.segmentId)).map(b=>b.primarySceneId));
-    t.diagnostic('实跑 004 后补回原版 requiredCast，仅离线核对。005、006 正文逐字一致，9 拍合为 8 段，73 行 / 30 句。');
+    t.diagnostic('实跑 004 后补回原版 requiredCast，仅离线核对。005 正文逐字一致，006 各拍改回单换行，9 拍合为 8 段，73 行 / 30 句。');
 });

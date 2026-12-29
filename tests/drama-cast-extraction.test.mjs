@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
-function load(files = ['engine-skills', 'engine-script', 'engine-bible', 'engine-plan']) {
+function load(files = ['engine-skills', 'engine-script', 'engine-bible','engine-asset-prompt', 'engine-plan']) {
     const context = vm.createContext({});
     for (const name of files) {
         vm.runInContext(readFileSync(new URL('../static/js/drama-engine/' + name + '.js', import.meta.url), 'utf8'), context);
@@ -24,9 +24,8 @@ const first = card('prior', '少女', {
 const revealed = {kind:'character', name:'林雪', gender:'女', aliases:['少女', '走廊里的少女'], baseCharacter:'少女'};
 
 test('flat assets do not merge a new character with a prior role without a reveal in the script', async () => {
-    const engine = load(['engine-skills','engine-script','engine-bible','engine-plan','engine-cast-continuity']);
+    const engine = load(['engine-skills','engine-script','engine-bible','engine-asset-prompt','engine-plan','engine-cast-continuity']);
     engine.skills.getAssetPlanningInstructions = async () => '';
-    engine.skills.resolveAssetPromptRule = () => 'test';
     const episode = {id:'e2', title:'第二集', adaptedScript:'△走廊里的少女看向林雪。'};
     const project = {episodes:[episode], assets:[first], bible:{characters:[first]}};
     const prior = plain(project);
@@ -48,13 +47,13 @@ test('flat assets do not merge a new character with a prior role without a revea
         assert.equal(list[0].name, '少女');
         assert.equal(list[0].adopted, 'chosen');
         assert.equal(list[0].voice, first.voice);
-        assert.ok(list[0].identityHints.includes('走廊里的少女'));
+        assert.ok(list[0].aliases.includes('走廊里的少女'));
         assert.equal(list[1].name, '林雪');
         assert.ok(!list[1].identityHints?.length);
         assert.deepEqual(plain(list[1].aliases || []), []);
     }
-    assert.equal(result.bible.characters[1].baseCharacter, '');
-    assert.equal(result.assets[1].characterName, '林雪');
+    assert.equal(result.bible.characters[1].baseCharacter, undefined);
+    assert.equal(result.assets[1].description, '黑发及肩，穿白色衬衣。');
     assert.equal(engine.plan.findAssetByName(result.assets,'character','林雪').id, 'new-林雪');
     assert.equal(engine.plan.findAssetByName(result.assets,'character','少女').id, 'prior');
 });
@@ -81,7 +80,7 @@ test('existing name cards keep selected images, voice, decisions and earlier hin
 });
 
 test('人物称呼不按职业或年龄名单屏蔽，明确别名按同一规则匹配', () => {
-    for (const files of [['engine-skills','engine-bible','engine-plan','engine-cast-continuity'], ['engine-plan']]) {
+    for (const files of [['engine-skills','engine-bible','engine-asset-prompt','engine-plan','engine-cast-continuity'], ['engine-plan']]) {
         const {plan} = load(files);
         for (const name of ['少年','女孩','走廊里的少女','护士','服务员','保安','调度员']) {
             const source = card('prior',name);

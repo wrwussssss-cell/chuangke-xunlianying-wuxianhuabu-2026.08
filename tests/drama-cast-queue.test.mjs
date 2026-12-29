@@ -286,7 +286,7 @@ test('同场合段按 6 项实际引用判断，旧稿动作补查仍允许额�
     const segments=[{lines:script.parseScriptLines('△灯亮。'),assetIds:ids},{lines:script.parseScriptLines('△门票落地。'),assetIds:['h','c']}];
     const groups=plan.planStudioBeatGroups(segments,assets);
     assert.equal(groups.length,2);
-    assert.match(groups[1].reason,/6 项参考资产/u);
+    assert.match(groups[1].reason,/最多 6 张/u);
     assert.equal(plan.planStudioBeatGroups([{...segments[0],assetIds:ids.slice(0,-1)},segments[1]],assets).length,1);
     // 旧稿没有提供绑定清单，动作行补查六张图后仍可登记文字描述。
     const action='△画作0、画作1、画作2、画作3、画作4旁，门票落地。';

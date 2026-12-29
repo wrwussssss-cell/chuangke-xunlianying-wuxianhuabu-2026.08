@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -14,7 +15,7 @@ function engine(){
 }
 const roundTrip=value=>JSON.parse(JSON.stringify(value));
 
-test('同段问答的原文位置用于判序，保留供镜头阅读的完整上下文',async()=>{
+test('3.0.9 改编保持 scenes 顺序，原文定位独立保留完整上下文',async()=>{
     const e=engine();
     const question='现在还能赶上最后一班车吗？',answer='你这张票已经过期了啊。';
     const lines=['阿杰：'+question,'李叔：'+answer];
@@ -27,11 +28,10 @@ test('同段问答的原文位置用于判序，保留供镜头阅读的完整�
             llm:async(_,input)=>{
                 request.push(input);
                 const text=reverse && request.length===1 ? lines.slice().reverse() : lines;
-                return {script:'1-1、售票处 夜 内\n人物：阿杰、李叔\n'+text.join('\n')};
+                return sceneReply('1-1、售票处 夜 内\n人物：阿杰、李叔\n'+text.join('\n'));
             }});
-        assert.equal(request.length,reverse?2:1);
-        if(reverse)assert.match(request[1],/同场发声次序与原稿相反/u);
-        assert.ok(result.script.endsWith(lines.join('\n')));
+        assert.equal(request.length,1);
+        assert.ok(result.script.endsWith((reverse ? [...lines].reverse() : lines).join('\n\n')));
         const trace=e.script.traceOriginalSource(episode,{source:lines[0]});
         assert.equal(trace.originalSourceText,separator?first:originalSource);
     }

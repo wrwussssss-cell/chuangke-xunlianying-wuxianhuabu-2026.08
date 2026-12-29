@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -129,10 +130,13 @@ test('跨镜分句的表演在两处视觉描述分别得到支持时，仍绑�
     assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].text),['我回来了，','等我一下。']);
 });
 
-test('剧本整理保留同句括注，电话署名不作指示，地点和情绪不改变发声模式',()=>{
+test('剧本整理按 scenes 提交的括注落盘，电话署名不作指示，地点和情绪不改变发声模式',()=>{
     const source='1-1、剧场 日 内\n人物：明禾、小星\n△小星看向舞台，明禾走到台上。\n明禾（台侧，急促）：大家好。\n小星：你好。';
     const script=source.replace('（台侧，急促）','');
-    assert.match(engine.script.checkNormalizedEpisode({source,script}).script,/明禾（台侧，急促）：大家好。/u);
+    const reply=sceneReply(script);
+    const result=engine.script.convertEpisodeReply(reply,source,1,'script');
+    assert.equal(result.script,printed(script));
+    assert.throws(()=>engine.script.convertEpisodeReply(sceneReply(script.replace('明禾：','小星：')),source,1,'script'),/说话人/u);
     const parsed=engine.script.parseScriptLines([
         '电话里（小星）：到了。','明禾（紧张）：你好。','明禾(车库外)：马上。','小星（内心声）：好险。','小星（画外，急促）：出发。',
     ].join('\n'));

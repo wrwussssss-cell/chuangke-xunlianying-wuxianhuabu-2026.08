@@ -53,7 +53,8 @@ test('One voiceover can bridge two pictures and one reaction can bridge adjacent
         {lines:travel.slice(1),assetIds:[road.id],boundary:'continue'},
     ],[road]);
     assert.equal(merged.length,1);
-    assert.equal(merged[0].seconds,9.6);
+    assert.equal(plan.segmentSeconds(travel),9.6);
+    assert.equal(Object.hasOwn(merged[0],'seconds'),false);
     assert.equal(merged[0].duration,11);
     const reaction = parse(['小羽：你在等我吗？','△他绕桌慢走 8 秒。','小风：我在等天亮。']);
     assert.equal(plan.performanceTiming(reaction).requiredSeconds,4.8);

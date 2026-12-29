@@ -9,14 +9,13 @@ const plain = value=>JSON.parse(JSON.stringify(value));
 
 function setup() {
     const env = vm.createContext({});
-    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-cast-continuity','engine-video-prompt']) {
+    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-asset-prompt','engine-cast-continuity','engine-video-prompt']) {
         const url = new URL('../static/js/drama-engine/'+name+'.js',import.meta.url);
         vm.runInContext(readFileSync(url,'utf8'),env,{filename:name});
     }
     const {bible,plan,script,skills} = env.DramaEngine;
     skills.getAssetPlanningInstructions = async ()=>'';
     skills.getPlanInstructions = async ()=>'';
-    skills.resolveAssetPromptRule = ()=>'test';
     let serial = 0;
     const newAsset = a=>({...a,id:'card'+(++serial),versions:[]});
     const extract = async(episode,replies,project={assets:[],episodes:[episode]})=>{
@@ -32,7 +31,7 @@ function setup() {
     return {bible,plan,script,extract,castContinuity:env.DramaEngine.castContinuity,videoPrompt:env.DramaEngine.videoPrompt};
 }
 
-test('场景短名有唯一完整位置和时段作证，不触发第二次提取，清晨与夜场不串用',async()=>{
+test('写实场景不从旧 prompt 推断别名，不触发第二次提取，清晨与夜场不串用',async()=>{
     const {plan,script,extract} = setup();
     const episode = {id:'e',adaptedScript:'1-1、天文台观测广场 次日清晨 外\n△她打开箱子。\n1-2、天文台观测广场 夜 外\n△星光闪动。'};
     const rows = [
@@ -43,13 +42,15 @@ test('场景短名有唯一完整位置和时段作证，不触发第二次提�
         const result = await extract(episode,[{assets}]);
         assert.equal(result.assets.length,2);
         const [morning,night] = script.extractScriptHeadings(episode.adaptedScript);
-        assert.equal(plan.findSceneForHeading(result.assets,morning)?.name,rows[0].name);
+        assert.equal(plan.findSceneForHeading(result.assets,morning),null);
+        assert.equal(result.assets.find(a=>a.name===rows[0].name).prompt,'');
         assert.equal(plan.findSceneForHeading(result.assets,night)?.name,rows[1].name);
         assert.equal(plan.findSceneForHeading([result.assets.find(a=>a.name===rows[0].name)],night),null);
     }
     const again = await extract(episode,[{assets:rows}]);
     const saved = await extract(episode,[{assets:[room('天文台观测广场（次日清晨）')]}],{...again,episodes:[episode]});
-    assert.deepEqual(saved.assets.map(a=>a.id),again.assets.map(a=>a.id));
+    assert.deepEqual(saved.assets.slice(0,2),again.assets);
+    assert.equal(saved.assets[2].name,'天文台观测广场（次日清晨）');
 });
 
 test('同一场所时段字段、括号、分隔符三种写法可复用，换时、不同空间不合并',()=>{
@@ -85,7 +86,7 @@ test('正式绑定保留长目录末项，缺景仅记缺口和待核对问题�
                     missingAssets:[{kind:'scene',name:'车棚（夜）'}]}],questions:['shed 缺少车棚（夜）']};
         }});
     assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets']);
-    assert.deepEqual(sent[1].assets.map(x=>x.name),['唐允','试车场（日）','调度指令单']);
+    assert.deepEqual(sent[1].assets.map(x=>x.name),['试车场（日）','唐允','调度指令单']);
     assert.ok(sent[1].assets.every(x=>!x.prompt && x.kind && x.id));
     assert.deepEqual(Array.from(result.assets,a=>a.id),initial.assets.map(a=>a.id));
     assert.deepEqual(Array.from(result.segments,s=>s.sceneId || ''),[track.id,'']);
@@ -163,14 +164,14 @@ test('已有暂称被再次上报时，不把同一张旧卡当作第二位候�
     const rows=[person('a','蒙面人',{gender:'女'}),person('b','夏雨',{gender:'女'})];
     for (const assets of [rows,rows.slice().reverse()]) {
         const result=await extract(ep,[{assets}],project);
-        assert.equal(result.assets.length,1);
-        assert.equal(plan.findAssetByName(result.assets,'character','夏雨')?.id,'existing');
+        assert.equal(result.assets.length,2);
+        assert.equal(plan.findAssetByName(result.assets,'character','夏雨')?.id,result.assets[1].id);
         assert.deepEqual(result.assets[0].versions,old.versions);
         assert.equal(result.assets[0].adopted,'still');
         assert.equal(result.assets[0].voice,'清澈');
         assert.deepEqual(project,original);
     }
-    for (const alt of [{gender:'男'},{stageLook:'十年后'}]) {
+    for (const alt of [{description:'男性'},{description:'十年后'}]) {
         const result=await extract(ep,[{assets:[rows[0],{...rows[1],...alt}]}],project);
         assert.equal(result.assets.length,2);
     }
@@ -215,7 +216,7 @@ test('重识别保留当前台词的独立声源，保护未锁段、已编排�
         const project={assets,episodes:[original,other]};
         const before=plain(project);
         const res=await plan.reextractEpisodeAssets({episode,project,llm:async()=>({
-            assets:[],drop:['adult','extra'],bindings:[{segmentId:'s',scene:'走廊',characters:['程乐（幼年）'],
+            assets:{},drop:['adult','extra'],bindings:[{segmentId:'s',scene:'走廊',characters:['程乐（幼年）'],
                 presence:{departedCharacterIds:['child']}}],
         })});
         assert.deepEqual(plain(res.droppedAssetIds),['extra']);
@@ -236,7 +237,7 @@ test('重识别保留当前台词的独立声源，保护未锁段、已编排�
         [[selected,selected],'adult'],[[{...selected,characterId:'extra'}],'adult']]) {
         const episode={id:'e',segments:[{...seed,presence:{voiceSources:rows}}]};
         const result=await plan.reextractEpisodeAssets({episode,project:{assets,episodes:[episode]},
-            llm:async()=>({assets:[],bindings:[],drop:['extra']})});
+            llm:async()=>({assets:{},bindings:[],drop:['extra']})});
         const [seg]=result.segments;
         assert.equal(videoPrompt.mapDialogueToSubjects(dialogue,[child],result.assets,{presence:seg.presence})[0].characterId,expected);
         assert.deepEqual(plain(result.droppedAssetIds),['extra']);
@@ -253,18 +254,18 @@ test('重识别缺答或只回人物时不恢复同地错误时段，真实插�
         [{segmentId:'s',characters:['小程'],scene:'靶场（上午）'}]]) {
         const episode={id:'e',segments:[{id:'s',source,assets:['c','am'],sceneId:'am'}]};
         const project={assets:[actor,wrong,...extra],episodes:[episode]};
-        const result=await plan.reextractEpisodeAssets({episode,project,llm:async()=>({assets:[],bindings})});
+        const result=await plan.reextractEpisodeAssets({episode,project,llm:async()=>({assets:{},bindings})});
         const [seg]=result.segments;
         assert.equal(seg.sceneId,extra.length?'pm':'');
         assert.deepEqual(plain(seg.assets).sort(),extra.length?['c','pm']:['c']);
     }
     const episode={id:'e',segments:[{id:'s',source:source+'\n△（闪回）早上训练。',assets:['c','am'],sceneId:'am'}]};
     const result=await plan.reextractEpisodeAssets({episode,project:{assets:[actor,wrong,right],episodes:[episode]},
-        llm:async()=>({assets:[],bindings:[]})});
+        llm:async()=>({assets:{},bindings:[]})});
     assert.equal(result.segments[0].sceneId,'am');
 });
 
-test('追加章节：同场不同写法沿用已选图片，刷新重识别仍只有原卡，独立场景不串图',async()=>{
+test('追加章节：异名卡不擅自合并，原卡定妆及订单不受影响',async()=>{
     const {extract,plan}=setup();
     const original=room('港区档案室（日·内）',{id:'saved',prompt:'保留原提示词',adopted:'picture',
         versions:[{id:'picture',url:'/assets/old.jpg'}]});
@@ -272,7 +273,9 @@ test('追加章节：同场不同写法沿用已选图片，刷新重识别仍�
     let state={assets:[original],episodes:[{id:'e1',segments:[{assets:['saved']}]},episode]};
     for(const incoming of [room('港区档案室（白天）'),room('港区档案室'),room('港区档案室·日')]){
         const result=await extract(episode,[{assets:[{...incoming,prompt:'需忽略的改写'}]}],plain(state));
-        assert.equal(result.assets.length,1);
+        assert.equal(result.assets.length,state.assets.length+1);
+        assert.equal(result.assets.at(-1).name,incoming.name);
+        assert.equal(result.assets.at(-1).prompt,'');
         const [card]=result.assets;
         assert.equal(card.id,original.id);
         assert.equal(card.prompt,original.prompt);
@@ -285,7 +288,7 @@ test('追加章节：同场不同写法沿用已选图片，刷新重识别仍�
         assert.equal(plan.findMergeTarget(state.assets,name,[],{kind:'scene'}),null,name);
     }
 });
-test('明确的本集别名复用要核对原场头、位置与动作，证据冲突不合并',async()=>{
+test('原场头、位置与动作不能取代返回的场景名称',async()=>{
     const {extract}=setup();
     const saved=room('北港库房（白天）',{id:'past',adopted:'p1',versions:[{id:'p1'}],description:'盐仓内墙为石砌。'});
     const source='2-1、盐仓 白天 内\n△老周回到北港库房，关上铁门。';
@@ -293,14 +296,15 @@ test('明确的本集别名复用要核对原场头、位置与动作，证据�
     const asset=room('盐仓',{timeOfDay:'白天',intExt:'内'});
     const run=(adaptedScript,prior=[saved])=>extract({...ep,adaptedScript},[{assets:[asset]}],{assets:prior,episodes:[ep]});
     const found=await run(source);
-    assert.equal(found.assets.length,1);
+    assert.equal(found.assets.length,2);
     assert.equal(found.assets[0].adopted,'p1');
-    assert.ok(found.assets[0].aliases.some(a=>a.includes('盐仓')));
+    assert.equal(found.assets[0].aliases,undefined);
+    assert.equal(found.assets[1].name,asset.name);
     assert.equal((await run(source.replace('北港库房','另一座库房'))).assets.length,2);
     assert.equal((await run(source,[{...saved,name:'北港库房（夜）'}])).assets.length,2);
     assert.equal((await run(source,[saved,{...saved,id:'other'}])).assets.length,3);
 });
-test('已核实的同一场头，关联与卡片使用长短名的任一组合均只合一张旧卡和一项总表',async()=>{
+test('同一场头返回不同长短名时，各自进总表，不覆写旧卡的描述和采用图',async()=>{
     const {extract,plan,script}=setup();
     const previous={id:'old',title:'入馆',adaptedScript:'1-1、北岸展厅 日 内\n△日光透入。'};
     const ep={id:'next',title:'展柜',adaptedScript:'2-1、展柜前 日 内\n△她在北岸展厅的展柜前，俯身查看铜铭牌。'};
@@ -313,12 +317,13 @@ test('已核实的同一场头，关联与卡片使用长短名的任一组合�
         const result=await extract(ep,[{
             assets:[room(name,{description:'展柜前固定铜铭牌。'})],
         }],plain(project));
-        assert.deepEqual(result.assets.map(a=>a.id),[card.id]);
+        assert.equal(result.assets.length,2);
+        assert.equal(result.assets[0].id,card.id);
         assert.equal(result.assets[0].adopted,card.adopted);
         assert.deepEqual(result.assets[0].versions,card.versions);
-        assert.deepEqual(result.bible.scenes.map(a=>a.name),[card.name]);
-        assert.ok(result.bible.scenes[0].description.includes('铜铭牌'));
-        assert.equal(plan.findSceneForHeading(result.assets,heading)?.id,card.id);
+        assert.deepEqual(result.bible.scenes.map(a=>a.name),[card.name,name]);
+        assert.ok(result.bible.scenes[1].description.includes('铜铭牌'));
+        assert.equal(plan.findSceneForHeading(result.assets,heading)?.id,result.assets[1].id);
     }
 });
 

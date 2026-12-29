@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -11,16 +12,16 @@ for (const file of ['aifisher-core','engine-skills','engine-script','engine-plan
 const engine=window.DramaEngine;
 engine.skillLoader=path=>read('drama-skills/'+path);
 const rules=engine.skills.RUNTIME_RULES;
-test('整理剧本按原稿同一句恢复声源，只闻其声者不被模型自动写进人物行',async()=>{
+test('整理引用原文逐字校验，人物与声道取 scenes，不从原文回填',async()=>{
     const source='1-1、车站候车厅 早 内\n人物：阿林\n△阿林朝窗外看去，攥紧手里的车票。\n**孟雨（台外，画外音）**　等我！\n阿林：好，我就在这儿。';
     const script='1-1、车站候车厅 早 内\n人物：阿林、孟雨\n△阿林朝窗外看去，攥紧手里的车票。\n孟雨：等我！\n阿林：好，我就在这儿。';
     let count=0;
     const result=await engine.script.adaptEpisodeScript({kind:'剧本',episode:{id:'ep',originalSource:source},
-        llm:async()=>{count++;return {script};}});
+        llm:async()=>{count++;return sceneReply(script);}});
     assert.equal(count,1);
-    assert.equal(result.script,script.replace('阿林、孟雨','阿林').replace('孟雨：','孟雨（台外，画外音）：'));
-    assert.deepEqual(Array.from(engine.script.parseScriptLines(result.script).filter(l=>l.speaker),l=>l.mode),['voiceover','spoken']);
-    assert.throws(()=>engine.script.checkNormalizedEpisode({source,script:script.replace('等我！','等你！')}),/台词核对/u);
+    assert.equal(result.script,printed(script));
+    assert.deepEqual(Array.from(engine.script.parseScriptLines(result.script).filter(l=>l.speaker),l=>l.mode),['spoken','spoken']);
+    assert.throws(()=>engine.script.convertEpisodeReply(sceneReply(script.replace('等我！','等你！')),source,1,'script'),/找不到|原文/u);
     const replies=[
         {segments:[{startLine:1,endLine:5,assetIds:['A03','A01','A02']}]},
         {bindings:[{segmentId:'now',primarySceneId:'r',characterIds:['a'],sceneIds:[],propIds:[]}]},
@@ -29,35 +30,36 @@ test('整理剧本按原稿同一句恢复声源，只闻其声者不被模型�
     const plan=await engine.plan.planEpisodeAndAssets({episode,scriptText:result.script,uid:()=>'now',
         project:{episodes:[episode],assets:assets.slice(0,3)},assetsBeforeReading:[],llm:async()=>replies.shift()});
     assert.equal(replies.length,0);
-    assert.equal(plan.segments[0].dialogue[0].mode,'voiceover');
+    assert.equal(plan.segments[0].dialogue[0].mode,'spoken');
     assert.equal(plan.segments[0].dialogue[0].characterId,undefined);
-    assert.equal(plan.segments[0].assets.includes('b'),false);
-    assert.deepEqual(Array.from(plan.assets,a=>a.id),['a','r']);
+    assert.equal(plan.segments[0].assets.includes('b'),true);
+    assert.deepEqual(Array.from(plan.assets,a=>a.id),['a','b','r']);
 });
 
-test('同一人同一句按原序恢复，保留实际出镜与内心、电话、画外的区别',()=>{
+test('同一人同一句的声源只在源稿解析时识别，保留实际出镜与内心、电话、画外的区别',()=>{
     const source=[
         '1-1、候车厅 日 内','人物：孟雨','△孟雨手里攥着车票，匆忙地跑到站台边。',
         '孟雨（VO）：等我！','孟雨：等我！','孟雨（内心）：还能赶上吗？','孟雨OS：我得快点！',
         '1-2、站台 日 外','人物：阿林','△阿林站在站台边向远方挥手。','孟雨（电话）：快进站了！','阿林：等我！',
     ].join('\n');
     const script=source.replace(/（VO）|（内心）|OS|（电话）/gu,'').replace('人物：阿林','人物：阿林、孟雨');
-    const result=engine.script.checkNormalizedEpisode({source,script});
-    const rows=engine.script.parseScriptLines(result.script);
+    const result=engine.script.convertEpisodeReply(sceneReply(script),source,1,'script');
+    assert.equal(result.script,printed(script));
+    const rows=engine.script.parseScriptLines(source);
     assert.deepEqual(Array.from(rows.filter(l=>l.kind==='cast'),l=>l.text),['人物：孟雨','人物：阿林']);
     assert.deepEqual(Array.from(rows.filter(l=>l.speaker),l=>[l.speaker,l.mode]),[
         ['孟雨','voiceover'],['孟雨','spoken'],['孟雨','inner'],['孟雨','inner'],['孟雨','phone'],['阿林','spoken']]);
     assert.equal(engine.script.parseScriptLines('Boss：可以。')[0].mode,'spoken');
 });
 
-test('无人出镜的整场画外音先恢复标记再验格式，行动明确的人物仍保留',()=>{
+test('整理不根据动作猜测角色是否在场，保留回包明示的人物和台词',()=>{
     const scene='1-1、车站 日 外\n△列车从雨中驶过，远方的站台空空荡荡。';
     for (const action of ['', '△孟雨站在车窗边。']) {
-        const source=scene+'\n'+action+'\n孟雨（画外）：下一站就到了。';
-        const script=source.replace('（画外）','').replace('\n△','\n人物：孟雨\n△');
-        const result=engine.script.checkNormalizedEpisode({source,script});
-        assert.equal(result.script.includes('人物：孟雨'),Boolean(action));
-        assert.match(result.script,/孟雨（画外）：下一站就到了。/u);
+        const source=[scene.split('\n')[0],'人物：孟雨',scene.split('\n')[1],action,'孟雨（画外）：下一站就到了。'].filter(Boolean).join('\n');
+        const script=source.replace('（画外）','');
+        const result=engine.script.convertEpisodeReply(sceneReply(script),source,1,'script');
+        assert.equal(result.script.includes('人物：孟雨'),true);
+        assert.equal(result.script,printed(script));
     }
 });
 const assets=[

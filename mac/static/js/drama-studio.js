@@ -1666,6 +1666,14 @@ function isDisembodiedVoiceAsset(asset,speakerName = '',segment = null){
     return /^(?:(?:AI|人工智能|金手指|任务|提示|电子|机械|广播|导航)?系统|旁白|画外音|系统音|系统提示音?|广播(?:声|员)?|报站(?:声|广播)?|机械音|电子音)$/iu.test(name);
 }
 function phoneOnlyAssetIds(segment,assets = project.assets){
+    const board=segment?.storyboardData;
+    if(board && Array.isArray(board.characterIds)){
+        const visible=window.DramaEngine?.core?.studioVisible;
+        return new Set((board.voiceOnlyCharacterIds || []).filter(id=>{
+            const actor=assets.find(a=>a.id===id);
+            return actor && !segment.versions?.[id] && !board.shots?.some(shot=>visible?.(shot,actor));
+        }));
+    }
     const dialogue = Array.isArray(segment?.dialogue) ? segment.dialogue : [];
     if(!dialogue.some(d=>d.phoneOnly || d.mode === 'phone')) return new Set();
     // 与成稿使用同一说话人映射。声源留给对白，带有出镜依据的角色仍参加画面引用。
@@ -1744,22 +1752,8 @@ function checkCharacterLooks(ids,assets,segment){
     }
     return multiple;
 }
-function isBathingLookAsset(asset){
-    if(asset?.kind !== 'character') return false;
-    return Boolean(asset.bathingSafeLook ||
-        /[（(](?:浴袍|浴衣|温泉浴衣|沐浴|洗浴|裹浴巾)[^）)]*[）)]/u.test(asset.name || '') ||
-        /浴袍|温泉浴衣|裹浴巾|洗浴\/温泉安全造型/u.test([asset.name,asset.appearance,asset.lookReason].filter(Boolean).join(' ')));
-}
-function isAgeShiftLookAsset(asset){
-    if(asset?.kind !== 'character') return false;
-    if(characterKey(asset.name) === characterIdentity(asset)) return false;
-    return /(?:穿越|重生|童年|幼年|少年|少女|高中生|初中生|大学生|老年|中年|十年后|二十年后|\d+岁|[一二两三四五六七八九十]+岁)/u.test(
-        [asset.name,asset.appearance,asset.lookReason].filter(Boolean).join(' ')
-    );
-}
-// 外观描述是基础卡和阶段卡的共有字段；只有身份名与资产名不同才表示另一个造型。
 function baseCharacterLook(asset){
-    return asset?.kind === 'character' && !isBathingLookAsset(asset) && characterKey(asset.name) === characterIdentity(asset);
+    return asset?.kind === 'character' && characterKey(asset.name) === characterIdentity(asset);
 }
 function characterIdentityReference(asset,assets = project?.assets || []){
     if(asset?.kind !== 'character') return null;
@@ -1769,11 +1763,10 @@ function characterIdentityReference(asset,assets = project?.assets || []){
         !distinctCast(item,asset) && characterIdentity(item) === identity && localMedia(activeVersion(item)?.url));
     if(!linked && !peers.length) return null;
     // 优先使用无额外阶段修饰的基础人物主造型图作为图生图锁脸基准，防止连环转绘导致人脸漂移。
-    const preferred = linked || peers.find(baseCharacterLook) ||
-        peers.find(item=>!isBathingLookAsset(item)) || peers[0];
+    const preferred = linked || peers.find(baseCharacterLook) || peers[0];
     const ver = activeVersion(preferred);
     if(!localMedia(ver?.url)) return null;
-    return {asset:preferred.id,version:ver.id,url:ver.url,role:'character',name:preferred.name,ageShift:isAgeShiftLookAsset(asset)};
+    return {asset:preferred.id,version:ver.id,url:ver.url,role:'character',name:preferred.name};
 }
 function confirmCastChoice(row,episode,manual){
     const dialog = $('castReviewDialog');
@@ -1857,6 +1850,7 @@ async function resolveEpisodeCast(episode,{onlyId='',manual=false,onReview}={}){
         if($('castReviewDialog')?.showModal && project.assets.length) throw new Error('未加载跨集资产核对功能，请刷新页面。');
         return true;
     }
+    if(episode.division && !manual) return true;
     const revised = reconcileEpisodeAssets(project,episode.id);
     if(revised !== project){
         commit(revised);
@@ -2457,6 +2451,8 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
                 });
                 if(automatic && pauseBatch) return;
                 commit({...project,bible:bibleRes.bible,assets:bibleRes.assets,
+                    episodes:bibleRes.segments?.length ? project.episodes.map(ep=>ep.id===fixed.id ?
+                        {...ep,segments:bibleRes.segments}:ep) : project.episodes,
                     questions:[...new Set([...(project.questions || []),...(bibleRes.warnings || [])])]});
                 void syncProjectBibleWorkspace(project);
                 fixed = project.episodes[epIdx];
@@ -2473,14 +2469,14 @@ async function analyze(automatic = false,episodeIds = [],onEpisode,outlineOnly =
         });
         if(automatic && pauseBatch) return;
         const episodes = project.episodes.map((ep,i)=>i === epIdx ? {
-            ...ep,synopsis:planned.synopsis || ep.synopsis,estimatedSeconds:planned.estimatedSeconds,
+            ...ep,division:planned.division,synopsis:planned.synopsis || ep.synopsis,estimatedSeconds:planned.estimatedSeconds,
             segments:planned.segments,partsDone:1,partsTotal:1,planSceneCheckpoint:null,planFailure:null,
         } : ep);
-        commit(reconcileEpisodeAssets({...project,assets:mergePlanningAssets(planProject.assets,planned.assets,project.assets),episodes,generatedOutline:outline,
+        commit({...project,assets:mergePlanningAssets(planProject.assets,planned.assets,project.assets),episodes,generatedOutline:outline,
             bible:planned.bible || project.bible,
             questions:[...new Set([...(project.questions || []),...(planned.questions || [])])],
             nextPart:episodes.reduce((s,e)=>s+(e.partsDone || 0),0),
-            totalParts:episodes.reduce((s,e)=>s+(e.partsTotal || 1),0),planStale:false},fixed.id));
+            totalParts:episodes.reduce((s,e)=>s+(e.partsTotal || 1),0),planStale:false});
         void syncProjectBibleWorkspace(project);
         renderPlan();
         refreshActions();
@@ -2608,7 +2604,7 @@ function expectedAssetPromptRule(asset){
     if(typeof resolver !== 'function') return '';
     const mapping = resolveImageMappingForAsset(asset,project?.style,effectiveConfig('image'));
     return resolver(asset?.kind,project?.style || '真人写实',{
-        imageRoute:mapping?.providerKind || '',
+        imageRoute:mapping?.providerKind || '',settings:project?.settings,
         genreMode:project?.genreMode || 'drama',
         comfySingleStage:isTurnaroundSingleStageWorkflow(mapping),
     });
@@ -2620,25 +2616,8 @@ function effectiveAssetImagePrompt(asset,mapping = null){
     return String(asset?.prompt || '').trim();
 }
 function formatAssetPrompt(asset,prompt){
-    const body = assetPromptBody(prompt);
-    if(!body) return '';
-    // 3.0.9 Skill 生成的正文已自带完整版式与媒介描述，严禁再套旧版「制作画风/定妆构图」前缀
-    if(asset?.promptRule || body.length >= 180 || /^One landscape 16:9 character sheet/i.test(body) || /画面左侧是超大人物脸部胸像|3D次世代动漫渲染|单幅横版|开机前的定妆照/u.test(body.slice(0,160))){
-        return body;
-    }
-    const is3d = project.style === '3D 漫剧';
-    const has16x9 = /16\s*[:：]\s*9/u.test(body);
-    const layout = asset.kind === 'character' && !has16x9 ? characterLayout(asset) : '';
-    const subject = asset.kind === 'character' && !has16x9 ? ['出图主体：'+asset.name,characterGender(asset)].filter(Boolean).join('，') : '';
-    const needStylePrefix = (is3d && !/3D|三维|国漫/iu.test(body.slice(0,120))) || (!has16x9 && body.length < 180);
-    return [needStylePrefix && '制作画风：'+styleDirective(),subject,layout && '定妆构图：'+layout,body].filter(Boolean).join('\n\n');
-}
-function characterLayout(asset){
-    if(asset.kind !== 'character') return '';
-    if(/(?:无|没有|不具备|不具有|不存在)(?:固定|可见|物理)?(?:形体|实体|人形|肉身)|非具象/.test(asset.description || '')){
-        return '16:9 横版，在同一张图展示同一形态的正面及不同角度，完整呈现主体。';
-    }
-    return '16:9 横版同一人物定妆图，左侧胸腰以上近景，右侧近正面和正背面两张等高全身，完整展示双手和鞋履，三处使用同一次定妆。';
+    // WEt / GV 已由图词引擎选路和包装。工作台只转交本次确定的文本。
+    return String(prompt || '').trim();
 }
 function assetPromptNeedsRewrite(asset){
     if(!String(asset?.prompt || '').trim()) return true;
@@ -3555,11 +3534,15 @@ async function uploadVoice(file){
 }
 async function requestAssetPrompt(asset,episode){
     const mapping = resolveImageMappingForAsset(asset,project?.style,effectiveConfig('image'));
-    return requireCleanEngine('assetPrompt').assetPrompt.buildAssetImagePrompt({
-        asset,episode,project,llm,message,
+    const questions = [], projectId = project.id;
+    const prompt = await requireCleanEngine('assetPrompt').assetPrompt.buildAssetImagePrompt({
+        asset,episode,project,llm,message,warnings:questions,
         imageRoute:mapping?.providerKind || '',
         comfySingleStage:isTurnaroundSingleStageWorkflow(mapping),
     });
+    if(project.id !== projectId) throw new Error('项目已切换，请重新核对图片提示词。');
+    if(questions.length) savePromptQuestions({questions});
+    return prompt;
 }
 async function syncProjectBibleWorkspace(targetProject = project){
     try {
@@ -3643,11 +3626,12 @@ async function reviseActiveSegment(){
     const vpEng = requireCleanEngine('videoPrompt').videoPrompt;
     const input = await preparePromptInputs(episode,seg,vpEng,llmOptions.planner,true);
     const res = await vpEng.reviseDramaTarget({
-        targetKind:'segment',target:input.segment,enforceMinCuts:true,cameraDirection:true,instruction:instruction.trim(),
+        targetKind:'segment',target:input.segment,studioFormat:true,enforceMinCuts:true,cameraDirection:true,instruction:instruction.trim(),
         project,episode:input.episode,references:input.references,llm,message,
         llmOptions,
     });
     saveComposedPrompt(input,res);
+    savePromptQuestions(res);
     void syncProjectBibleWorkspace(project);
     renderSegments();
     message('已完成对「'+seg.title+'」的 AI 定向修改。');
@@ -3740,8 +3724,9 @@ async function extractEpisodeAssets(episode,rules,{targetIds,onProgress,canPause
     });
     if(canPause && pauseBatch) return [];
     const episodes = project.episodes.map(ep=>ep.id === episode.id ? {...ep,segments:res.segments} : ep);
-    commit(reconcileEpisodeAssets({...project,assets:res.assets,episodes,bible:res.bible || project.bible,
-        questions:[...new Set([...(project.questions || []),...(res.questions || [])])]},episode.id));
+    const updated={...project,assets:res.assets,episodes,bible:res.bible || project.bible,
+        questions:[...new Set([...(project.questions || []),...(res.questions || [])])]};
+    commit(episode.division ? updated : reconcileEpisodeAssets(updated,episode.id));
     void syncProjectBibleWorkspace(project);
     if(res.droppedAssetIds?.length) message('重新识别完成，并清理了 ' + res.droppedAssetIds.length + ' 项多余资产。');
     return [];
@@ -4041,10 +4026,18 @@ function withoutContinuity(segment){
     return segment.endState || segment.storyboardData || segment.cameraHandoff || segment.cameraReviewPending
         ? {...segment,endState:'',storyboardData:null,cameraHandoff:undefined,cameraReviewPending:undefined,cameraReviewStatus:undefined,needsReview:false} : segment;
 }
-function withSegment(revised,episodeId = activeEpisode,compiled = false){
-    commit({...project,episodes:project.episodes.map(episode => episode.id === episodeId
+function withSegment(revised,episodeId = activeEpisode,compiled = false,profiles = []){
+    // Commit missing cast details with the accepted board, after the stale-reply check.
+    const assets=profiles.length ? project.assets.map(asset=>{
+        if(asset.kind!=='character' || asset.archived || asset.deletedAt) return asset;
+        const change=profiles.find(p=>p.id===asset.id);
+        if(!change) return asset;
+        return {...asset,...(asset.englishName===change.previousEnglishName && change.englishName && {englishName:change.englishName}),
+            ...(!asset.voice?.trim() && change.voice && {voice:change.voice})};
+    }) : project.assets;
+    commit({...project,assets,episodes:project.episodes.map(episode => episode.id === episodeId
         ? {...episode,segments:episode.segments.map(segment => segment.id === revised.id
-            ? trackLegacyInputs(segment,revised,project.assets,compiled) : segment)} : episode)});
+            ? trackLegacyInputs(segment,revised,assets,compiled) : segment)} : episode)});
 }
 function refVersion(segment,asset){
     const pinned = segment.versions?.[asset.id];
@@ -4575,6 +4568,9 @@ function finalFrameDescription(segment){
     return clean(segment.finalFrameDescription ?? segment.end,600);
 }
 function formatVideoPrompt(prompt,segment){
+    if(segment?.promptFormat==='high-drama-v1' && segment.storyboardData){
+        return cleanEngine().core.stripSubmissionStyle(String(prompt || ''));
+    }
     const body = videoPromptBody(prompt);
     if(!body) return '';
     const description = segment.holdFinalFrame && finalFrameDescription(segment);
@@ -4893,29 +4889,33 @@ async function preparePromptInputs(episode,draft,vpEng,planner,allowWithoutImage
 function saveComposedPrompt(input,composed){
     const current = input.latest();
     const {seconds,holdFinalFrame,finalFrameDescription} = input.segment;
-    // The editor sorts Subjects by role. Keep the original binding and upload order for surviving IDs.
+    // The board controls binding order. Explicit version pins and upload slots stay on the existing segment.
     const selected = composed.syncedAssetIds;
-    const assets = Array.isArray(selected)
+    const assets = composed.studioFormat && Array.isArray(selected) ? selected : Array.isArray(selected)
         ? [...new Set([...current.assets.filter(id=>selected.includes(id)),...selected])] : current.assets;
     const sceneId = composed.syncedSceneId ?? (assets.includes(current.sceneId) ? current.sceneId : '');
-    const updated = {...current,assets,sceneId,seconds,holdFinalFrame,finalFrameDescription};
+    const revision=composed.studioFormat && composed.kind==='segment' && composed.revision;
+    const updated = {...current,assets,sceneId,seconds,holdFinalFrame,finalFrameDescription,
+        ...(revision && {title:revision.title,source:revision.sourceText,seconds:revision.duration,dialogue:revision.dialogue})};
     const pictures = videoReferences(updated,!input.allowWithoutImages);
     const checks = [...new Set((Array.isArray(composed.questions) ? composed.questions : [])
         .filter(text=>typeof text==='string' && text.trim()))];
     const board = composed.storyboard;
-    // 与首稿同次落盘。只留复核所需的方案、角色映射和检查项，不重复保存分镜或图片。
+    // 保存未投射的原始首稿供 tCe 恢复。复核完成后清除，不重复保存图片。
     const cameraReviewPending = composed.cameraPending === true ? {
         plan:composed.cameraPlan,checks:composed.checks || [],
+        studioFormat:composed.studioFormat,rawBoard:composed.rawBoard,characters:composed.characters,
         compiledRefs:(composed.compiledRefs || []).map(({id,kind,name,englishName,voice,subject,voiceOnlyInSegment,inlineText,referenceMode})=>
             ({id,kind,name,englishName,voice,subject,voiceOnlyInSegment,inlineText,referenceMode})),
     } : undefined;
     withSegment({...updated,prompt:composed.prompt,endState:composed.endState ?? composed.storyboard?.endState ?? '',
         cameraReviewPending,cameraHandoff:undefined,
         cameraReviewStatus:cameraReviewPending ? 'pending' : composed.cameraReviewStatus,
-        needsReview:Boolean(checks.length || cameraReviewPending),
-        storyboardData:board && checks.length ? {...board,checks} : board || null,promptStyle:project.style,promptPictures:pictures,promptBindingVersion:1,
+        needsReview:Boolean(cameraReviewPending || revision && composed.needsReview),
+        promptFormat:composed.studioFormat ? 'high-drama-v1' : undefined,
+        storyboardData:!composed.studioFormat && board && checks.length ? {...board,checks} : board || null,promptStyle:project.style,promptPictures:pictures,promptBindingVersion:1,
         promptDialogueOverride:false,promptBasis:segmentBasis(updated),promptReferenceReview:referenceReviewKey(pictures),
-        promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},input.episode.id,true);
+        promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},input.episode.id,true,composed.profileUpdates);
 }
 function videoPromptOptions(){
     const planner = activeVideoPromptPlanner();
@@ -4968,9 +4968,10 @@ function resumeCameraReview(batch,episode,segment,request,llmOptions,allowWithou
     const pending = segment.cameraReviewPending;
     const {checks:questions=[],...storyboard} = segment.storyboardData || {};
     const result = {prompt:segment.prompt,storyboard,endState:segment.endState,questions,checks:pending.checks || [],
+        studioFormat:pending.studioFormat,rawBoard:pending.rawBoard,characters:pending.characters,
         compiledRefs:pending.compiledRefs,cameraPending:true,cameraPlan:pending.plan};
     const ctx = {segment,episode,project,references:segmentReferenceBindings(segment),
-        llm:request,llmOptions,message,cameraDirection:true,enforceMinCuts:true};
+        llm:request,llmOptions,message,studioFormat:pending.studioFormat,cameraDirection:true,enforceMinCuts:true};
     if(!batch?.resume?.(ctx,pending.plan,result,cameraReviewSaver(episode.id,segment.id,allowWithoutImages))){
         throw new Error('保存的镜头方案与本段不匹配，已保留首稿。请重新编排本段。');
     }
@@ -4983,7 +4984,7 @@ async function writeBatchPrompt(segment,episode,{allowWithoutImages=false,onRevi
     const resume = segment.cameraReviewPending && segment.prompt && !promptChanged(segment);
     const request = cameraRequest(episode.id,true), llmOptions = videoPromptOptions();
     const cameraBatch = cleanEngine()?.videoPrompt?.createCameraBatch?.({
-        episode,segments:[segment],project,llm:request,llmOptions,message,
+        episode,segments:[segment],project,llm:request,llmOptions,message,studioFormat:true,
     });
     if(resume) resumeCameraReview(cameraBatch,episode,segment,request,llmOptions,allowWithoutImages);
     else if(!await writePrompt(segment,episode,{allowWithoutImages,cameraBatch,cameraRequest:request,llmOptions})) return;
@@ -5020,7 +5021,7 @@ async function writePrompt(targetSeg = null,targetEp = null,promptOpts = null){
         const input = await preparePromptInputs(episode,seg,vpEng,llmOptions.planner,allowWithoutImages);
         const composed = await vpEng.composeSegmentVideoPrompt({
             segment:input.segment,episode:input.episode,references:input.references,project,llm:request,message,llmOptions,enforceMinCuts:true,
-            cameraDirection:true,cameraBatch,
+            studioFormat:true,cameraDirection:true,cameraBatch,
         });
         saveComposedPrompt(input,composed);
         savePromptQuestions(composed);
@@ -5192,42 +5193,20 @@ function isTurnaroundSingleStageWorkflow(mapping){
     return Boolean(mapping && mapping.providerKind === 'comfyui' &&
         (mapping.turnaroundSingleStage || DRAMA_COMFY_PRESETS[mapping.name]?.turnaroundSingleStage));
 }
-const CHAR_LORA_TAIL = '光影层次感，电影质感，艺术氛围，高级的氛围感，梦幻，';
+// F-07. A local workflow can route the negative text to a separate node.
+// Keep the layout and character text already selected by the studio.
 function adaptCharacterPromptForComfyTurnaround(prompt,asset,style = project?.style){
     if(asset?.kind !== 'character') return prompt;
-    if(asset.visualType === 'non_human_icon' || asset.entityType === 'voice_only') return assetPromptBody(prompt);
-    const rawBody = assetPromptBody(prompt).replace(/\r?\n\s*负面提示词[：:][\s\S]*$/u,'').trim();
-    const paragraphs = rawBody.split(/\r?\n[ \t]*\r?\n+/u).map(p=>p.trim()).filter(Boolean);
-    const filtered = [];
-    for(const para of paragraphs){
-        const isMultiViewLayout = (/(?:16\s*[:：]\s*9|横构图|横版)/.test(para) && /(?:左半幅|右半幅|正背面|多视图|四视图|三处|等高全身|三张全身)/.test(para))
-            || /(?:画面左侧是超大人物脸部胸像|水平并排\s*3\s*张全身立绘|四视图同脸)/u.test(para);
-        const isBackViewOnly = /^(?:\d+[.、\s]*)?(?:正背面|背面全身|后背视角|背面视角)/u.test(para) ||
-            (/视角为正背|正背面全身/.test(para) && !/近正面|面部|眉眼|五官|正面/.test(para));
-        if(isMultiViewLayout || isBackViewOnly) continue;
-        const cleaned = para
-            .replace(/16\s*[:：]\s*9\s*横(?:版|构图)[^。！？\n]*[。！？]?/gu,'')
-            .replace(/(?:左半幅|右半幅)[^。！？\n]*(?:近景|正背面|全身)[^。！？\n]*[。！？]?/gu,'')
-            .replace(/三处(?:均)?(?:为|是|使用)同(?:一个|一位|一次)[^。！？\n]*[。！？]?/gu,'')
-            .replace(/各视角(?:采用|均为|保持)[^。！？\n]*[。！？]?/gu,'')
-            .replace(/跨视角一致[，。]?/gu,'')
-            .replace(/\s{2,}/g,' ')
-            .trim();
-        if(cleaned) filtered.push(cleaned);
-    }
-    const singleFraming = is3dComicStyle(style)
-        ? '单人正面站立全身定妆照，三维动画电影CG渲染质感，单一主体居中完整呈现头部至鞋底与双手，纯净哑光中性浅灰色摄影棚背景，柔和均匀棚拍漫射光，无分屏、无多视图拼图。'
-        : '单人正面站立全身定妆照，真人写实电影摄影质感，单一主体居中完整呈现头部至鞋底与双手，纯净哑光中性浅灰色摄影棚背景，柔和均匀棚拍漫射光，无分屏、无多视图拼图。';
-    const bodyText = (filtered.length ? filtered.join('\n\n') : rawBody)
-        .replace(/[，,。.\s]*光影层次感[，,]电影质感[，,]艺术氛围[，,]高级的氛围感[，,]梦幻[，,。.\s]*$/u,'')
-        .trim();
-    const joined = [bodyText,singleFraming].filter(Boolean).join('\n\n').replace(/[，,。.\s]+$/u,'');
-    return is3dComicStyle(style) ? joined : joined + '，' + CHAR_LORA_TAIL;
+    const api = requireCleanEngine('assetPrompt').assetPrompt;
+    return is3dComicStyle(style) || api.isNonHumanIcon(asset)
+        ? api.stripCharacterLoraTail(prompt) : api.ensureCharacterLoraTail(prompt);
 }
 function splitPropNegativePrompt(prompt,asset,mapping){
     const text = String(prompt || '');
     const match = text.match(/\r?\n\s*负面提示词[：:]\s*([^\r\n]+)\s*$/u);
     if(asset?.kind === 'character'){
+        if(mapping?.providerKind !== 'comfyui' || (is3dComicStyle(project?.style) && !mapping.bind?.negative))
+            return {prompt:text,negativePrompt:''};
         const positive = match ? text.slice(0,match.index).trim() : text.replace(/\r?\n\s*负面提示词[：:][\s\S]*$/u,'').trim();
         const charNeg = (match && is3dComicStyle(project?.style) && mapping?.providerKind === 'comfyui' && mapping?.bind?.negative)
             ? match[1].trim() : '';
@@ -6448,7 +6427,7 @@ function videoReferences(segment,required = true,assets = project.assets){
 }
 function segmentReferenceBindings(segment,pictures = videoReferences(segment,false)){
     const inputs = new Map(pictures.map((ref,index)=>[ref.asset,{...ref,picture:index+1}]));
-    const ids = [...inputs.keys(),...visualAssetIds(segment).filter(id=>!inputs.has(id))];
+    const ids = [...inputs.keys(),...(segment.assets || []).filter(id=>!inputs.has(id))];
     let subject = 0;
     return ids.flatMap(id=>{
         const asset = project.assets.find(item=>item.id === id);
@@ -6938,19 +6917,8 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
             const identityRefs = identityRef && supportsImg2Img
                 ? [{asset:identityRef.asset,version:identityRef.version,url:identityRef.url,role:'character',name:identityRef.name}]
                 : [];
-            const identityLockDirective = identityRefs.length
-                ? (identityRef.ageShift
-                    ? '以参考图中的「'+identityRef.name+'」为人物原型进行图生图：保留其核心五官骨相、脸型轮廓与面部神韵辨识度，严禁改变性别，按以下设定调整至目标年龄阶段与对应服装发型，保持 16:9 横版多视图定妆构图（左侧胸腰以上近景、右侧近正面与正背面等高全身）。'
-                    : '以参考图中的「'+identityRef.name+'」为同一人物进行图生图换装：严格锁定参考图人物的面部五官、脸型、发色、肤色与整体气质完全不变，严禁换脸或改变性别年龄，仅按以下设定更换服装与发态，保持 16:9 横版多视图定妆构图（左侧胸腰以上近景、右侧近正面与正背面等高全身）。')
-                : '';
-            const appearance = asset.kind === 'character' && asset.appearance
-                ? '本图展示'+(asset.characterName || asset.name)+'的指定造型：'+asset.appearance+'。' : '';
-            const useGpt3dImageOverride = is3dComicStyle(project.style) && asset.kind === 'character' && mapping.providerKind === 'gpt-image' && Boolean(String(asset.imagePrompt || '').trim());
-            const basePromptText = useGpt3dImageOverride
-                ? String(asset.imagePrompt).trim()
-                : [identityLockDirective,appearance,asset.prompt].filter(Boolean).join('\n\n');
-            const formattedPrompt = formatAssetPrompt(asset,basePromptText);
-            const adaptedPrompt = isTurnaroundSingleStageWorkflow(mapping)
+            const formattedPrompt = effectiveAssetImagePrompt(asset,mapping);
+            const adaptedPrompt = mapping.providerKind === 'comfyui'
                 ? adaptCharacterPromptForComfyTurnaround(formattedPrompt,asset,project.style)
                 : formattedPrompt;
             const {prompt,negativePrompt} = splitPropNegativePrompt(adaptedPrompt,asset,mapping);
@@ -7080,7 +7048,7 @@ async function dispatchAssetImages(episode,queue,concurrency,onStart,onSettled){
     const api = queue.some(a=>a.kind==='character' && !pendingImage(a)) && cleanEngine()?.castContinuity;
     if(api){
         const fresh = project.episodes.find(e=>e.id===episode.id) || episode;
-        const unresolved = api.proposals(project,fresh);
+        const unresolved = fresh.division ? [] : api.proposals(project,fresh);
         for(const item of queue){
             const current = project.assets.find(a=>a.id===item.id);
             if(item.kind!=='character' || pendingImage(current)) continue;
@@ -7090,7 +7058,7 @@ async function dispatchAssetImages(episode,queue,concurrency,onStart,onSettled){
         }
     }
     for(const asset of queue) setAssetImageState(asset.id,'queued','等待生成');
-    // 若同批队列中既有某角色的基础主造型、又有其衍生换装/浴袍造型，则将衍生造型放入第 2 波，确保第 1 波主造型落图后第 2 波自动走图生图锁脸！
+    // 已关联的衍生卡等待基础图可用。
     const queuedBases = queue.filter(baseCharacterLook);
     const wave1 = [];
     const wave2 = [];
@@ -7289,8 +7257,8 @@ function prepareSegmentVideo(segment,allowDraftSave = false,episode = null,{dire
     }
     const input = automaticHeader || seg.promptBindingVersion ? editorPrompt : compileVideoPictures(editorPrompt,uploads);
     const prompt = requireCleanEngine('core').core.compileSubmissionPrompt({
-        editorPrompt:input, project, segment:seg,
-        assets:project.assets.filter(asset=>seg.assets.includes(asset.id) && !usesTextReference(seg,asset)),
+        editorPrompt:input, project, segment:seg,referenceLimit:segmentImageLimit(),submission:true,
+        assets:project.assets.filter(asset=>seg.assets.includes(asset.id) && (seg.promptFormat==='high-drama-v1' || !usesTextReference(seg,asset))),
         refs:automaticHeader ? uploads : [],
     });
     const snapshot = {basis:segmentBasis(seg),seconds:seg.seconds,ratio:project.ratio,style:project.style,references:refs,routeKey,chenyu,prompt,editorPrompt,

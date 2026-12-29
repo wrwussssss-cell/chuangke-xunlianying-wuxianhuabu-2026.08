@@ -37,7 +37,7 @@ function stationBindings(prefix='seg') {
 function packed(plan,lines,parts,catalog=assets) {
     const beats=plan.fitStudioProposals(lines,parts,15,catalog);
     const segments=beats.map((p,i)=>({...p,id:String(i),assets:p.assetIds,dialogue:[],spokenChars:0,
-        source:lines.slice(p.startLine-1,p.endLine).map(l=>l.text).join('\n\n'),
+        source:lines.slice(p.startLine-1,p.endLine).map(l=>l.text).join('\n'),
         seconds:plan.durationFor(lines.slice(p.startLine-1,p.endLine))}));
     return structuredClone(plan.finishStudioDivision(lines,beats,segments,catalog));
 }
@@ -50,59 +50,69 @@ function isolatedPlan(scriptText,respond) {
         uid:()=> 's'+(++seq), llm:async(_,user)=>({segments:respond(user)})});
 }
 
-test('缺少一个结束行号先纠错，恢复完整行号后按原文取回全部对白',async()=>{
+test('最后一拍自动收至末行，按原文取回全部对白且不追加请求',async()=>{
     const calls=[];
     const out=await isolatedPlan(fiveRows.join('\n'),user=>{
         calls.push(user);
         return calls.length===1 ? [{startLine:1,endLine:3},{startLine:4}] :
             [{startLine:'1',endLine:'3'},{startLine:'4',endLine:'5'}];
     });
-    assert.equal(calls.length,2);
-    assert.match(calls[1],/第 2 段.*endLine/);
+    assert.equal(calls.length,1);
+    assert.deepEqual(structuredClone(out.segments.map(s=>[s.startLine,s.endLine])),[[1,3],[4,5]]);
     assert.deepEqual(out.segments.flatMap(s=>s.source.split(/\n+/u)).join('\n'),fiveRows.join('\n'));
     assert.equal(out.segments.flatMap(s=>s.dialogue.map(l=>l.speaker+l.text)).join('/'),'阿甲不要走！/阿乙我会回来的。');
 });
 
-test('混合格式、空正文、伪行号、旧正文不全都不能保存成空段或错段',async()=>{
+test('3.0.9 只按 endLine 确定提案范围，绝不采信模型重述的正文；没有任何提案时返修一次',async()=>{
     const text=fiveRows.join('\n');
-    for (const invalid of [
-        [{startLine:1,endLine:3},{startLine:4}],
-        [{startLine:1,endLine:3},{source:fiveRows.slice(3).join('\n')}],
-        [{title:'未给行号'}],[null],[{source:'  '}],[{source:'△她跑了。'}],
+    for (const rows of [
+        [{endLine:3},{source:'篡改'}],[{title:'未给行号'}],[{source:'  '}],[{source:'△她跑了。'}],
         [{source:fiveRows.slice(0,4).join('\n')}],
-        ...[null,false,'',' ','2.5',{},[1]].map(value=>[{startLine:value,endLine:5,source:text}]),
+        ...[null,false,'',' ','2.5',{},[1]].map(value=>[{startLine:value,endLine:5,source:'篡改'}]),
     ]) {
         let calls=0;
-        await assert.rejects(isolatedPlan(text,()=>{calls++;return invalid;}),/原稿已保留/);
-        assert.equal(calls,3);
+        const result=await isolatedPlan(text,()=>{calls++;return rows;});
+        assert.equal(result.segments.map(s=>s.source).join('\n'),text);
+        assert.equal(calls,1);
+    }
+    for (const rows of [[],[null]]) {
+        let calls=0;
+        await assert.rejects(isolatedPlan(text,()=>{calls++;return rows;}),/原内容和候选已保留/);
+        assert.equal(calls,2);
     }
 });
 
-test('旧版正文允许省略场次和人物表，保留真实的重复对白和声源，去重不能损失原文',async()=>{
+test('无 endLine 时忽略旧版重述，原剧本的重复对白与内心声按出现次数保留',async()=>{
     const repeated='阿甲：不要走！';
     const end='阿乙内心声：我会回来的。';
     const script=[...fiveRows.slice(0,3),repeated,repeated,end].join('\n');
     const out=await isolatedPlan(script,()=>[
         {source:fiveRows[2]}, {source:repeated},{source:repeated},{source:end},
     ]);
-    assert.equal(out.segments.length,4);
-    assert.equal(out.segments[3].dialogue[0].mode,'inner');
+    assert.equal(out.segments.length,1);
+    assert.equal(out.segments[0].source,script);
+    assert.equal(out.segments[0].dialogue.length,3);
+    assert.equal(out.segments[0].dialogue[2].mode,'inner');
     const legacy=await isolatedPlan(fiveRows.join('\n'),()=>[
         {source:fiveRows[2]},{source:repeated},{source:repeated},{source:fiveRows[4]},
     ]);
-    assert.equal(legacy.segments.length,3);
-    assert.equal(legacy.segments[2].dialogue[0].text,'我会回来的。');
+    assert.equal(legacy.segments.length,1);
+    assert.equal(legacy.segments[0].dialogue.length,2);
+    assert.equal(legacy.segments[0].dialogue[1].text,'我会回来的。');
 });
 
-test('旧正文超过四千字保留尾句，超过解析器长度上限明确拒绝且不发送半集',async()=>{
+test('长动作与长对白按原估时断开，超五万字正文仍完整发出并取回尾句',async()=>{
     const body='△'+'跑'.repeat(4500)+'。\n阿乙：'+'等'.repeat(1001)+'到了。';
     const legacy=await isolatedPlan(body,()=>[{source:body}]);
-    assert.equal(legacy.segments[0].source,body);
-    assert.ok(legacy.segments[0].dialogue[0].text.endsWith('到了。'));
+    assert.equal(legacy.segments.map(s=>s.source).join('\n'),body);
+    assert.ok(legacy.segments.at(-1).dialogue[0].text.endsWith('到了。'));
     const long='△'+'跑'.repeat(50000)+'。\n阿乙：终于到了。';
-    let calls=0;
-    await assert.rejects(isolatedPlan(long,()=>{calls++;return [];}),/50,000.*已保留全文/);
-    assert.equal(calls,0);
+    const result=await isolatedPlan(long,user=>{
+        const request=JSON.parse(user.slice(user.indexOf('{')));
+        assert.equal(request.lines.map(row=>row.text).join('\n'),long);
+        return [{endLine:2}];
+    });
+    assert.equal(result.segments.map(s=>s.source).join('\n'),long);
 });
 
 async function plan(binding) {
@@ -128,15 +138,15 @@ test('装段保留真实多拍拍点，二次绑定和持久化后仍对齐原�
         return {bindings:stationBindings()};
     });
     assert.equal(request.segments.length,4);
-    assert.deepEqual(request.segments.map(b=>b.sourceText),[lines.slice(0,3).join('\n\n'),...lines.slice(3)]);
+    assert.deepEqual(request.segments.map(b=>b.sourceText),[lines.slice(0,3).join('\n'),...lines.slice(3)]);
     assert.ok(!request.segments[2].candidateAssetIds.includes('letter'));
     assert.deepEqual(segments.map(s => [s.startLine,s.endLine,s.seconds]), [[1,5,5],[6,6,5]]);
     const [first,last] = JSON.parse(JSON.stringify(segments));
     assert.deepEqual(first.assets,['hall','actor','letter']);
-    assert.equal(first.plannedBeats.map(b => b.sourceText).join('\n\n'),first.source);
-    assert.deepEqual(first.plannedBeats.map(b => b.sourceText),[lines.slice(0,3).join('\n\n'),lines[3],lines[4]]);
+    assert.equal(first.plannedBeats.map(b => b.sourceText).join('\n'),first.source);
+    assert.deepEqual(first.plannedBeats.map(b => b.sourceText),[lines.slice(0,3).join('\n'),lines[3],lines[4]]);
     assert.deepEqual(first.plannedBeats.map(b => b.assetIds),[['hall','actor'],['hall','actor'],['hall','actor','letter']]);
-    assert.ok(first.plannedBeats.every(b => b.duration > 0 && b.duration < 5));
+    assert.ok(first.plannedBeats.every(b => Object.keys(b).sort().join() === 'assetIds,sourceText'));
     assert.equal(first.dialogue[0].text,'走了。');
     assert.ok(!('plannedBeats' in last));
 });
@@ -150,7 +160,7 @@ test('正式绑定未返回完整拍点时停止，不能把候选当作已核�
     await assert.rejects(plan(()=>{ throw new Error('离线模拟断线'); }),/断线/);
     for (const invalid of [{propIds:['actor']},{sceneIds:['hall']},{characterIds:['actor','actor']},
         {presence:{presentCharacterIds:['actor'],departedCharacterIds:['actor']}}]) {
-        await assert.rejects(plan(()=>({bindings:bindings.map((b,i)=>i?b:{...b,...invalid})})),/无效/);
+        await assert.rejects(plan(()=>({bindings:bindings.map((b,i)=>i?b:{...b,...invalid})})),/无效|必须使用已有|主场景必须/);
     }
 });
 
@@ -252,7 +262,7 @@ test('先拆超长拍再并相邻短拍，仅记录实际装入本段的行，�
     const fitted = packed(plan,parsed,[
         {startLine:1,endLine:3,title:'前半',assetIds:['hall','actor']},
         {startLine:4,endLine:4,title:'后半',assetIds:['hall','actor']},
-        {startLine:5,endLine:5,title:'结尾',boundary:'break',assetIds:['hall','actor']},
+        {startLine:5,endLine:5,title:'结尾',boundaryBefore:'break',assetIds:['hall','actor']},
     ]);
     assert.deepEqual(fitted.map(s => [s.startLine,s.endLine,s.seconds]),[[1,2,13],[3,4,13],[5,5,7]]);
     assert.deepEqual(fitted[1].plannedBeats.map(b => b.sourceText),text.slice(2,4));
@@ -274,12 +284,11 @@ test('VSe 只合并有可用场景的短拍，不以虚构场景、已移除场�
     }
     assert.equal(plan.findSceneForHeading([{id:'s',kind:'scene',name:'车站（夜）'}],
         {sceneName:'车站', timeOfDay:'日'}),null);
-    const [combined] = packed(plan,script.parseScriptLines(lines.slice(0,4).join('\n')),[
-        {startLine:1,endLine:3,assetIds:['actor'],start:'进门',end:'错位'},
-        {startLine:4,endLine:4,assetIds:['hall'],end:'告别',boundaryAfter:'scene'},
+    const unbound = packed(plan,script.parseScriptLines(lines.slice(0,4).join('\n')),[
+        {endLine:3,assetIds:['actor']},{endLine:4,assetIds:['hall']},
     ]);
-    assert.equal(combined.endLine,4);
-    assert.deepEqual([combined.start,combined.end,combined.boundaryAfter],['进门','告别','scene']);
+    assert.deepEqual(unbound.map(s=>s.endLine),[3,4]);
+    assert.match(unbound[1].shortReason,/缺少主场景/);
 });
 
 test('显式缺场景不回填旧图，段内实际切换场景不被上一段场头覆盖，问题随计划保存', async () => {
@@ -323,7 +332,7 @@ test('绑定使用本次拆段正文与完整场景定义，重复回包不以�
                 {segmentId:'s',primarySceneId:null},
             ]};
         },
-    }),/各返回一项/);
+    }),/覆盖本集每个段落一次/);
     assert.equal(payload.episodeScript,scriptText);
     assert.equal(payload.assets[0].description,description);
 });
@@ -382,10 +391,10 @@ test('同一闪回只首拍有标记，动作和内心声连续装段。段内�
     const project = {assets:[...assets,{id:'memory',kind:'scene',name:'儿时的卧室'}],episodes:[episode]};
     const proposals = [
         {startLine:1,endLine:3,assetIds:['A01','A02']},
-        {startLine:4,endLine:4,assetIds:['A04','A02','A03']},
+        {startLine:4,endLine:4,boundaryBefore:'break',reason:'进入闪回',assetIds:['A04','A02','A03']},
         {startLine:5,endLine:6,assetIds:['A04','A02']},
         {startLine:7,endLine:7,assetIds:['A04','A02']},
-        {startLine:8,endLine:9,assetIds:['A01','A02']},
+        {startLine:8,endLine:9,boundaryBefore:'break',reason:'结束闪回',assetIds:['A01','A02']},
     ];
     let seq=0;
     const result = await engine.plan.planEpisodeAndAssets({
@@ -430,7 +439,7 @@ test('普通对白编排收到完整拍点和独立的段末在场记录', async
     assert.deepEqual(segment.presence.presentCharacterIds,['past','deleted','hall','actor']);
 });
 
-test('同地点的显式回切、手动硬断点与新场次都分开，台词提到闪回和普通反打不另拆', () => {
+test('只按 boundaryBefore 硬断点切，回切、新场次、台词提到闪回和普通反打不自行拆分', () => {
     const {script,plan} = load();
     const cuts = (end,extra={}) => {
         const parsed = script.parseScriptLines(['△她抬起手。','△（闪回）她扶住旧门。','△她敲了两下。',end].join('\n'));
@@ -439,9 +448,9 @@ test('同地点的显式回切、手动硬断点与新场次都分开，台词�
         return structuredClone(result.map(s=>[s.startLine,s.endLine]));
     };
     for (const end of ['△（闪回结束）她睁眼。','△（切回）她收起手。','△画面回到现实。','1-2、车站 夜 外']) {
-        assert.deepEqual(cuts(end),[[1,1],[2,3],[4,4]]);
+        assert.deepEqual(cuts(end),[[1,4]]);
     }
-    assert.deepEqual(cuts('△她继续敲门。',{boundary:'break'}),[[1,1],[2,3],[4,4]]);
+    assert.deepEqual(cuts('△她继续敲门。',{boundaryBefore:'break'}),[[1,3],[4,4]]);
     const parsed = script.parseScriptLines('△她摇头。\n艾琳：这段闪回很好看。\n△镜头切回她的手。');
     assert.equal(packed(plan,parsed,parsed.map(l=>({startLine:l.line,endLine:l.line,assetIds:['hall']}))).length,1);
 });

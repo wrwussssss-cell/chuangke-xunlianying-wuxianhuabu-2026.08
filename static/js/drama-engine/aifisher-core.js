@@ -437,9 +437,265 @@
         return present.length ? '，按原文清晰显示「' + [...new Set(present)].join('」「') + '」' : '';
     }
 
+    // 3.0.9 ZQ and ZV share the same ordered cast, independent of upload order.
+    // A pin precedes the voice-only check. Global adoption alone does not pin an image.
+    function studioVersion(asset,segment,voiceOnly) {
+        const pinned=segment?.versions?.[asset.id] || segment?.pinnedImages?.[asset.id];
+        const versions=asset.mediaVersions ?? asset.versions ?? [];
+        const version=id=>id && !asset.removedVersionIds?.includes(id) && versions.find(v=>v.id===id);
+        let selected=version(pinned);
+        if (!selected && !voiceOnly) {
+            const adopted=version(asset.adoptedVersionId ?? asset.adopted);
+            if (adopted && (asset.mediaVersions ? adopted.assetRevision===asset.revision : true)) selected=adopted;
+        }
+        return asset.archived ? null : selected;
+    }
+
+    function studioAppearance(asset,segment,voiceOnly) {
+        const selected=studioVersion(asset,segment,voiceOnly);
+        if (!selected) return '';
+        if (selected.visualDescriptionUrl && selected.visualDescriptionUrl!==selected.url) return '';
+        return selected.appearance?.description || selected.visualDescription ||
+            (asset.kind==='scene' && (!selected.photoLayoutUrl || selected.photoLayoutUrl===selected.url) && selected.photoLayout) || '';
+    }
+
+    function studioEnglishName(value) {
+        if (typeof value!=='string') return '';
+        const name=value.normalize('NFKC').normalize('NFD').replace(/\p{M}/gu,'')
+            .replace(/([a-z])([A-Z])/g,'$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g,'$1 $2')
+            .replace(/['"\x60´‘’‚‛“”„‟′″ʹʺʻʼʽˈ]/gu,'').split(/[^A-Za-z]+/u)
+            .filter(Boolean).map(w=>w[0].toUpperCase()+w.slice(1).toLowerCase()).join(' ');
+        if (name.length<=100) return name;
+        const end=name.slice(0,101).lastIndexOf(' ');
+        return name.slice(0,end<0?100:end);
+    }
+
+    // Lte checks explicit shot IDs before its original action fallback.
+    function studioVisible(shot,asset) {
+        if (shot.messageVisual?.characterId===asset.id) return true;
+        if (Array.isArray(shot.visibleCharacterIds)) return shot.visibleCharacterIds.includes(asset.id);
+        const name=asset.name?.trim();
+        if (!name || name.length<2 || typeof shot.action!=='string') return false;
+        const action=shot.action.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu,'');
+        const at=action.indexOf(name);
+        return at>=0 && /^(?:抬手|抬头|推开|推门|站在|走进|走出|转身|伸手|点头|摇头|蹲下|睁开|捂住)/u.test(action.slice(at+name.length).trimStart());
+    }
+
+    function studioReferences(segment,board,assets) {
+        const byId=new Map(assets.map(a=>[a.id,a]));
+        const assetIds=segment.assets ?? segment.assetIds ?? [];
+        const scenes=new Set([board.sceneId,...board.shots.map(s=>s.sceneId)].filter(Boolean));
+        const ids=[...board.characterIds,...scenes,...assetIds.filter(id=>byId.get(id)?.kind==='prop')];
+        let index=0;
+        return ids.map(id=>{
+            const asset=byId.get(id);
+            if (!asset || asset.archived) throw new Error('本段资产不存在或已归档：'+id);
+            const inlineText=asset.referenceMode==='text' && !segment.versions?.[id] && !segment.pinnedImages?.[id];
+            const voiceOnlyInSegment=asset.kind==='character' && Boolean(board.voiceOnlyCharacterIds?.includes(id)) &&
+                !board.shots.some(shot=>studioVisible(shot,asset));
+            return {id,kind:asset.kind,subject:inlineText?null:++index,name:asset.name,inlineText,voiceOnlyInSegment,
+                englishName:asset.englishName,voice:asset.voice,asset};
+        });
+    }
+
+    function studioHeader(entries,{segment,project,pictures=new Map(),voices=new Map(),describe=false,
+        messageSenders=new Set(),withSheet=false,legacyCast=false,originalVoiceOnly=false}={}) {
+        const visual=[], remote=[];
+        const byId=new Map((project?.assets || []).map(a=>[a.id,a]));
+        for (const item of entries) {
+            if (item.inlineText) continue;
+            const {asset:a,subject:k,id}=item, pic=pictures.get(id), audio=voices.get(id);
+            const offscreen=!legacyCast && (originalVoiceOnly ? segment.storyboardData?.voiceOnlyCharacterIds?.includes(id) : item.voiceOnlyInSegment);
+            const look=studioAppearance(a,segment,item.voiceOnlyInSegment);
+            const image=pic?'<Picture '+pic+'>中的':'';
+            if (a.kind!=='character') {
+                const desc=describe && a.description?.trim()?'，'+a.description.trim().replace(/\s+/gu,' '):'';
+                const evidence=describe && readableEvidence(a,segment);
+                const suffix=a.kind==='scene' && look?'。以参考图所示布局为准：'+look:evidence || (pic?'':desc);
+                visual.push('<Subject '+k+'>是'+image+a.name+(a.kind==='scene'?'场景':'道具')+suffix+'。');
+                continue;
+            }
+            const tag='<Subject'+k+'>', speaker='S'+k;
+            const voice=SYSTEM_SOURCE.test(a.name.trim())?systemVoiceText(project):String(a.voice || '').trim().replace(/\s*[\r\n]+\s*/gu,'');
+            let sound=speaker+'始终使用一种固定的声音：'+voice+'。';
+            if (audio) {
+                const ref='<Audio '+audio+'>';
+                sound=ref+'是'+tag+'的声音音色参考（一段人声）：'+speaker+'说话时只参考'+ref+'的音色，不复用'+ref+'里的内容；情绪与语速服从本段表演。';
+            } else if (!describe && a.voiceSample) {
+                sound='上传的参考音频「'+(a.voiceSample.name || '角色声音')+'」是'+tag+'的声音音色参考（一段人声）：'+speaker+'说话时只参考它的音色，不复用它里面的内容；情绪与语速服从本段表演。';
+            }
+            if (messageSenders.has(id)) sound+='标记为画外音的消息由'+speaker+'朗读，画面中的人物不对口型。';
+            if (offscreen) {
+                remote.push(tag+a.name+'是画外声音来源。本段仅闻其声，该人物始终不出镜。'+(pic?'<Picture '+pic+'>为本段手选的该角色参考。':'')+
+                    '\n'+tag+'，'+speaker+' 为画外声。'+sound);
+                continue;
+            }
+            const prompt=String(a.prompt || a.description || '').trim();
+            const unwrapped=withSheet?prompt:(engine.assetPrompt?.withoutGpt3dSheet?.(prompt) ?? prompt);
+            const definition=look ? (pic?image+'人物，':a.name+'，')+look :
+                pic ? image+'人物，保留其面部、发型、服装和关键配饰' : a.name+'，'+unwrapped.replace(/\s+/gu,' ');
+            visual.push(tag+studioEnglishName(a.englishName)+'是'+definition+'。\n'+tag+'，'+speaker+' 永远是说话人。'+sound);
+        }
+        for (const [id,index] of pictures) {
+            const a=byId.get(id);
+            if (a?.kind==='character' && !entries.some(r=>r.id===id)) {
+                visual.push('镜头中'+a.name+'的外观使用<Picture '+index+'>。'+studioAppearance(a,segment,false));
+            }
+        }
+        return [...visual,...remote].join('\n\n');
+    }
+
+    function studioTail(segment,entries) {
+        return entries.some(r=>readableEvidence(r.asset,segment)) ? videoPromptTail : legacyTail;
+    }
+
+    // 3.0.9 Jye normalizes the editable body, never the asset map.
+    function cleanStudioText(prompt,endState) {
+        let text=stripSubmissionStyle(prompt).replace(/\r\n?/gu,'\n');
+        const mark='\n末帧状态：', at=text.indexOf(mark);
+        if (at>=0 && /^\[Shot [1-9]\d*\]$/mu.test(text.slice(0,at))) {
+            const suffix=text.slice(at+mark.length);
+            const state=String(endState || '').trim().replace(/\r\n?/gu,'\n');
+            const length=state && (suffix===state || suffix.startsWith(state+'\n')) ? state.length : suffix.split('\n',1)[0].length;
+            text=text.slice(0,at)+suffix.slice(length);
+        }
+        let n=0;
+        text=text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu,'')
+            .replace(/^\[Shot [1-9]\d*\]$/gmu,()=>'[Shot '+(++n)+']').trimEnd();
+        const end=text.lastIndexOf('【禁止项】');
+        return (end<0?text:text.slice(0,end)).trimEnd();
+    }
+
+    // 3.0.9 P0 / qye. The input is editable text, including legacy multi-line voiceover cues.
+    function checkStudioText(value,field) {
+        if (!value?.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(value))
+            throw new Error(field+'不能为空或包含控制字符');
+        if (/<\/?(?:Subject|Picture|Audio|Video|d)(?:\s|\d|>)|\b(?:Picture|Audio|Video)\s*\d+\b|\[Shot\s|【禁止项】|【强制声明】|人物站位[：:]|末帧状态[：:]/iu.test(value))
+            throw new Error(field+'不能嵌入提示词格式标记');
+    }
+
+    function checkStudioBody(body,entries,board) {
+        const shots=body.split(/^\[Shot [1-9]\d*\]$/gmu);
+        const mark='\n\n人物站位：';
+        if (!body.startsWith(mark)) throw new Error('提示词缺少人物站位，请重写提示词');
+        if (shots.length<2 || shots.length>31) throw new Error('提示词需要 1–30 个 Shot 镜头');
+        checkStudioText(shots[0].slice(mark.length),'人物站位');
+        const numbered=new Map(entries.filter(r=>r.subject).map(r=>[r.subject,r]));
+        for (let i=1;i<shots.length;i++) {
+            const action=[],lines=shots[i].trim().split('\n');
+            for (let j=0;j<lines.length;j++) {
+                const line=lines[j], off=line==='画外音';
+                const cue=off ? lines[++j] || '' : line;
+                if (off && !cue.startsWith('<Subject')) throw new Error('画外音后必须紧接人物说话标记');
+                const scene=/^画面切[到回]<Subject ([1-9]\d*)>([^<>\n]+)场景。$/u.exec(line);
+                if (scene) {
+                    const ref=numbered.get(+scene[1]);
+                    if (ref?.kind!=='scene' || ref.name.trim()!==scene[2])
+                        throw new Error('镜头切换的场景编号或名称与本段场景引用不一致，请核对提示词');
+                    continue;
+                }
+                const speaker=/^<Subject ([1-9]\d*)> \(S([1-9]\d*)\) says:$/u.exec(cue);
+                if (off && !speaker) throw new Error('画外音说话人标记格式无效');
+                if (!speaker) {
+                    action.push(line);
+                    continue;
+                }
+                const ref=numbered.get(+speaker[1]);
+                if (board.voiceOnlyCharacterIds?.includes(ref?.id) && !off)
+                    throw new Error('纯画外声人物的台词必须保留画外音标记。');
+                if (ref?.kind!=='character' || speaker[1]!==speaker[2])
+                    throw new Error('对白 Subject 与固定说话人不对应，场景和道具不能说话');
+                const text=/^<d>\[Chinese\](.+)<\/d>$/u.exec(lines[++j] || '');
+                if (!text) throw new Error('每句对白必须紧接一行 <d>[Chinese]台词</d>');
+                checkStudioText(text[1],'对白');
+            }
+            checkStudioText(action.join('\n'),'镜头 '+i+'画面动作');
+        }
+    }
+
+    function submitStudioPrompt({editorPrompt,assets,refs,audioRefs,segment,project,style,submission,referenceLimit}) {
+        const board=segment.storyboardData;
+        const ids=new Set(segment.assets ?? segment.assetIds ?? []);
+        // pc also accepts a board actor absent from the original selection.
+        for (const card of project?.assets || []) {
+            if (card.kind==='character' && !card.archived && !ids.has(card.id) &&
+                (board.characterIds.includes(card.id) || board.shots.some(s=>studioVisible(s,card)))) ids.add(card.id);
+        }
+        const selected=new Map([...assets,...(project?.assets || [])].filter(a=>ids.has(a.id)).map(a=>[a.id,a]));
+        if (refs.length>referenceLimit) throw new Error(referenceLimit===6?'出镜人物和已选参考图合计超过6张，请调整本段参考图。':
+            '本段最多可提交 '+referenceLimit+' 张参考图。');
+        const entries=studioReferences({...segment,assets:[...ids]},board,[...selected.values()]);
+        if ((submission || refs.length) && referenceLimit===6) {
+            for (const id of ids) {
+                const a=selected.get(id);
+                if (a?.kind!=='character' || a.archived || entries.some(r=>r.id===id && r.inlineText)) continue;
+                const voice=entries.find(r=>r.id===id)?.voiceOnlyInSegment;
+                const adopted=studioVersion(a,segment,voice)?.id;
+                if (adopted && !refs.some(r=>(r.asset ?? r.assetId)===id &&
+                    (!(r.version || r.versionId) || (r.version || r.versionId)===adopted)))
+                    throw new Error('出镜人物「'+a.name+'」所选图片未随本段提交，请核对本段引用。');
+            }
+        }
+        if (typeof editorPrompt!=='string' || !editorPrompt.trim()) throw new Error('视频提示词为空');
+        const submitted=cleanStudioText(editorPrompt,board.endState);
+        if (/<\/?(?:Picture|Audio|Video)(?:\s|\d|>)|\b(?:Picture|Audio|Video)\s*\d+\b/iu.test(submitted))
+            throw new Error('图片编号由实际上传资产自动绑定，请移除手写的 Picture、Audio 或 Video 标记');
+        const boundary=submitted.indexOf('\n\n人物站位：');
+        const start=boundary<0 && submitted.startsWith('人物站位：') && entries.every(r=>r.inlineText)?0:boundary;
+        const withoutVoice=text=>text.split('\n').filter(line=>!/^<Subject\d+>，S\d+ (?:永远是说话人|为画外声)。/u.test(line)).join('\n');
+        const match=extra=>withoutVoice(studioHeader(entries,{segment,project,...extra}))===withoutVoice(submitted.slice(0,start));
+        if (start<0 || ![{}, {originalVoiceOnly:true}, {legacyCast:true}, {legacyCast:true,withSheet:true}].some(match)) {
+            throw new Error('人物、固定声线或资产映射已变更，请重写提示词；不要直接修改提示词的资产映射区');
+        }
+        const index=(list,audio)=>{
+            const map=new Map();
+            const type=audio?'参考音频':'参考图片';
+            if (!Array.isArray(list)) throw new Error(type+'列表无效');
+            for (const item of list) {
+                const id=item?.asset ?? item?.assetId ?? item?.mediaId;
+                if (!selected.has(id) || map.has(id) || entries.some(r=>r.id===id && r.inlineText) ||
+                    (audio && !board.characterIds.includes(id))) throw new Error(type+'资产重复或不属于本段');
+                map.set(id,map.size+1);
+            }
+            return map;
+        };
+        const pictures=index(refs,false), voices=index(audioRefs,true);
+        const messageSenders=new Set();
+        const source=segment.source || segment.sourceText || '';
+        const cast=entries.filter(r=>r.kind==='character');
+        const names=cast.map(r=>r.name);
+        const {performanceLines,studioLine}=engine.script;
+        for (const line of performanceLines(source,names).map(studioLine)) {
+            if (!line.label?.includes('消息画外音')) continue;
+            const senders=cast.filter(r=>r.name.trim()===line.speaker);
+            if (senders.length===1) messageSenders.add(senders[0].id);
+        }
+        let body=(start===0?'\n\n':'')+submitted.slice(start);
+        body=body.replace(/^(<Subject [1-9]\d*> \(S[1-9]\d*\))[ \t]*says in an off-screen voiceover:[ \t]*(<d>\[Chinese\].+<\/d>)$/gmu,'画外音\n$1 says:\n$2');
+        checkStudioBody(body,entries,board);
+        for (const voice of Object.values(SYSTEM_VOICES))
+            body=body.replaceAll('系统音（画外，'+voice+'）','系统音（画外，'+systemVoiceText(project)+'）');
+        body=body.replace(/^(?:画外音\n)?<Subject (\d+)> \(S\1\) says:/gmu,(line,n)=>{
+            const audio=voices.get(entries.find(r=>r.subject===+n)?.id);
+            return audio?'<Subject '+n+'>这句话的声音音色参考<Audio '+audio+'>。\n'+line:line;
+        });
+        body=body.replace(/^画外音\n(<Subject [1-9]\d*> \(S[1-9]\d*\)) says:\n(<d>\[Chinese\].+<\/d>)$/gmu,'$1 says in an off-screen voiceover: $2');
+        const header=studioHeader(entries,{segment,project,describe:true,pictures,voices,messageSenders});
+        const styleBlock=/^(?:3d|3D\s*漫剧)$/iu.test(style)?STYLE_3D+'\n\n':'';
+        const result=header+body+'\n\n'+styleBlock+studioTail(segment,entries);
+        if (submission) {
+            const bytes = new TextEncoder().encode(result).length;
+            if (bytes>10000) throw new Error('视频提示词过长，合计 '+bytes+' 个 UTF-8 字节，上限为 10,000 字节（约 3,300 个常用汉字）。请精简分镜描述或引用的资产设定后重新生成');
+        }
+        return result;
+    }
+
     // The editor lists subjects in dramatic order (including voices without pictures).
     // A provider receives independently ordered uploads. Never infer one index from the other.
-    function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], segment, project, style = project?.style}) {
+    function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], segment, project, style = project?.style ?? project?.settings?.artStyle, submission=false, referenceLimit=6}) {
+        if (segment?.promptFormat==='high-drama-v1' && segment.storyboardData) {
+            return submitStudioPrompt({editorPrompt,assets,refs,audioRefs,segment,project,style,submission,referenceLimit});
+        }
         if (refs.length > 8) throw new Error('本段最多可提交 8 张参考图。');
         const text = stripSubmissionStyle(editorPrompt);
         const isInline = asset => asset.referenceMode === 'text' && !segment?.versions?.[asset.id];
@@ -476,7 +732,7 @@
             if (numbers.has(number)) throw new Error('Subject ' + number + ' 重复声明，请核对本段引用。');
             numbers.add(number);
             const picture = pictures.get(asset.id), audio = voices.get(asset.id);
-            if (offscreen && picture) throw new Error('「' + asset.name + '」仅为画外声音，不能绑定人物图片。');
+            if (offscreen && picture && !segment?.versions?.[asset.id]) throw new Error('「' + asset.name + '」仅为画外声音，不能绑定人物图片。');
             if (bound.has(asset.id) && (picture || audio)) throw new Error('「' + asset.name + '」在提示词中重复绑定。');
             const image = picture ? '<Picture ' + picture + '>中的' : '';
             bound.add(asset.id);
@@ -522,7 +778,7 @@
 
     engine.core = {
         videoProhibitions,videoDeclaration,legacyVideoProhibitions,legacyVideoDeclaration,videoPromptTail,
-        stripSubmissionStyle,editorSubjectNumbers,
+        stripSubmissionStyle,editorSubjectNumbers,studioEnglishName,studioReferences,studioHeader,studioVisible,studioTail,
         pictureAppearance,
         soundSource,
         findInlineSubject,

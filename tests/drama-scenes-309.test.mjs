@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import {projection} from './helpers/exit-plan.mjs';
 import { runInNewContext } from 'node:vm';
 
 const read = file => readFileSync(new URL('../static/'+file,import.meta.url),'utf8');
@@ -42,6 +43,13 @@ test('3.0.9 整理按非空行编号，结构化场次还原 Skill 第七节的�
         return example();
     });
     assert.equal(result.script,expected);
+    const ref=projection(readFileSync(process.env.AIFISHER_309_SERVER ||
+        'F:/AIFISHER最新安装包/AIFISHER/versions/3.0.9/app/server/index.js','utf8'));
+    const raw=example();
+    const reference=ref.KU({source:episode.originalSource,scenes:ref.oj(raw.scenes),removed:raw.removed,
+        episodeNumber:3,verbatim:true});
+    const {script,droppedText,questions}=result;
+    assert.deepEqual(structuredClone({script,droppedText,questions}),structuredClone(reference));
     assert.equal(result.droppedText.length,3);
     assert.equal(result.questions.length,0);
 });
@@ -55,7 +63,7 @@ test('3.0.9 引用错行、漏标行号或更换明确说话人时不采纳，�
     const uncited = example();
     for (const line of uncited.scenes[0].lines) delete line.source;
     await assert.rejects(normalize(async()=>uncited), /source/);
-    await assert.rejects(normalize(async()=>({scenes:[],script:expected})),/剧本/);
+    await assert.rejects(normalize(async()=>({scenes:[],script:expected})),/scenes 要是至少有一场/);
 });
 
 test('3.0.9 小说改编与精修均解析 scenes，精修接收本集初稿',async()=>{

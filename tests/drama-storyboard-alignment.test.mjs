@@ -163,7 +163,7 @@ test('fAt 依据已核实的原文和角色还原错人、添字与乱序，不�
     await assert.rejects(eng.videoPrompt.composeSegmentVideoPrompt(setup(async()=>{network++;throw Error('offline');})),/offline/);
     assert.equal(network,1);
 });
-test('路人跨镜说完一句，系统提示只有一份，禁止给画外通话者挂图',async()=>{
+test('路人跨镜说完一句，系统提示只有一份，保留画外通话者的资产绑定',async()=>{
     const eng=createEngineSandbox();
     let calls=0;
     const ctx=setup(async(_,input)=>{
@@ -181,7 +181,8 @@ test('路人跨镜说完一句，系统提示只有一份，禁止给画外通�
     assert.equal(calls,1);
     for(const text of ['先别走','等我','校验完成','真的']) assert.equal(result.prompt.split(text).length,2);
     assert.match(result.prompt,/阿宁是画外声音来源/);
-    assert.equal(result.syncedAssetIds.includes('friend'),false);
+    assert.equal(result.syncedAssetIds,null);
+    assert.ok(result.compiledRefs.some(r=>r.id==='friend' && r.voiceOnlyInSegment));
     assert.equal(result.prompt.match(/<d>/g).length,1);
 });
 test('内心声引入额外场景只提示核对，保留原稿明确的切景',async()=>{
@@ -282,7 +283,7 @@ test('移除画外音人物图再定向修改，旧图号有空位也不和场�
     assert.match(result.prompt,/阿宁是画外声音来源/);
     assert.match(result.prompt,/S2 为画外声/);
     assert.match(result.prompt,/<Subject 3>是展厅场景/);
-    assert.ok(!result.syncedAssetIds?.includes('friend'));
+    assert.ok(result.syncedAssetIds?.includes('friend'));
 });
 
 test('定向改机位时按演员 ID 提示临时加戏，不凭简称拒绝合法首稿',async()=>{
@@ -385,7 +386,7 @@ test('明确的道具清单优先于描述和同名物品，空清单和旧稿�
     assert.deepEqual([...compile({propIds:['key']},'他捡起七号钥匙',['old'])],['room','key']);
 });
 
-test('主场景按本次编排，省略镜头场景时切回，纯画外段可清空图片',()=>{
+test('主场景按本次编排，省略镜头场景时切回，纯画外段不清空已绑定声源',()=>{
     const eng=createEngineSandbox();
     const other={id:'dock',name:'码头',kind:'scene',subject:4};
     const res=eng.videoPrompt.compileSegmentPrompt({
@@ -398,7 +399,8 @@ test('主场景按本次编排，省略镜头场景时切回，纯画外段可�
     const vo=line('lead','下雨了。',true);
     const only=eng.videoPrompt.compileSegmentPrompt({segment:{},references:[references[0]],mappedDialogue:[vo],
         storyboard:{characterIds:['lead'],voiceOnlyCharacterIds:['lead'],shots:[shot('听筒响起',[vo])]}});
-    assert.equal(only.syncedAssetIds.length,0);
+    assert.equal(only.syncedAssetIds,null);
+    assert.equal(only.compiledRefs[0].id,'lead');
     assert.match(only.prompt,/本段仅闻其声/);
 });
 
@@ -935,7 +937,7 @@ test('相邻场头、闪回及多场只按 _Et 取前文，不通过自创时段
     }
 });
 
-test('唯一引语和相邻动作跨镜倒序时请导演核对，同镜、改正、弱证据、回忆不作误判',async()=>{
+test('原版 vCe 不按动作关键词推断跨镜声画顺序，也不重复派发原文核对',async()=>{
     const act='船长解开系在岸上的缆绳',speech='启航！';
     const original='“'+speech+'”'+act+'。';
     for(const mode of ['reverse','same','normal','repeated','flashback','fixed','no-source']){
@@ -955,7 +957,7 @@ test('唯一引语和相邻动作跨镜倒序时请导演核对，同镜、改�
         assert.equal(history.length,1,mode);
         assert.deepEqual(history[0].requiredDialogue.now,[line('lead',speech)]);
         assert.equal(history[0].direction,undefined);
-        assert.equal(result.questions.some(s=>s.includes('跨镜声画顺序')),mode==='reverse',mode+JSON.stringify(result.questions));
+        assert.equal(result.questions.some(s=>s.includes('跨镜声画顺序')),false,mode+JSON.stringify(result.questions));
     }
 });
 

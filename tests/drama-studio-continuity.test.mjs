@@ -18,6 +18,7 @@ function harness(segments,options={}){
     const initial = options.initial || {id:'p',style:'真人写实',ratio:'9:16',episodes:[{id:'ep',confirmed:true,segments}],assets:[asset]};
     const calls = [],layouts = [],verified = [],videos = [];
     const window = {prompt:()=> '修改镜头'};
+    runInNewContext(read('drama-engine/aifisher-core.js'),{window});
     runInNewContext(engine,{window});
     const vp = window.DramaEngine.videoPrompt;
     const compose = async input=>{
@@ -305,17 +306,47 @@ function offlineCameraModel(events,review){
             assert.deepEqual(data.scenes,{s:'站台'});
             return {segments:data.segments.map(s=>({id:s.id,edits:[{shot:1,action:'全景，列车停稳。音效：制动声。'}]}))};
         }
-        const id=data.requestedSegmentIds[0];
+        const id=data.targets?.[0]?.id || data.requestedSegmentIds[0];
         if(data.cameraPlan){
             assert.match(system,/群聊文字按发帖人实际经历选景/);
             assert.equal(data.cameraPlan[0].shots[0].event,'列车进站');
         }else assert.doesNotMatch(system,/输入中的 cameraPlan 是画面与声轨的草稿/);
         events.push('编排'+id+(data.cameraPlan?'有计划':''));
-        return {storyboard:{blocking:'站台左侧为列车，右侧为空地。',sceneId:'s',characterIds:[],propIds:[],
+        const reply={characters:[],questions:[],segments:[{id,storyboard:{blocking:'站台左侧为列车，右侧为空地。',sceneId:'s',characterIds:[],voiceOnlyCharacterIds:[],propIds:[],
             shots:['全景，列车进站。','近景，车窗反光。','特写，车门打开。','全景，站台安静。'].map(action=>({
-                action:action+'音效：风声。',visibleCharacterIds:[],dialogue:[]})),endState:'列车停靠站台左侧。'}};
+                action:action+'音效：风声。',visibleCharacterIds:[],dialogue:[]}))}}]};
+        if(!data.targets) return reply;
+        assert.equal(data.targets[0].kind,'segment');
+        const {sourceText}=data.segments.find(s=>s.id===id);
+        Object.assign(reply.segments[0],{title:'站台',sourceText,duration:10,assetIds:['s']});
+        return {...reply,assets:[],episodes:[]};
     };
 }
+test('标准定向改写更新段名与时长，手工锁图及晨羽槽位不变，重新编排后清除待核对',async()=>{
+    for(const slots of [['s'],[]]){
+        const reviewed=[];
+        const model=offlineCameraModel([],data=>{
+            reviewed.push(data.segments[0].duration);
+            return {segments:[{id:'a',edits:[{shot:1,action:'全景，列车停稳。音效：制动声。'}]}]};
+        });
+        const h=harness([part('a',{versions:{s:'b'},chenyuRefs:[...slots],...(!slots.length && chat)})],{model});
+        await h.reviseActiveSegment();
+        assert.equal(h.seg().title,'站台');
+        assert.equal(h.seg().seconds,10);
+        assert.equal(h.seg().needsReview,true);
+        for(const fresh of [false,true]){
+            if(fresh) await h.writePrompt();
+            assert.equal(h.seg().needsReview,!fresh);
+            assert.equal(h.seg().promptFormat,'high-drama-v1');
+            assert.equal(h.seg().versions.s,'b');
+            assert.deepEqual([...h.seg().chenyuRefs],slots);
+            assert.deepEqual(Array.from(h.seg().promptPictures,r=>r.version),slots.length ? ['b'] : []);
+            assert.equal(h.asset().adopted,'a');
+            // The mock form explicitly sets 12 seconds on the next manual write.
+            assert.deepEqual(reviewed,slots.length ? [] : fresh ? [10,12] : [10]);
+        }
+    }
+});
 const chat={source:'△群聊文字：车到了。'};
 test('工作台与实际导演引擎联调，群聊逐段完成审核，纯动作仅请求编排',async()=>{
     const events=[];
@@ -390,6 +421,8 @@ test('未提交审核时暂停，恢复后先核对首稿再编排后续段，�
     assert.match(k.seg().prompt,/列车停稳/u);
     assert.equal(k.seg().cameraReviewPending,undefined);
     assert.match(k.seg().storyboardData.shots[0].action,/列车停稳/u);
+    assert.equal(k.seg().needsReview,false);
+    assert.equal(k.seg().promptFormat,'high-drama-v1');
     assert.ok(!k.ep().segments.some(k.promptWorkPending));
 });
 
@@ -409,7 +442,10 @@ test('同一说话人仅在出镜段需要图，电话声音不占资产任务�
     h.project().assets.push(person);
     assert.equal(h.phoneOnlyInEpisode(person,h.ep()),true);
     assert.deepEqual([...h.episodeBoundAssets().map(a=>a.id)],['s']);
-    assert.deepEqual([...h.segmentReferenceBindings(h.seg()).map(a=>a.id)],['s']);
+    const bindings=h.segmentReferenceBindings(h.seg());
+    assert.deepEqual([...bindings.map(a=>a.id)],['s','p']);
+    assert.equal(bindings[1].picture,undefined);
+    assert.equal(bindings[1].subject,2);
     assert.equal(h.vp.mapDialogueToSubjects([call],[],h.project().assets)[0].characterId,'p');
     for(const patch of [{dialogue:[{...call,remoteCutaway:true}]},
         {dialogue:[call,{speaker:'林远',mode:'spoken',text:'来了。'}]},

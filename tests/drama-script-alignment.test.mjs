@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -85,23 +86,21 @@ test('不足 1600 字也可合并短集，独立 skippable 不吞并，首集可
 });
 test('剧本清洗修正集号与场序，剥离清单必须来自原文非对白',()=>{
     const {script}=runtime().engine;
-    const mixed=say.replace('3-1、','## 7-3. ')+'\n1-7、站台 夜 外\n人物：阿甲\n△阿甲举起伞。';
-    const result=script.checkNormalizedEpisode({source:'剧名：归来\n'+mixed,script:mixed,episodeNumber:3,
-        removed:[{text:'剧名：归来',reason:'标题'},'剧名：归来','明天就回。','虚构情节']});
-    assert.match(result.script,/^3-1、车站 夜 外/);
-    assert.match(result.script,/3-2、站台 夜 外/);
+    const mixed=say+'\n1-7、站台 夜 外\n人物：阿甲\n△阿甲举起伞。';
+    const result=script.convertEpisodeReply({...sceneReply(mixed,1),
+        removed:[{text:'剧名：归来',reason:'标题'},'剧名：归来','明天就回。','虚构情节']},'剧名：归来\n'+mixed,3,'script');
+    assert.equal(result.script,printed(mixed,3));
     assert.equal(result.droppedText.length,1);
     assert.equal(result.droppedText[0].text,'剧名：归来');
-    assert.equal(result.coverage,1);
 });
-test('剧本清洗拦截改词、倒序、漏行动和凭空加戏，保留说话人提醒',()=>{
+test('剧本清洗逐句核对引用与署名，漏行动和补写动作按原版列为问题',()=>{
     const script=runtime().engine.script;
-    const check=value=>script.checkNormalizedEpisode({source:say,script:value,episodeNumber:3});
-    assert.throws(()=>check(say.replace('明天就回','过两天回来')),/台词/);
-    assert.throws(()=>check(say.replace('小艾：你会回来吗？\n阿甲：明天就回。','阿甲：明天就回。\n小艾：你会回来吗？')),/顺序/);
-    assert.throws(()=>check(say.replace('△小艾拿着伞。','')),/覆盖/);
-    assert.throws(()=>check(say+'\n△她忽然变成飞龙，盘旋于水面，扬起阵阵海浪。'),/加戏/);
-    assert.equal(check(say.replace('小艾：','阿甲：')).questions.length,1);
+    const check=value=>script.convertEpisodeReply(sceneReply(value),say,3,'script');
+    assert.throws(()=>check(say.replace('明天就回','过两天回来')),/source/);
+    assert.throws(()=>check(say.replace('小艾：你会回来吗？\n阿甲：明天就回。','阿甲：明天就回。\n小艾：你会回来吗？')),/source/);
+    assert.throws(()=>check(say.replace('小艾：','阿甲：')),/原说话人/);
+    assert.match(check(say.replace('△小艾拿着伞。','△。')).questions.join(),/第 3 行/);
+    assert.match(check(say+'\n△她忽然变成飞龙，盘旋于水面，扬起阵阵海浪。').questions.join(),/动作描写/);
 });
 test('新版整理返回 scenes 也做同一校验，空镜可省略空人物行',async()=>{
     const {script} = runtime().engine;
@@ -130,10 +129,10 @@ test('清洗消息符合剧本输入结构，携原始输出返修，二次失�
     const requests=[];
     const ctx={episode,kind:'剧本',project,outlineEntry:{source:say},llm:async(system,user)=>{
         requests.push(user);
-        return {script:requests.length===1?say.replace('明天就回','无话可说'):say};
+        return sceneReply(requests.length===1?say.replace('明天就回','无话可说'):say);
     }};
     const checked=await script.adaptEpisodeScript(ctx);
-    assert.equal(checked.script,say);
+    assert.equal(checked.script,printed(say,3));
     assert.equal(requests.length,2);
     assert.match(requests[0],/^请整理这一集/);
     const req=payload(requests[0]);
@@ -142,7 +141,7 @@ test('清洗消息符合剧本输入结构，携原始输出返修，二次失�
     assert.ok(Array.isArray(req.places));
     assert.equal(req.source,undefined);
     assert.match(requests[1],/无话可说/);
-    await assert.rejects(script.adaptEpisodeScript({...ctx,llm:async()=>({script:'△不合格。'})}),/剧本格式/);
+    await assert.rejects(script.adaptEpisodeScript({...ctx,llm:async()=>({script:'△不合格。'})}),/缺少 scenes/);
     assert.equal(episode.adaptedScript,undefined);
 });
 test('小说改编与加快节奏使用不同输入合同，无剧本清洗阈值误判',async()=>{
@@ -151,7 +150,7 @@ test('小说改编与加快节奏使用不同输入合同，无剧本清洗阈�
     const messages=[];
     const result=await script.adaptEpisodeScript({kind:'小说',episode,project:{episodes:[episode]},enableTighten:true,
         outlineEntry:{source:'她在雨中等人。',hook:'他靠近。'},llm:async(system,user)=>{
-            messages.push(user);return {script:say+'\n△她收起雨伞，看向窗外。'.repeat(8)};
+            messages.push(user);return sceneReply(say+'\n△她收起雨伞，看向窗外。'.repeat(8));
         }});
     assert.equal(result.paced,true);
     assert.match(messages[0],/^请改编这一集/);
@@ -162,152 +161,70 @@ test('小说改编与加快节奏使用不同输入合同，无剧本清洗阈�
     assert.equal(payload(messages[1]).episode.script,result.script);
 });
 
-test('小说按先后核对移动者和停留者，误把进门改成门前只修一次',async()=>{
+test('小说只采纳 scenes，移动者、动作先后及条件句不再触发自行追问',async()=>{
     const {script}=runtime().engine;
-    const episode={id:'e',title:'最后一班车'};
-    const good='1-1、候车室 夜 内\n\n人物：小安、小江\n\n△小安跑进候车室，隔着玻璃望见外面的小江。';
-    const bad=good.replace('跑进候车室','站在候车室门前');
-    const req=[];
-    const ctx={kind:'小说',episode,project:{episodes:[episode]},
-        outlineEntry:{source:'小安跑进候车室，在靠窗处停步。他看见了屋外的小江。'},
-        llm:async(_,user)=>{req.push(user);return {script:req.length===1?bad:good};}};
-    const out=await script.adaptEpisodeScript(ctx);
-    assert.equal(req.length,2);
-    assert.equal(out.script,good);
-    assert.equal(payload(req[0]).episode.text,ctx.outlineEntry.source);
-    assert.ok(!Object.hasOwn(payload(req[0]),'movementEvidence'));
-    assert.match(req[1],/进出动作/);
-    let calls=0;
-    const unsure=await script.adaptEpisodeScript({...ctx,llm:async()=>{calls++;return {script:bad};}});
-    assert.equal(calls,2);
-    assert.match(unsure.questions.join(''),/移动者/);
-    assert.equal(unsure.script,bad);
-});
-test('精修不覆盖正确的出场动作，口头计划与否定句不作已发生的移动',async()=>{
-    const {script}=runtime().engine;
-    const episode={id:'e',title:'暂别'};
-    const good='1-1、仓库门口 日 外\n\n人物：小李\n\n△小李走出仓库，站在屋外。'+'\n△他在门外抬手擦汗，蹲下整理鞋带。'.repeat(6);
-    const bad=good.replace('走出仓库，站在屋外','仍留在仓库里');
-    const novelText='“我准备走进礼堂，等你。”小李没有跑进车间。他走出仓库，系好鞋带。';
-    const req=[];
-    const result=await script.tightenEpisodeScript({episode,project:{episodes:[episode]},script:good,novelText,
-        llm:async(_,user)=>{req.push(user);return {script:bad};}});
-    assert.equal(payload(req[0]).episode.novelText,novelText);
-    assert.ok(!Object.hasOwn(payload(req[0]),'movementEvidence'));
-    assert.equal(req.length,2);
-    assert.match(req[1],/走出仓库/);
-    assert.equal(result.paced,false);
-    assert.equal(result.script,good);
-});
-
-test('地名在动作前可作起点，假设和否定不触发复核，后句实行动作仍保留',async()=>{
-    const {script}=runtime().engine;
-    const episode={id:'e',title:'归来'};
-    for (const [source,action] of [
-        ['小安走出仓库。','小安从仓库里走了出来。'],
-        ['小安跑进候车室。','小安从候车室门口跑进去，坐在长椅上。'],
-        ['如果小安走进仓库，就会触发警报。他没有擅自跑进车间。','小安站在仓库门前，望向车间门口。'],
-        ['假如小安走进仓库，就会触发警报。他转身跑进候车室。','小安停在仓库门前，转身跑进候车室。'],
-    ]) {
-        const requests=[];
-        const out=await script.adaptEpisodeScript({kind:'小说',episode,project:{episodes:[episode]},outlineEntry:{source},
-            llm:async(_,user)=>{requests.push(user);return {script:'1-1、街道 夜 外\n\n人物：小安\n\n△'+action};}});
-        assert.equal(requests.length,1,action);
-        assert.equal(payload(requests[0]).episode.text,source);
-        assert.ok(!Object.hasOwn(payload(requests[0]),'movementEvidence'));
-        assert.equal(out.questions.length,0);
-    }
-});
-
-test('有明确人名时，另一人的入场不能抵消原移动者站在门前的错误',async()=>{
-    const {script}=runtime().engine;
-    const episode={id:'e',title:'车站'};
-    const scene='1-1、车站 夜 外\n\n人物：小安、小江\n\n△';
-    const correct=scene+'小安跑进候车室，小江停在门前。';
-    let count=0;
-    const out=await script.adaptEpisodeScript({kind:'小说',episode,project:{episodes:[episode]},
-        outlineEntry:{source:'小安跑进候车室，小江停在门前。'},
-        llm:async()=>({script:++count===1?scene+'小安站在候车室门前，小江跑进候车室。':correct})});
-    assert.equal(count,2);
-    assert.equal(out.script,correct);
-    assert.equal(out.questions.length,0);
-});
-
-test('动作复核格式或请求失败保留首稿和元数据，取消或首次请求失败照常退出',async()=>{
-    const {script}=runtime().engine;
-    const episode={id:'e',title:'车站'};
-    const first={script:'1-1、车站 夜 外\n\n人物：小安\n\n△小安站在候车室门前。',summary:'初稿',questions:['初稿疑问']};
-    const ctx={kind:'小说',episode,project:{episodes:[episode]},outlineEntry:{source:'小安跑进候车室。'}};
-    for (const second of [()=>({}),()=>{throw new Error('网络中断');}]) {
+    for(const source of ['小艾走进站台，阿甲留在门前。','小艾从车站出来，阿甲随后走进去。','小艾站到站台上，阿甲从车站离开。','如果走进去就看不见他了。她没有进站。']){
         let calls=0;
-        const out=await script.adaptEpisodeScript({...ctx,llm:async()=>++calls===1?first:second()});
-        assert.equal(calls,2);
-        assert.equal(out.script,first.script);
-        assert.equal(out.summary,first.summary);
-        assert.match(out.questions.join(''),/移动者.*首稿.*初稿疑问/);
-    }
-    let stopped=false, calls=0;
-    await assert.rejects(script.adaptEpisodeScript({...ctx,isCancelled:()=>stopped,llm:async()=>{
-        if (++calls===1) return first;
-        stopped=true;
-        return {};
-    }}),/已停止拆解/);
-    await assert.rejects(script.adaptEpisodeScript({...ctx,llm:async()=>{throw new Error('首次失败');}}),/首次失败/);
-});
-
-test('从某处走出、带副词和先后词的移动按本人核对，另一人随后移动不能替代',async()=>{
-    const {script}=runtime().engine;
-    const episode={id:'e',title:'演出'};
-    const scene='1-1、剧场 日 内\n人物：林初、阿宁\n△';
-    for(const [source,bad,good] of [
-        ['林初从化妆间里走了出来。','林初留在化妆间里。','林初走出化妆间。'],
-        ['林初快步走进排练厅后，阿宁向她挥手。','林初停在排练厅门口，阿宁抬头，走进排练厅。','林初走进排练厅，阿宁挥手。'],
-    ]){
-        let count=0;
-        const result=await script.adaptEpisodeScript({kind:'小说',episode,project:{episodes:[episode]},outlineEntry:{source},
-            llm:async()=>({script:scene+(++count===1 ? bad : good)})});
-        assert.equal(count,2,source);
-        assert.ok(result.script.endsWith(good));
+        const result=await script.adaptEpisodeScript({episode:{},project:{},kind:'小说',outlineEntry:{source},
+            llm:async()=>{calls++;return sceneReply(say);}});
+        assert.equal(result.script,printed(say));
+        assert.equal(calls,1);
         assert.equal(result.questions.length,0);
     }
-    assert.deepEqual(Object.keys(script.movementBrief('林初走进排练厅。')),[]);
 });
-
-test('精修允许合并同一轮，保护单句动机、答复、场次空间和声音归属',async()=>{
+test('整理接受 source.line 引用，动作行不要求绑定 source',()=>{
     const {script}=runtime().engine;
-    const source=[
-        '1-1、修理铺 夜 内','人物：小冬、大林','△大林从抽屉里取出一封信，递给小冬。小冬望向窗外，警惕地压低声音。',
-        '小冬（内心声）：如果还有人看守，我就不去了。','小冬：今晚有人吗？','大林：我去过了。','大林：他们都走了。',
-        '1-2、码头 夜 外','人物：小冬','△小冬攥紧手里沾了机油的信封，小心地沿着石板路走到河边，俯身望向漆黑的水面。',
-    ].join('\n\n');
-    const compressed=source.replace('。\n\n大林：他们','，他们');
-    const ctx={script:source,epNum:1,episode:{title:'过河'}};
-    for(const bad of [compressed.replace(/小冬（内心声）：.*\n/u,''),compressed.replace(/大林：.*\n/u,''),
-        compressed.replace('码头 夜 外','修理铺 夜 内'),compressed.replace('（内心声）','')]){
-        const requests=[];
-        const result=await script.tightenEpisodeScript({...ctx,llm:async(_,user)=>{requests.push(user);return {script:bad};}});
-        assert.equal(requests.length,2);
-        assert.match(requests[1],/问答次序|核对独立场次/);
-        assert.equal(result.paced,false);
-        assert.equal(result.script,source);
-    }
-    assert.equal((await script.tightenEpisodeScript({...ctx,llm:async()=>({script:compressed})})).paced,true);
-    const long=source.repeat(400);
-    assert.equal((await script.tightenEpisodeScript({...ctx,script:long})).script,long);
+    const raw=sceneReply(say);
+    for (const line of raw.scenes[0].lines) if (line.source) line.source={line:line.source};
+    assert.equal(script.convertEpisodeReply(raw,say,3,'script').script,printed(say,3));
 });
-
-test('精修可把纯过渡并入下一场首拍、把独处对白转为心声，经过的空间不可抹掉',async()=>{
+test('整理把漏引对白与漏场列为问题，不自动塞回正文',()=>{
     const {script}=runtime().engine;
-    const step='1-1、广场 夜 外\n人物：小冬\n△小冬穿过广场。\n小冬：原来是他。';
-    const next='1-2、车行 夜 内\n人物：小冬、大林\n△小冬推门，大林把旧车靠在橱窗边，手里捏着一串刚刚找回的钥匙。小冬抬头看到墙上的时钟，秒针在走，分针却始终停在原处。\n小冬：还来得及吗？\n大林：跟我来。';
-    const merged=next.replace('△小冬推门','△小冬穿过广场。\n小冬内心声：原来是他。\n△小冬推门');
-    const ctx={script:step+'\n'+next,epNum:1,episode:{title:'重逢'}};
-    for(const [candidate,accepted] of [[merged,true],[merged.replace('穿过广场','赶到'),false],[merged.replace('小冬内心声：原来是他。',''),false]]){
-        const out=await script.tightenEpisodeScript({...ctx,llm:async()=>({script:candidate})});
-        assert.equal(out.paced,accepted,candidate);
+    const raw=sceneReply(say);
+    raw.scenes[0].lines.pop();
+    const out=script.convertEpisodeReply(raw,say+'\n3-2、站台 夜 外\n△阿甲举起伞。',3,'script');
+    assert.doesNotMatch(out.script,/明天就回|站台/);
+    assert.match(out.questions.join(),/第 5 行像是台词/);
+    assert.match(out.questions.join(),/原剧本有 2 场/);
+});
+test('初稿请求异常或取消均中止，不另发动作校订',async()=>{
+    const {script}=runtime().engine;
+    const ctx={episode:{},project:{},kind:'小说',outlineEntry:{source:'他进了车站。'}};
+    let calls=0;
+    await assert.rejects(script.adaptEpisodeScript({...ctx,llm:async()=>{calls++;throw new Error('请求断开');}}),/请求断开/);
+    await assert.rejects(script.adaptEpisodeScript({...ctx,isCancelled:()=>true,llm:async()=>{calls++;}}),/已停止/);
+    assert.equal(calls,1);
+});
+test('消息要求署名，允许多句连续还原，同样适用精修和改编',()=>{
+    const {script}=runtime().engine;
+    const source='小艾（消息画外音）：明天就回。';
+    for (const op of ['tighten','novel']) {
+        const raw=sceneReply('1-1、车站 夜 外\n小艾（消息画外音）：明天\n小艾（消息画外音）：就回。');
+        assert.match(script.convertEpisodeReply(raw,source,1,op).script,/消息画外音/);
+        raw.scenes[0].lines[1].speaker='小林';
+        assert.throws(()=>script.convertEpisodeReply(raw,source,1,op),/消息核对/);
+        raw.scenes[0].lines[1].speaker='';
+        assert.throws(()=>script.convertEpisodeReply(raw,source,1,op),/缺少发送者/);
     }
 });
-
+test('精修和小说缩短阈值仅生成一次核对问题，正常返回场次',()=>{
+    const {script}=runtime().engine;
+    for (const [op,issue] of [['tighten',/一半以上/],['novel',/改编较短/]]) {
+        const result=script.convertEpisodeReply({...sceneReply(say),questions:['检查','检查','']},'长'.repeat(4000),2,op);
+        assert.equal(result.script,printed(say,2));
+        assert.equal(result.questions.length,2);
+        assert.match(result.questions[1],issue);
+    }
+});
+test('声音行、无署名对白和旁白按类型渲染，角色表去重',()=>{
+    const {script}=runtime().engine;
+    const raw={scenes:[{place:'车站',time:'清 晨',side:'外景',cast:['阿甲','阿甲'],lines:[
+        {type:'sound',text:'「哗啦」'},{type:'dialogue',text:'到了。'},
+        {type:'narration',speaker:'阿甲',text:'今天。'},{type:'inner',speaker:'阿甲（轻声）',text:'这下糟了。'},
+    ]}]};
+    assert.equal(script.convertEpisodeReply(raw,'',7,'novel').script,
+        '7-1、车站 清晨 外\n\n人物：阿甲\n\n“哗啦”\n\n旁白：到了。\n\n阿甲（旁白）：今天。\n\n阿甲内心声：这下糟了。');
+});
 test('同长度中段改稿不复用旧剧本，精修取消不会被吞掉',async()=>{
     const {script}=runtime().engine;
     const originalSource='春雨。'.repeat(40)+'开门。'+'秋风。'.repeat(40);
@@ -315,7 +232,7 @@ test('同长度中段改稿不复用旧剧本，精修取消不会被吞掉',asy
     const ctx={episode,project:{episodes:[episode]},kind:'小说'};
     assert.equal((await script.adaptEpisodeScript(ctx)).reused,true);
     const next=originalSource.replace('开门','关门');
-    const result=await script.adaptEpisodeScript({...ctx,outlineEntry:{originalSource:next},llm:async()=>({script:say})});
+    const result=await script.adaptEpisodeScript({...ctx,outlineEntry:{originalSource:next},llm:async()=>sceneReply(say)});
     assert.equal(result.reused,false);
     assert.equal(result.originalSource,next);
     await assert.rejects(script.tightenEpisodeScript({...ctx,script:say.repeat(4),llm:async()=>{
@@ -323,43 +240,20 @@ test('同长度中段改稿不复用旧剧本，精修取消不会被吞掉',asy
     }}),/用户中止/);
 });
 
-test('对话和内心声分别核对说话轮次，动作插入、分句、合句均可，不能丢回应或换人',async()=>{
+test('清洗时采用场内 source 原行号，允许同一署名原句拆分',()=>{
     const {script}=runtime().engine;
-    const start='1-1、仓库 夜 内\n人物：小安、小路\n△雨声敲打屋顶，地上的空纸盒被风吹得不停翻滚。小安按亮手电，看向紧闭的卷帘门。小路从身后递来一把生锈的小锁，把外套披在小安身上，两人慢慢靠近那道门。\n';
-    const thoughts='小安内心声：钥匙还在桌上。\n小安内心声：他应该还没走。';
-    const asks='小路：看到他了吗？\n小路：他是不是在里面？';
-    const replies='小安：没有。\n小路：你再确认一遍。\n小安：好。';
-    const scene=start+[thoughts,asks,replies].join('\n');
-    const mixed=start+'小安内心声：钥匙还在桌上。\n小路：看到他了吗？\n△小安举高手电。\n小安内心声：他应该还没走。\n小路：他是不是在里面？\n'+replies;
-    const merged=start+'小安内心声：钥匙在，他应该没走。\n小路：看到他在里面了吗？\n'+replies;
-    for(const [source,candidate,accepted] of [
-        [scene,scene,true],[scene,merged,true],[merged,mixed,true],[scene,mixed,true],
-        [scene,mixed.replace('小安：没有。',''),false],
-        [scene,mixed.replace('小安：没有。\n小路：你再确认一遍。','小路：你再确认一遍。\n小安：没有。'),false],
-        [scene,mixed.replaceAll('小安内心声','小路内心声'),false],
-        [scene,mixed.replace('小安：没有。','小安（电话中）：没有。'),false],
-    ]) {
-        let calls=0;
-        const out=await script.tightenEpisodeScript({episode:{title:'重逢'},epNum:1,script:source,
-            llm:async()=>{calls++;return {script:candidate};}});
-        assert.equal(out.paced,accepted,candidate);
-        assert.equal(calls,accepted ? 1 : 2);
-        if(!accepted) assert.match(out.questions.join(''),/已保留初稿.*问答次序/);
-    }
+    const raw=sceneReply(say);
+    const lines=raw.scenes[0].lines;
+    const last=lines.pop();
+    lines.push({...last,text:'明天'},{...last,text:'就回。'});
+    assert.match(script.convertEpisodeReply(raw,say,3,'script').script,/阿甲：明天\n\n阿甲：就回。/);
+    lines.at(-1).source=4;
+    assert.throws(()=>script.convertEpisodeReply(raw,say,3,'script'),/source/);
 });
-
-test('纯过渡动作可保留在带建筑前缀的下一场，地名别称仅提示，不为此重发',async()=>{
+test('原版 scenes 结构校验拒绝空地点、空场、历史 script 字符串',()=>{
     const {script}=runtime().engine;
-    const transit='1-1、市立剧院后台 夜 内\n人物：阿音\n△阿音跑进后台，推开第二道门。\n';
-    const final='1-2、后台化妆室 夜 内\n人物：阿音、阿杰\n△阿杰弯着腰，在整排发光的镜前一张一张翻找演出单，脚下摊着一只没扣好的道具箱。阿音一把按住他的手，把演出单塞回抽屉。\n阿音：先别找了。\n阿杰：为什么？';
-    const merged=final.replace('后台化妆室','市立剧院后台化妆室').replace('△阿杰','△阿音跑进后台，推开第二道门。\n△阿杰');
-    let calls=0;
-    const ctx={episode:{title:'遗失'},epNum:1,script:transit+final};
-    const result=await script.tightenEpisodeScript({...ctx,llm:async()=>{calls++;return {script:merged};}});
-    assert.equal(result.paced,true);
-    assert.equal(result.questions.length,0);
-    const renamed=await script.tightenEpisodeScript({...ctx,llm:async()=>{calls++;return {script:ctx.script.replace('后台化妆室','演员准备室'),questions:['核对别称']};}});
-    assert.equal(renamed.paced,true);
-    assert.match(renamed.questions.join(''),/核对别称.*独立场次/);
-    assert.equal(calls,2);
+    const convert=raw=>script.convertEpisodeReply(raw,say,3,'novel');
+    assert.throws(()=>convert({script:say}),/缺少 scenes/);
+    assert.throws(()=>convert({scenes:[{place:'',lines:[{text:'走。'}]}]}),/地点/);
+    assert.throws(()=>convert({scenes:[{place:'车站',lines:[{text:' '}]}]}),/没有一行内容/);
 });

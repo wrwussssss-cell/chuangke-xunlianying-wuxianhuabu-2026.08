@@ -20,7 +20,7 @@
         const v = selected(a);
         return v && !v.identityIssue && /^\/(?:assets|output|api\/storage-files)\//u.test(v.url) && !v.url.includes('\\') ? v : null;
     };
-    const alternative = a => Boolean(a.appearanceEvidence || a.lookReason || a.stageLook ||
+    const alternative = a => Boolean(a.appearanceEvidence || a.lookReason ||
         (/[（(]/u.test(a.name) && engine.plan?.qualifierKey?.(a.name)) ||
         /(?:造型|换装|幼年|童年|小时候|年幼|少年时期|老年|易容|变装|伪装|婚服|穿越后|年后)/u.test(a.name));
     const asksName = text=>/(?:你|您)(?:是叫|叫什么|的名字|贵姓|怎么称呼)/u.test(word(text));

@@ -8,6 +8,11 @@ import path from 'node:path';
 import { sandbox, assetRoutes, stages, capture } from './drama-system-capture.mjs';
 import { createHash } from 'node:crypto';
 
+import { verifyAssets } from './helpers/exit-assets.mjs';
+import { verifyPlan } from './helpers/exit-plan.mjs';
+import { verifyReview } from './helpers/exit-review.mjs';
+import { verifyPrompt } from './helpers/exit-prompt.mjs';
+
 const root = path.resolve(import.meta.dirname, '../static');
 const pack = path.join(root, 'drama-skills');
 const js = path.join(root, 'js');
@@ -163,6 +168,14 @@ const systems = {
     "正式拆段": [11494, 'l0RlnE/5z0Rzja2x5kg2zFnXUbu3+hZAhrCobBSzOf4=', planningFiles],
     "绑定": [1725, 'GQi9UKWiPENWTOoPRVxrzaJAJqxUSAVJ/kzsPgatbhU=', []],
     "视频编排": [23806, '40v3y/CTURAEan5Rx6ejiyod98rHoFJIpMvyXWteBIU=', videoFiles],
+    // WEt single-card requests, including front matter and the last CRLF.
+    "写实人物": [3539, 'LZGIKbjbXdBi6QLdEAKGqYX9neUgV0y+teRZTXZ4sxQ=', assetRoutes.find(([name])=>name==='写实人物')[5]],
+    "GPT 写实人物": [2788, 'bSjQTyYqdUl35TiR+rqmJhh3fR2fn3cf5sV2GnrDIV0=', assetRoutes.find(([name])=>name==='GPT 写实人物')[5]],
+    "3D 人物": [41832, 'qhD5al/IwyKYpTL8BbhEbmY8xPCQn1LcDKCU1eymkNw=', assetRoutes.find(([name])=>name==='3D 人物')[5]],
+    "GPT 3D 人物": [9158, 'DL3GJwy5fA2d1d9z0t1XVcBmX7JOZMQrIs4aiaLd2Ro=', assetRoutes.find(([name])=>name==='GPT 3D 人物')[5]],
+    "仙宫 3D 场景": [41993, 'SIgwWtY2a+2VDwFvH6yBjrlOU3CbRxJkqGNQ2xfu1H4=', assetRoutes.find(([name])=>name==='仙宫 3D 场景')[5]],
+    "写实场景": [5482, 'whDfsQ0g7wz2vc8s27UhzsJIn4ahpKAep7SGaL+rR4o=', assetRoutes.find(([name])=>name==='写实场景')[5]],
+    "GPT 3D 场景": [2975, 'SPFi5hsidiXq1sJH4Z/CLvSSEsHUzoqPfzHSTX15vpU=', assetRoutes.find(([name])=>name==='GPT 3D 场景')[5]],
     "写实物品": [13453, '99Ys1LQY5lzwkyg9J0kIIu85BNE/n3hajxe4MsBmLeE=', planningFiles],
     "3D 物品": [13519, 'Wjtr5YKvcB19CUiocGj0KaVshsuW4i5Q6c6kvs4H3HU=', planningFiles],
     "镜头规划": [995, 'BcWwWbUvdLOgxGLfDW3hUsa5DnX5TYW/iPV7w1DMMmo=', []],
@@ -347,6 +360,11 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', async t =>
         walk(payload);
         const stage = name.startsWith('改编') ? '改编' : name.endsWith('提取') ? '提取' : Object.hasOwn(userKeys, name) ? name : '生图词';
         const allowed = userKeys[stage].split(' ');
+        // xj supplies castingBrief only for the GPT live-action portrait route.
+        if (name==='GPT 写实提取' || name==='GPT 写实人物') {
+            assert.equal(payload.castingBrief,sandbox().engine.skills.RUNTIME_RULES.CASTING_BRIEF,name);
+            allowed.push('castingBrief');
+        }
         for (const key of Object.keys(payload)) {
             if (!allowed.includes(key) && !fields.includes(key))
                 flag('user 顶层 ' + key, name);
@@ -405,11 +423,52 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', async t =>
             if (/(?:村民|群众|服务员|医生|保安|老板|总裁)(?:\||['"]|\)\??\$?\/|\$?\/[giu]*\.test)/.test(line) && !/\.dialogueText\.match\(/.test(line))
                 flag('群众或职务名单', where);
             if (/matchAll\(|new RegExp\(|['"](?:名片|邮件|验收单)['"]|\/[^/]*(?:名片|邮件|验收单)[^/]*\/[giu]*\.test\(/.test(line)) {
-                for (const item of line.match(/名片|邮件|验收单/g) || []) flag(item + '特判', where);
+                // 3.0.9 hr / l7e parse message senders. Only the exact original alternatives are allowed.
+                const assetCode=file==='engine-script.js'?line.replace('微信|消息|短信|信息|留言|邮件|私信|来信|信件',''):line;
+                for (const item of assetCode.match(/名片|邮件|验收单/g) || []) flag(item + '特判', where);
             }
         });
     }
     const list = map => Array.from(map, ([key, locations]) => key + ' → ' + [...locations].join('、'));
     t.diagnostic('STRICT_FIELDS = ' + STRICT_FIELDS + '，全量强拦截，红灯 ' + hits.size + '，未核警告 0');
     report(t, list(hits));
+});
+
+function verifyRawReplies(base) {
+    const hash=createHash('sha256');
+    let count=0;
+    for (const group of ['A','B']) {
+        const folder=path.join(base,group);
+        for (const name of fs.readdirSync(folder).filter(n=>n.endsWith('.meta.json')).sort()) {
+            const meta=JSON.parse(read(path.join(folder,name)));
+            if (meta.ep>(group==='A'?2:9)) continue;
+            const request=read(path.join(folder,meta.n+'.request.json'));
+            const response=JSON.parse(read(path.join(folder,meta.n+'.response.json')));
+            assert.equal(createHash('sha256').update(request).digest('hex'),meta.hash,meta.n);
+            assert.ok(response.reply.text && response.prompt.includes(JSON.parse(request).message.trim()),meta.n);
+            hash.update(group).update(meta.n).update(meta.hash).update(response.reply.text);
+            count++;
+        }
+    }
+    return [count,hash.digest('hex')];
+}
+
+test('5 / 3.0.9 同回包出口逐字一致与零自创后处理强拦截',async t=>{
+    const base=process.env.DRAMA_EXIT_REPLAY_DIR || path.resolve(root,'../output/短剧交付/第4步终验_20261229');
+    const file=process.env.AIFISHER_309_SERVER || 'F:/AIFISHER最新安装包/AIFISHER/versions/3.0.9/app/server/index.js';
+    assert.ok(fs.existsSync(file),'缺 3.0.9 原函数，请设置 AIFISHER_309_SERVER');
+    assert.ok(fs.existsSync(base),'缺真实回包，请设置 DRAMA_EXIT_REPLAY_DIR');
+    const source=read(file);
+    for (const [name,text] of code) assert.doesNotMatch(text,/stageLook|singleFraming|identityLockDirective|isBathingLookAsset|isAgeShiftLookAsset/iu,name+' 旧阶段造型处理');
+    assert.deepEqual(verifyRawReplies(base),[301,'300ab52b38ff119fca0ac005a00a18e376206896fa1b2ff185d132f720c5bdf4']);
+    const options={base,source};
+    const plan=await verifyPlan(options);
+    const assets=await verifyAssets(options);
+    const {rows,stats:review}=await verifyReview(options);
+    const {stats:outlet}=verifyPrompt({...options,rows});
+    t.diagnostic('原始请求回包 301 对，剧本改编 '+plan.novel+'、精修 '+plan.tighten+'、拆段 '+plan.episodes+' 集、'+plan.beats+' 拍、'+plan.segments+' 段');
+    t.diagnostic('资产提取 '+assets.batch+' 集、'+assets.count+' 卡、写实场景 '+assets.scenes+'、原档四视图 '+assets.sheets);
+    t.diagnostic('编排 '+review.segments+'、复核 '+review.reviews+'、镜头修订 '+review.edits+'、原版项目提示 '+review.advisories+'，工作台无残留待复核');
+    t.diagnostic('ZQ/ZV/xb '+outlet.segments+' 段 '+outlet.shots+' 镜，逐字差异 0。无图提交同拒 '+outlet.restricted+'，原档 '+outlet.samples.length+' 处');
+    t.diagnostic('F-07 证据文字 '+outlet.evidence+' 段，不用图 '+outlet.inline.items+' 项，含 '+outlet.inline.props+' 项道具');
 });

@@ -18,7 +18,7 @@ const studioScript = new vm.Script(studio.replace(startup, 'return {llm, episode
     { filename: 'drama-studio.js' });
 
 export function sandbox() {
-    const context = vm.createContext({ window: {} });
+    const context = vm.createContext({ window: {}, TextEncoder });
     for (const script of scripts) script.runInContext(context);
     const engine = context.window.DramaEngine;
     const loaded = [];
@@ -36,15 +36,15 @@ const shared = 'shared-assets/SKILL.md';
 const live = '真人写实', cartoon = '3D 漫剧';
 const gpt = { imageRoute: 'gpt-image' };
 export const assetRoutes = [
-    ['写实人物', 'character', live, { comfySingleStage: true }, 2824, ['studio-character-assets/SKILL.md']],
-    ['GPT 写实人物', 'character', live, gpt, 2030, ['gpt-live-action-character-sheet/SKILL.md']],
-    ['写实场景', 'scene', live, {}, 4420, ['studio-scene-assets/SKILL.md']],
+    ['写实人物', 'character', live, { comfySingleStage: true }, 2935, ['studio-character-assets/SKILL.md']],
+    ['GPT 写实人物', 'character', live, gpt, 2193, ['gpt-live-action-character-sheet/SKILL.md']],
+    ['写实场景', 'scene', live, {}, 4532, ['studio-scene-assets/SKILL.md']],
     ['写实物品', 'prop', live, {}, 12284, [shared, plan]],
-    ['3D 人物', 'character', cartoon, {}, 8015, ['manju-character-design/SKILL.md',
-        ...['出稿规范', '设计法则', '提示词模板', '质检清单'].map(n => 'manju-character-design/references/' + n + '.md')]],
-    ['GPT 3D 人物', 'character', cartoon, gpt, 4912, ['gpt-3d-drama-assets/SKILL.md', 'gpt-3d-drama-assets/references/character.md']],
-    ['GPT 3D 场景', 'scene', cartoon, gpt, 1942, ['gpt-3d-drama-assets/SKILL.md', 'gpt-3d-drama-assets/references/scene.md']],
-    ['仙宫 3D 场景', 'scene', cartoon, { useXianGong3dScene: true }, 39386, ['studio-assets-3d/SKILL.md']],
+    ['3D 人物', 'character', cartoon, {imageRoute:'rh-cn'}, 39616, ['studio-assets-3d/SKILL.md']],
+    ['GPT 3D 人物', 'character', cartoon, gpt, 8187, ['manju-character-design/SKILL.md',
+        ...['设计法则', '出稿规范', '提示词模板', '质检清单'].map(n => 'manju-character-design/references/' + n + '.md')]],
+    ['GPT 3D 场景', 'scene', cartoon, gpt, 2129, ['gpt-3d-drama-assets/SKILL.md', 'gpt-3d-drama-assets/references/scene.md']],
+    ['仙宫 3D 场景', 'scene', cartoon, { useXianGong3dScene: true, imageRoute:'rh-cn' }, 39616, ['studio-assets-3d/SKILL.md']],
     ['3D 物品', 'prop', cartoon, {}, 12284, [shared, plan]],
 ];
 
@@ -58,7 +58,7 @@ export const stages = [
     ['精修', (e, c) => e.script.tightenEpisodeScript({ ...c, script: c.scriptText.repeat(6) })],
     ['写实提取', (e, c) => e.bible.buildOrMergeProjectBible(c)],
     ['GPT 写实提取', (e, c) => e.bible.buildOrMergeProjectBible(c), live, gpt],
-    ['3D 提取', (e, c) => e.bible.buildOrMergeProjectBible(c), cartoon],
+    ['3D 提取', (e, c) => e.bible.buildOrMergeProjectBible(c), cartoon, {imageRoute:'rh-cn'}],
     ['GPT 3D 提取', (e, c) => e.bible.buildOrMergeProjectBible(c), cartoon, gpt],
     ['正式拆段', (e, c) => e.plan.planEpisodeAndAssets(c)],
     ['绑定', (e, c) => e.plan.bindEpisodeSegmentsPass(c)],

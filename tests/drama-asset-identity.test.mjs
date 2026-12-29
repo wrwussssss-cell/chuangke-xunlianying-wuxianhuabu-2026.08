@@ -5,13 +5,12 @@ import vm from 'node:vm';
 
 function harness() {
     const env = vm.createContext({});
-    for (const name of ['engine-skills','engine-script','engine-plan','engine-bible','engine-cast-continuity']) {
+    for (const name of ['engine-skills','engine-script','engine-plan','engine-bible','engine-asset-prompt','engine-cast-continuity']) {
         const url = new URL('../static/js/drama-engine/'+name+'.js',import.meta.url);
         vm.runInContext(readFileSync(url,'utf8'),env,{filename:name});
     }
     const {bible,plan,castContinuity,skills} = env.DramaEngine;
     skills.getAssetPlanningInstructions = skills.getPlanInstructions = async ()=>'';
-    skills.resolveAssetPromptRule = ()=>'test';
     let id=0;
     const newAsset = spec=>({...spec,id:'card-'+(++id),versions:[]});
     const extract = (project,episode,response)=>bible.buildOrMergeProjectBible({
@@ -23,49 +22,50 @@ const actor = (id,name,spec={})=>({id,name,kind:'character',gender:'女',...spec
 const scene = (id,name,spec={})=>({id,name,kind:'scene',...spec});
 const plain = value=>JSON.parse(JSON.stringify(value));
 
-test('本集自报姓名先合并再建卡，局部旧称只在该集指向实名，绑定保留对白原字',async()=>{
+test('本集自报姓名不改写回包身份，绑定逐拍核对，保留对白原字',async()=>{
     const {plan,extract,newAsset}=harness();
     for (const reverse of [false,true]) {
         const episode = {id:'one',title:'初见',adaptedScript:'少女：我叫孟秋。\n△孟秋站了起来。'};
         const project = {episodes:[episode],assets:[]};
         const rows = [actor('a','少女'),actor('b','孟秋')];
         const result = await extract(project,episode,{assets:reverse ? rows.reverse() : rows});
-        assert.equal(result.bible.characters.length,1);
-        assert.equal(result.assets.length,1);
-        const [card] = result.assets;
-        assert.equal(card.name,'孟秋');
-        assert.equal(plan.findAssetByName(result.assets,'character','少女'),null);
+        assert.deepEqual(plain(result.bible.characters.map(c=>c.name)),rows.map(a=>a.name));
+        assert.equal(result.assets.length,2);
+        const card = plan.findAssetByName(result.assets,'character','少女');
+        assert.notEqual(card.id,plan.findAssetByName(result.assets,'character','孟秋').id);
         const output = await plan.planEpisodeAndAssets({
-            episode,project:{...project,...result},uid:()=> 's',newAsset,enableTwoStepBinding:false,
+            episode,project:{...project,...result},uid:()=> 's',newAsset,
             llm:async (sys,text)=>{
                 const input=JSON.parse(text.slice(text.indexOf('{')));
                 assert.deepEqual(Object.keys(input.assets[0]).sort(),['description','id','kind','name']);
-                assert.deepEqual(plain(card.episodeNames[episode.id]),['少女']);
-                return {segments:[{startLine:1,endLine:2,assetIds:['A01']}]};
+                assert.equal(card.episodeNames,undefined);
+                if (input.operation==='bind-segment-assets') return {bindings:[{segmentId:'s',
+                    characterIds:[card.id],primarySceneId:null,sceneIds:[],propIds:[]}]};
+                return {segments:[{startLine:1,endLine:2,assetIds:[card.id]}]};
             },
         });
         assert.deepEqual(plain(output.segments[0].assets),[card.id]);
-        assert.equal(output.segments[0].dialogue[0].characterId,card.id);
+        assert.equal(output.segments[0].dialogue[0].speaker,'少女');
         assert.equal(output.segments[0].dialogue[0].text,'我叫孟秋。');
     }
 });
 
-test('前集暂称在后集揭名，保留原 ID、姓名、定妆和声线，重复提取仍是一张卡',async()=>{
+test('前集暂称与新实名独立，保留各自 ID、姓名、定妆和声线，重入不重复新增',async()=>{
     const {extract,plan}=harness();
     const old = actor('old','小女孩',{voice:'清晰',adopted:'v',versions:[{id:'v',url:'/assets/still.png'}]});
     const episode = {id:'two',title:'后集',adaptedScript:'小女孩真名是何苗。'};
     let project = {episodes:[{id:'one',segments:[{assets:['old']}]},episode],assets:[old]};
     const original=structuredClone(project);
     for (let i=0;i<2;i++) {
-        const data=await extract(project,episode,{assets:[actor('n','何苗',{aliases:['小女孩']})]});
-        assert.deepEqual(data.assets.map(a=>a.id),['old']);
+        const data=await extract(project,episode,{assets:[actor('n','何苗')]});
+        assert.deepEqual(plain(data.assets.map(a=>a.id)),['old','card-1']);
         assert.equal(data.bible.characters.length,1);
         const [card]=data.assets;
         assert.equal(card.name,'小女孩');
         assert.equal(card.voice,'清晰');
         assert.equal(card.adopted,'v');
         assert.deepEqual(card.versions,old.versions);
-        assert.equal(plan.findAssetByName(data.assets,'character','何苗')?.id,'old');
+        assert.equal(plan.findAssetByName(data.assets,'character','何苗')?.id,'card-1');
         if (!i) assert.deepEqual(project,original);
         project={...project,...plain(data)};
     }
@@ -77,8 +77,8 @@ test('同集临时称呼需要可靠证据，多候选、年龄变化、性别�
         ['少女与孟秋一同进门。',{},{}],
         ['另一位少女真名是孟秋。',{},{}],
         ['少女真名是孟秋。',{}, {gender:'男'}],
-        ['少女真名是孟秋。',{}, {stageLook:'十年后的孟秋'}],
-        ['少女真名是孟秋。',{}, {appearanceEvidence:'十年后'}],
+        ['少女真名是孟秋。',{}, {description:'十年后的孟秋'}],
+        ['少女真名是孟秋。',{}, {description:'十年后'}],
         ['少女真名是孟秋。',{castDistinct:['b']},{}],
     ]) {
         const ep={id:'e',adaptedScript:source};
@@ -90,14 +90,14 @@ test('同集临时称呼需要可靠证据，多候选、年龄变化、性别�
     assert.equal(res.assets.length,3);
 });
 
-test('不同空间共用场头时只承认本集原文可核实的局部关系，保留独立房间和昼夜',async()=>{
+test('不同空间共用场头时原样保留回包中的局部、独立房间和昼夜',async()=>{
     const {extract,plan}=harness();
     const ep={id:'e',adaptedScript:'1-1、叶微家的画架 日 内\n△小时候的叶微家的画架上散落了纸片。\n1-2、叶微家的储藏间 日 内\n△她走进叶微家的储藏间。'};
     const raw={assets:[scene('s','小时候的叶微家（日）',{description:'叶微家的画架斜靠在墙边。'}),
         scene('d','叶微家的画架'),scene('b','叶微家的储藏间'),scene('sn','小时候的叶微家（夜）')]};
     const result=await extract({assets:[]},ep,raw);
-    assert.deepEqual(result.assets.map(a=>a.name),['小时候的叶微家（日）','叶微家的储藏间','小时候的叶微家（夜）']);
-    assert.equal(plan.findSceneForHeading(result.assets,{sceneName:'叶微家的画架',fullLabel:'叶微家的画架（日）',timeOfDay:'日',intExt:'内'})?.id,result.assets[0].id);
+    assert.deepEqual(plain(result.assets.map(a=>a.name)),raw.assets.map(a=>a.name));
+    assert.equal(plan.findSceneForHeading(result.assets,{sceneName:'叶微家的画架',fullLabel:'叶微家的画架（日）',timeOfDay:'日',intExt:'内'})?.id,result.assets[1].id);
     const next=plan.mergeExtractedAssets([],{
         scenes:[scene('a','旧日北车库',{description:'中央是检修台。'}),scene('b','旧日北车库的检修台'),scene('c','旧日北车库的办公室')],
     },spec=>({...spec,id:spec.name}));
@@ -191,7 +191,7 @@ test('场次和引文共同限定待核对问题，已出现同一人物的开�
     }
 });
 
-test('跨集开场延续后才问名，提取时尚无对白绑定，唯一身份直接沿用前集卡片、定妆和声线',async()=>{
+test('跨集开场延续后才问名，提取不擅自合并，保留前集卡片、定妆和声线',async()=>{
     const {extract,plan}=harness();
     const old=actor('prior','蒙面人',{voice:'低而缓',voiceAudio:{url:'/assets/test.wav'},
         aliases:['站台里的蒙面人'],versions:[{id:'chosen',url:'/assets/reference.png'}],adopted:'chosen'});
@@ -203,9 +203,9 @@ test('跨集开场延续后才问名，提取时尚无对白绑定，唯一身�
     const original=structuredClone(project);
     const output=await extract(project,episode,{assets:[actor('new','温岚',{description:'站台上的乘客'})]});
     const saved=plain(output);
-    assert.deepEqual(saved.assets.map(a=>a.id),['prior','platform']);
-    assert.equal(saved.bible.characters.length,1);
-    assert.equal(plan.findAssetByName(saved.assets,'character','温岚')?.id,'prior');
+    assert.deepEqual(saved.assets.map(a=>a.id),['prior','platform','card-1']);
+    assert.equal(saved.bible.characters.length,2);
+    assert.equal(plan.findAssetByName(saved.assets,'character','温岚')?.id,'card-1');
     for (const key of ['name','voice','voiceAudio','adopted','versions']) assert.deepEqual(saved.assets[0][key],old[key]);
     assert.deepEqual(project,original);
 });
@@ -224,7 +224,7 @@ test('旁人插话、第三人在场、隔场作答、问话者本人、同声�
         ['同声不同人','列车长、温岚',[prompt,answer],null,{castDistinct:['prior']}],
         ['多个候选','列车长、温岚',[prompt,answer],actor('other','蒙面人')],
         ['多次问名','列车长、温岚',[prompt,answer,prompt,answer]],
-        ['变装','列车长、温岚',[prompt,answer],null,{stageLook:'另一次化装'}],
+        ['变装','列车长、温岚',[prompt,answer],null,{description:'另一次化装'}],
         ['别人的回答','列车长、温岚',[prompt,'乘客：温岚。']],
         ['不在现场','列车长、温岚',[prompt,'温岚（电话）：温岚。']],
         ['抢答批注','列车长、温岚',[prompt,'温岚（抢答）：温岚。']],

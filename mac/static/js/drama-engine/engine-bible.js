@@ -179,7 +179,6 @@
                 appearance: foundAppearance.length >= 30 ? foundAppearance : (rawAppearance || foundAppearance || undefined),
                 voice: found?.voice || cleanVoice(raw?.voice),
                 firstAppearance: found?.firstAppearance || cleanText(raw?.firstAppearance, 80),
-                stageLook: found?.stageLook || cleanText(raw?.stageLook, 200),
                 episodes: uniqueStrings([...(found?.episodes || []), epTag], 80),
             };
             if (found) next.characters[next.characters.indexOf(found)] = entry;
@@ -347,10 +346,9 @@
         return result;
     }
 
-    function extractionGroups(raw,project,episode,source,warnings) {
-        const groups = normalizeExtractedGroups(raw);
+    function evidenceProps(props,source) {
         const original = String(source || '').replace(/\r\n?/gu,'\n');
-        groups.props = groups.props.map(item=>{
+        return props.map(item=>{
             if (!item || typeof item !== 'object') return item;
             const {visibleText,storyEvidence,propEvidence,...card} = item;
             const literal = v=>typeof v==='string' && v.trim() && original.includes(cleanText(v,Infinity));
@@ -368,6 +366,13 @@
             }
             return card;
         });
+    }
+
+    // Compatibility with a pre-existing grouped workspace. Model extraction uses
+    // applyStudioAssets, never canonicalizes a new ID by an inferred alias.
+    function extractionGroups(raw,project,episode,source,warnings) {
+        const groups = normalizeExtractedGroups(raw);
+        groups.props = evidenceProps(groups.props,source);
         const headings = engine.script?.extractScriptHeadings?.(source) || [];
         groups.scenes = matchSceneTitles(groups.scenes,headings).map(row=>{
             // A bare place can inherit the heading only if every occurrence agrees.
@@ -381,18 +386,9 @@
             {...episode,adaptedScript:source},warnings) || groups;
     }
 
-    function lookContext(a) {
-        if (a.kind==='prop') return propDetails(a);
-        if (a.kind!=='character') return {};
-        const selected=a.adopted && a.referenceMode!=='text' && engine.core?.pictureAppearance?.(a,{version:a.adopted});
-        return {...(a.stageLook && {stageLook:cleanText(a.stageLook,200)}),
-            ...(a.appearance && {appearance:cleanText(a.appearance,500)}),
-            ...(selected && {selected})};
-    }
-
     // 3.0.9 xj sends only the four catalogue fields. Keep media and local identity data on the card.
     function catalogEntry(a, episodeId, project) {
-        return {id:a.id,kind:a.kind,name:a.name,description:engine.plan.sceneDescription(a,project)};
+        return {id:a.id,kind:a.kind,name:a.name,description:a.description};
     }
 
     function extractionPayload(project, episode, source = episode?.adaptedScript || episode?.script || '', segments = episode?.segments || []) {
@@ -418,80 +414,203 @@
         };
     }
 
+    const assetKinds = new Map([['人物','character'], ['角色','character'], ['场景','scene'], ['物品','prop'], ['道具','prop']]);
+    const assetKey = a => a.kind + ':' + a.name.trim();
+
+    // $i, FIt: restrict data before deriving a workspace view. The incoming ID
+    // belongs to the model. A fresh ID is allocated exactly once after dedup.
+    function studioEnglishName(value) {
+        const name = value.normalize('NFKC').normalize('NFD').replace(/\p{M}/gu,'')
+            .replace(/([a-z])([A-Z])/gu,'$1 $2').replace(/([A-Z]+)([A-Z][a-z])/gu,'$1 $2')
+            .replace(/['"`´‘’‚‛“”„‟′″ʹʺʻʼʽˈ]/gu,'').replace(/[^A-Za-z]+/gu,' ').split(' ').filter(Boolean)
+            .map(part=>part[0].toUpperCase()+part.slice(1).toLowerCase()).join(' ');
+        if (name.length<=100) return name;
+        const end = name.slice(0,101).lastIndexOf(' ');
+        return name.slice(0,end < 0 ? 100 : end);
+    }
+
+    function readStudioAsset(row, gptCharacter) {
+        const omitted = ['kind','name'].filter(field=>!Object.hasOwn(row,field));
+        if (omitted.length) throw new Error('模型结果缺少 ' + omitted.join('、') + '；原内容和候选已保留，请手动重试。');
+        const {name} = row;
+        const kind = assetKinds.get(row.kind) || row.kind;
+        if (!['scene','character','prop'].includes(kind)) throw new Error('资产类型只能是人物、场景或物品。');
+        if (typeof name !== 'string' || !name.trim()) throw new Error('资产定义不能为空。');
+        const filled = x=>typeof x==='string' && x.trim();
+        const description = [row.description,row.prompt,name].find(filled);
+        const prompt = filled(row.prompt) ? row.prompt : gptCharacter && kind==='character' ? '' : description;
+        const card = {kind,name,description,prompt};
+        for (const key of ['englishName','voice']) {
+            let value = row[key];
+            if (typeof value === 'string' && key==='englishName') value = studioEnglishName(value);
+            if (value===undefined || typeof value === 'string' && !value.trim()) continue;
+            if (!filled(value)) throw new Error('人物身份与声线不能为空。');
+            card[key] = value;
+        }
+        return card;
+    }
+
+    // bEt attaches only the explicitly cited segments and the dialogue sources.
+    function bindStudioAdditions(segments,assets,claims,repairId,warnings) {
+        const catalog = new Map(assets.filter(a=>!a.archived && !a.deletedAt).map(a=>[a.id,a]));
+        const candidates = [...catalog.values()].filter(a=>claims.has(a.id));
+        if (!candidates.length) return segments;
+        const added = new Map(), skipped = new Map();
+        const note = (map,id,item)=>map.set(id,[...(map.get(id)||[]),item]);
+        const result = segments.map((seg,index)=>{
+            if (repairId && seg.id!==repairId) return seg;
+            const label = '第 ' + (index+1) + ' 段「' + (seg.title || seg.id) + '」';
+            const speakers = new Set(engine.script.parseScriptLines(seg.source || '').filter(l=>l.spoken>0).map(l=>l.speaker));
+            const speaks = a=>a.kind==='character' && speakers.has(a.name.trim());
+            const ids = [...(seg.assets || [])];
+            const matches = candidates.filter(a=>!ids.includes(a.id) && (speaks(a) || claims.get(a.id).includes(seg.id)));
+            for (const asset of matches.sort((a,b)=>Number(speaks(b))-Number(speaks(a)))) {
+                if (seg.task || seg.requestKey || ['queued','running','unknown'].includes(seg.status)) {
+                    note(skipped,asset.id,label+'正在生成');
+                } else if (ids.length>=6 || (asset.kind==='character' && ids.filter(id=>catalog.get(id)?.kind==='character').length>=5)) {
+                    note(skipped,asset.id,label+'参考已满');
+                } else {
+                    ids.push(asset.id);
+                    note(added,asset.id,{label,made:Array.isArray(seg.versions) && seg.versions.length>0});
+                }
+            }
+            return ids.length===(seg.assets || []).length ? seg : {...seg,assets:ids};
+        });
+        for (const a of candidates) {
+            const rows=added.get(a.id) || [], made=rows.filter(x=>x.made);
+            if (rows.length) warnings.push('新识别的「'+a.name+'」已加入'+rows.map(x=>x.label).join('、')+
+                '的参考资产，这些段的提示词要重写'+(made.length?'；'+(made.length===rows.length?'这些段':made.map(x=>x.label).join('、'))+
+                '已有的视频没有用到它的参考图，需要时重新生成':'')+'。');
+            if (skipped.has(a.id)) warnings.push('新识别的「'+a.name+'」没能加入：'+skipped.get(a.id).join('；')+'，请在段落里手动调整参考资产。');
+        }
+        return result;
+    }
+
+    // pj(assets) -> jEt -> zEt. Existing cards are not candidates for rewriting.
+    function applyStudioAssets({project,episode,raw,newAsset,options={},scriptText}) {
+        const style = project?.style || '真人写实';
+        const source = episode?.adaptedScript || scriptText || episode?.script || '';
+        const assets = [...(project?.assets || [])];
+        const active = assets.filter(a=>!a.archived && !a.deletedAt);
+        const known = new Map(active.map(a=>[assetKey(a),a]));
+        const kinds = options.kinds || ['character','scene','prop'];
+        const current = episode?.segments || [];
+        const segmentsById = new Map(current.map(s=>[s.id,s]));
+        const claims = new Map();
+        const warnings = (Array.isArray(raw?.questions) ? raw.questions : []).filter(q=>typeof q==='string' && q.trim());
+        const resolve = kind=>engine.skills.resolveAssetPromptRule(kind,style,options);
+        const gptCharacter = resolve('character')==='gpt-3d';
+        const repair = options.repairSegmentId;
+        const missing = options.missingCastOnly ? new Set(engine.script.recurringStudioCast(source)
+            .filter(name=>!known.has('character:'+name))) : null;
+        const rows = (Array.isArray(raw?.assets) ? raw.assets : []).filter(a=>a && typeof a==='object' && !Array.isArray(a))
+            .map(row=>{
+                const segmentIds = row.segmentIds ?? [];
+                if (!Array.isArray(segmentIds) || segmentIds.some(id=>!segmentsById.has(id)))
+                    throw new Error('新增资产引用了不属于本集的段落。');
+                return {card:readStudioAsset(row,gptCharacter),segmentIds,nonhuman:row.nonhuman};
+            });
+        const recovered = [];
+        if (repair) {
+            if (!segmentsById.has(repair)) throw new Error('待补资产的段落已变更。');
+            if (raw.existingAssetBindings!==undefined && !Array.isArray(raw.existingAssetBindings)) throw new Error('已有资产绑定须为列表。');
+            for (const link of raw.existingAssetBindings || []) {
+                const card = active.find(a=>a.id===link?.assetId && kinds.includes(a.kind));
+                if (!card || link.segmentId!==repair) throw new Error('补资产引用了无效段落或资产。');
+                claims.set(card.id,[repair]);
+                recovered.push(link);
+            }
+        }
+        if (kinds.includes('scene') && raw.existingSceneBindings!==undefined) {
+            if (!Array.isArray(raw.existingSceneBindings)) throw new Error('已有场景引用须为列表。');
+            const scenes = new Set(active.filter(a=>a.kind==='scene').map(a=>a.id));
+            for (const link of raw.existingSceneBindings) {
+                const segment = segmentsById.get(link?.segmentId);
+                if (!segment || !scenes.has(link?.assetId)) throw new Error('已有场景引用须使用本集段落及有效的场景 ID。');
+                if (!segment.assets?.some(id=>scenes.has(id))) claims.set(link.assetId,[...(claims.get(link.assetId)||[]),segment.id]);
+            }
+        }
+        const bible = normalizeBible(project?.bible);
+        const collections = {character:bible.characters,scene:bible.scenes,prop:bible.props};
+        for (const {card,segmentIds,nonhuman} of rows) {
+            if (!kinds.includes(card.kind) || (missing && !missing.has(card.name.trim())) || (repair && !segmentIds.includes(repair))) continue;
+            const key = assetKey(card);
+            if (known.has(key)) {
+                if (repair) claims.set(known.get(key).id,[repair]);
+                continue;
+            }
+            const rule = resolve(card.kind);
+            if (card.kind==='scene' && rule==='realistic') card.prompt='';
+            // Only local storage fields come from the host. Do not inherit
+            // gender, aliases or voice from a prior card sharing the same name.
+            const {id,definitionRevision,versions,adopted} = newAsset({...card});
+            const created = {...card,id,definitionRevision:definitionRevision ?? 0,versions:versions ?? [],adopted:adopted ?? ''};
+            if (card.prompt || (gptCharacter && card.kind==='character')) {
+                const result = engine.assetPrompt.formatAssetPromptResult({...card,nonhuman},
+                    {kind:card.kind,name:card.name},rule,{...options,warnings});
+                Object.assign(created,result,{promptStyle:style});
+            }
+            // F-07 stores only source-verifiable writing for evidence images.
+            if (card.kind==='prop' && options.custom!==false) {
+                const [prop] = evidenceProps([card],source);
+                Object.assign(created,propDetails(prop));
+            }
+            known.set(key,created);
+            claims.set(created.id,segmentIds);
+            assets.push(created);
+            const list = collections[card.kind];
+            const view = {name:created.name,assetId:created.id,description:created.description,
+                episodes:episode?.title ? [episode.title] : [],
+                ...(created.englishName && {englishName:created.englishName}),...(created.voice && {voice:created.voice}),
+                ...(created.kind==='prop' && propDetails(created))};
+            const at = list.findIndex(a=>a.name===created.name);
+            if (at<0) list.push(view);
+            else list[at]=view;
+        }
+        if (!repair && kinds.includes('character')) {
+            const required = new Set(engine.script.recurringStudioCast(source));
+            const absent = engine.script.parseScriptLines(source).filter(row=>row.mode==='message' &&
+                required.has(row.speaker) && !known.has('character:'+row.speaker)).map(row=>row.speaker);
+            if (absent.length) throw new Error('《'+episode.title+'》剧本所需的人物缺少资产：'+[...new Set(absent)].join('、')+
+                '。请用剧本署名补全这些人物的资产、外貌和固定声线，再核对 assets；仅记录到 questions 无法绑定到分镜。');
+        }
+        let segments = bindStudioAdditions(current,assets,claims,repair,warnings);
+        if (repair && segmentsById.get(repair).missingAssets) segments = segments.map(segment=>{
+            if (segment.id!==repair) return segment;
+            const linked = assets.filter(a=>segment.assets.includes(a.id));
+            const missingAssets = segment.missingAssets.filter(gap=>!linked.some(a=>a.kind===gap.kind &&
+                (a.name.trim()===gap.name || recovered.some(link=>link.name===gap.name && link.assetId===a.id))));
+            const updated = {...segment,missingAssets};
+            if (!missingAssets.length) delete updated.missingAssets;
+            return updated;
+        });
+        if (episode?.title && !bible.episodes.includes(episode.title)) bible.episodes.push(episode.title);
+        bible.updatedAt = new Date().toISOString();
+        return {assets,segments,warnings:[...new Set(warnings)],bible:recordAssetQuestions(bible,episode,assets,warnings)};
+    }
+
     async function buildOrMergeProjectBible(ctx) {
         const { episode, scriptText, project, llm, message, newAsset, isCancelled } = ctx;
         const source = String(episode?.adaptedScript || scriptText || episode?.script || '').trim();
         const existingBible = normalizeBible(project?.bible);
         if (!source) return { bible: existingBible, assets: project?.assets || [], warnings: [] };
         const style = project?.style || '真人写实';
-        const options = { imageRoute: ctx.imageRoute || '', comfySingleStage: ctx.comfySingleStage, genreMode: project?.genreMode };
+        const options = { imageRoute: ctx.imageRoute || '', settings:project?.settings, custom:ctx.custom,
+            comfySingleStage:ctx.comfySingleStage, genreMode:project?.genreMode };
         const skillDoc = await engine.skills.getAssetPlanningInstructions(style, options);
-        const ruleFor = kind => engine.skills.resolveAssetPromptRule(kind, style, options);
         const payload = extractionPayload(project,episode,source,ctx.segments);
+        if (engine.skills.resolveAssetPromptRule('character',style,options)==='gpt-realistic')
+            payload.castingBrief = engine.skills.RUNTIME_RULES.CASTING_BRIEF;
         const contract = engine.skills.assetExtractionContract(style, options, Boolean(payload.characterNotes));
         const baseSystem = contract + '\n' + skillDoc;
         const request = data=>'请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(data, null, 2);
         const input = request(payload);
         message?.('正在提取「' + (episode?.title || '本集') + '」新增资产…');
-        const prompts = new Map();
-        let raw = null;
-        let bible = existingBible;
-        let retryNote = '';
-        const warnings = [];
-        for (let attempt = 0; attempt < 2; attempt++) {
-            if (isCancelled?.()) throw new Error('已停止拆解。');
-            const user = attempt && engine.core?.repairRequest ? engine.core.repairRequest(input,JSON.stringify(raw),retryNote) : input;
-            raw = await llm(baseSystem, user, '', true);
-            if (isCancelled?.()) throw new Error('已停止拆解。');
-            if (![raw?.assets,raw?.characters,raw?.scenes,raw?.props].some(Array.isArray)) {
-                retryNote = '缺少 assets 数组，未新增资产也要返回空数组。';
-                if (!attempt) continue;
-                throw new Error(retryNote);
-            }
-            const groups = extractionGroups(raw,project,episode,source,warnings);
-            bible = mergeBibleIncremental(bible, groups, episode?.title || '');
-            warnings.push(...[raw.questions,raw.warnings].flatMap(a => Array.isArray(a) ? a : []));
-            for (const [kind,rows] of [['character',groups.characters],['scene',groups.scenes],['prop',groups.props]]) {
-                for (const item of rows) {
-                    if (item?.name && item.prompt) prompts.set(kind + ':' + item.name.trim(),item);
-                }
-            }
-            // A heading is not a new asset. Check actual missing locations after
-            // segment binding, where the existing room IDs and actions are known.
-            break;
-        }
-        const mergedAssets = engine.plan?.mergeExtractedAssets
-            ? engine.plan.mergeExtractedAssets(project?.assets || [], {
-                characters: bible.characters, scenes: bible.scenes, props: bible.props,
-            }, newAsset)
-            : (project?.assets || []);
-
-        // Only adopt completed first-pass prompts for new assets. Existing cards and selected versions remain untouched.
-        const known = new Set((project?.assets || []).map(a => a.id));
-        const initialScenes = new Map(normalizeExtractedGroups(raw).scenes.map(s=>[s?.name,s]));
-        for (const asset of mergedAssets) {
-            if (known.has(asset.id) || asset.prompt || !engine.assetPrompt?.formatAssetPromptResult) continue;
-            const item = prompts.get(asset.kind + ':' + asset.name);
-            const promptRule = ruleFor(asset.kind);
-            if (!item || promptRule === 'realistic-scene') continue;
-            if (asset.kind==='scene') {
-                // A prompt written for one view cannot stand for a set of
-                // coalesced views. Let the normal scene writer read all of them.
-                const primary=initialScenes.get(asset.name);
-                if (primary && engine.plan.sceneDescription({...primary,kind:'scene'})!==engine.plan.sceneDescription(asset)) continue;
-            }
-            try {
-                const result = engine.assetPrompt.formatAssetPromptResult(item,asset,promptRule,options);
-                Object.assign(asset,result,{promptStyle:style},
-                    asset.kind==='scene' ? {promptSource:'scene-extraction'} : {});
-            } catch (err) {
-                // Leave the prompt empty so the normal single-card step can complete it with its dedicated skill.
-                warnings.push('「' + asset.name + '」待单卡编写：' + err.message);
-            }
-        }
-        const pending = uniqueStrings(warnings,500);
-        bible = recordAssetQuestions(bible,episode,mergedAssets,pending);
-        return { bible, assets: mergedAssets, warnings: pending };
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        const raw = await llm(baseSystem,input,'',true);
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        if (!raw || typeof raw!=='object' || Array.isArray(raw)) throw new Error('模型返回的格式无法识别；原内容和候选已保留，请手动重试。');
+        return applyStudioAssets({project,episode,raw,newAsset,options,scriptText:source});
     }
 
     function recordAssetQuestions(bible, episode, assets, questions) {
@@ -674,7 +793,7 @@
                 charList.push({
                     name: a.name, baseCharacter: a.characterName || '', englishName: a.englishName || '',
                     gender: a.gender || '', visualType: a.visualType || 'human', aliases: a.aliases || [],
-                    description: a.description || '', voice: a.voice || '', stageLook: '', episodes: [],
+                    description: a.description || '', voice: a.voice || '', episodes: [],
                 });
             }
         }
@@ -706,7 +825,7 @@
                 const asset = findAsset('character', c);
                 return [
                     `## ${i + 1}. ${c.name}${c.englishName ? '（' + c.englishName + '）' : ''}`,
-                    `- 性别：${c.gender || asset?.gender || '未指定'} ｜ 形态：${(c.visualType || asset?.visualType) === 'non_human_icon' ? '非人形系统' : '实体人物'}${c.baseCharacter && c.baseCharacter !== c.name ? ' ｜ 基础本体：' + c.baseCharacter : ''}${c.firstAppearance ? ' ｜ 首次出场：' + c.firstAppearance : ''}${c.stageLook ? ' ｜ 造型阶段：' + c.stageLook : ''}`,
+                    `- 性别：${c.gender || asset?.gender || '未指定'} ｜ 形态：${(c.visualType || asset?.visualType) === 'non_human_icon' ? '非人形系统' : '实体人物'}${c.baseCharacter && c.baseCharacter !== c.name ? ' ｜ 基础本体：' + c.baseCharacter : ''}${c.firstAppearance ? ' ｜ 首次出场：' + c.firstAppearance : ''}`,
                     c.aliases?.length ? `- 别名：${c.aliases.join('、')}` : '',
                     (c.voice || asset?.voice) ? `- 固定声线：${c.voice || asset?.voice}` : '',
                     (c.description || asset?.description) ? `- 角色定义：${c.description || asset?.description}` : '',
@@ -809,7 +928,7 @@
         extractionPayload,
         catalogEntry,
         propDetails,
-        lookContext,
+        applyStudioAssets,
         recordAssetQuestions,
         buildOrMergeProjectBible,
         renderBibleWorkspaceFiles,

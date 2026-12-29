@@ -413,7 +413,6 @@
                         visualType: found.visualType || visualType,
                         entityType: (found.visualType || visualType) === 'non_human_icon' ? 'voice_only' : 'physical',
                         ...(found.appearance || appearance ? { appearance: found.appearance || appearance } : {}),
-                        ...(!found.stageLook && raw.stageLook && {stageLook:cleanText(raw.stageLook,200)}),
                     } : {}),
                     ...(kind === 'prop' ? { propRole: found.propRole || 'extracted',
                         ...engine.bible?.propDetails?.(raw,found) } : {}),
@@ -438,7 +437,6 @@
             });
             if (kind === 'scene' && raw.timeOfDay) created.timeOfDay = cleanText(raw.timeOfDay,60);
             if (kind === 'scene' && raw.intExt) created.intExt = cleanText(raw.intExt,8);
-            if (kind==='character' && raw.stageLook) created.stageLook=cleanText(raw.stageLook,200);
             if (kind==='character' && raw.firstAppearance) created.firstAppearance=cleanText(raw.firstAppearance,80);
             if (kind === 'scene') Object.assign(created,sceneFacts(null,raw));
             if (kind === 'prop') Object.assign(created,engine.bible?.propDetails?.(raw));
@@ -553,35 +551,55 @@
         return voices;
     }
 
-    function finalizeVisualCast(ctx,segments,assets,bible) {
-        const previous=new Set((ctx.assetsBeforeReading || ctx.project?.assets || []).map(a=>a.id));
-        const pending=offscreenSpeakerIds(assets,segments.flatMap(s=>s.dialogue || []));
-        if (!pending.size) return {assets,bible};
-        for (const a of assets) if (a.castLink?.sourceId) pending.delete(a.castLink.sourceId);
-        for (const s of [...segments,...(ctx.project?.episodes || []).flatMap(ep=>ep.segments || [])]) {
-            for (const id of [...(s.assets || []),...(s.presence?.presentCharacterIds || []),
-                ...(s.presence?.voiceSources || []).map(v=>v.characterId),...(s.dialogue || []).map(d=>d.characterId)]) pending.delete(id);
+    // SCe and bCe use tB against the current, unarchived cast. For a
+    // duplicated label no single character is established by the script.
+    function verifiedSpeakerIds(assets,source) {
+        const ids=new Map();
+        for (const a of assets.filter(a=>a.kind==='character'&&!a.archived&&!a.deletedAt)) {
+            const name=a.name?.trim();
+            if (name) ids.set(name,ids.has(name)?null:a.id);
         }
-        const unused=assets.filter(a=>pending.has(a.id) && !previous.has(a.id) && !a.imageRequest && !a.imageTask &&
-            !a.adopted && !a.versions?.length && !a.voiceAudio?.url && !a.castLink && !a.castDistinct?.length);
-        if (!unused.length) return {assets,bible};
-        const kept=assets.filter(a=>!unused.includes(a));
-        if (bible) bible.characters=bible.characters.filter(c=>!unused.some(a=>a.name===c.name) ||
-            kept.some(a=>a.kind==='character' && a.name===c.name) || c.episodes?.some(title=>title!==ctx.episode.title));
-        return {assets:kept,bible};
+        const names=[...ids.keys()].sort((a,b)=>b.length-a.length);
+        const speech=engine.script.speechVerb;
+        const withCue=new RegExp('^[\\p{Script=Han}，、\\s]{0,10}?'+speech.source,'u');
+        const quoteCue=new RegExp('^(?:\\p{Script=Han}[声着地头笑]|(\\p{Script=Han})\\1地)?'+speech.source,'u');
+        const pairs=[['“','”'],['「','」'],['『','』'],['"','"']];
+        const quoted=text=>pairs.some(([a,b])=>text.startsWith(a)&&text.endsWith(b)&&text.length>=2);
+        const result=new Set();
+        let prior;
+        for (const text of engine.script.performanceLines(source,names)) {
+            if (quoted(text)) {
+                if (prior && text.slice(1,-1).trim()) result.add(prior);
+                continue;
+            }
+            if (!text.replace(/^(?:\s*(?:（[^（）]*）|\([^()]*\)))+/u,'').trim()) continue;
+            prior=null;
+            const row=engine.script.studioLine(text);
+            if (!row.speaker || /^(?:人物|角色|场景|时间|地点|备注|注|旁注|镜头|转场|字幕|字幕条|标题|画面|特效|音效|音乐|配乐|BGM|屏幕文字|字样|文字|画面文字)$/iu.test(row.speaker)) {
+                const pair=pairs.find(([open])=>text.includes(open));
+                if (!pair) continue;
+                const at=text.indexOf(pair[0]), end=text.indexOf(pair[1],at+1);
+                if (end<0 || !compactLength(text.slice(at+1,end))) continue;
+                const left=text.slice(0,at).trim(),right=text.slice(end+1).trim();
+                if (pairs.flat().some(v=>left.includes(v)||right.includes(v))) continue;
+                const label=left ? (/^[。.！!]?$/u.test(right)?left.replace(/[，,：:]$/u,''):'') : right.replace(/[。.！!]$/u,'');
+                const owner=names.find(name=>label.startsWith(name)&&quoteCue.test(label.slice(name.length)));
+                if (ids.get(owner)) result.add(ids.get(owner));
+                continue;
+            }
+            const key=ids.has(row.speaker)?row.speaker:row.kind==='dialogue'?
+                names.find(name=>row.speaker.startsWith(name)&&withCue.test(row.speaker.slice(name.length))):null;
+            const id=ids.get(key);
+            if (!id) continue;
+            if (row.label.includes('消息画外音')) { result.add(id); continue; }
+            const body=row.content.replace(/^(?:\s*(?:（[^（）]*）|\([^()]*\)))+/u,'').trim();
+            if (/^[（(]/u.test(body)) continue;
+            if (body) result.add(id);
+            if (!body || quoted(body)) prior=id;
+        }
+        return [...result];
     }
 
-    // SCe 与 bCe 都从本拍说话人独立确认必需 ID，不以首轮的候选造型决定声源。
-    function verifiedSpeakerIds(assets, dialogue) {
-        const people = assets.filter(a=>a.kind==='character');
-        return [...new Set((dialogue || []).flatMap(line=>{
-            if (line.characterId && people.some(a=>a.id===line.characterId)) return [line.characterId];
-            if (!line.speaker || onlySound(line)) return [];
-            const named = people.filter(a=>a.name===line.speaker || a.localNames?.includes(line.speaker));
-            const matches = named.length ? named : speakerLooks(people,line);
-            return matches.length===1 ? [matches[0].id] : [];
-        }))];
-    }
 
     function requiredSpeakerIds(assets, dialogue, selected, fallback = []) {
         const people = assets.filter(a => a.kind === 'character' && activeVisualAsset(a));
@@ -866,11 +884,12 @@
         if (line.kind !== 'action') return { speech: 0, action: 0, over: 0 };
         const text = String(line.text || '');
         if (text.startsWith('△群聊文字：')) return { speech: 0, action: 2 / ACTION_WEIGHT, over: 0 };
-        const {specified,hold} = statedTiming(text);
-        if (hold) return { speech: 0, action: 0, over: 0, hold };
+        const explicit=EXPLICIT_SEC_RE.exec(text);
+        const specified=explicit?Number(explicit[1]):0;
+        if (explicit && /沉默|静默|无声|黑场|停顿|定格/u.test(text)) return {speech:0,action:0,over:0,hold:specified};
         return {
             speech: 0,
-            action: specified ? Math.min(BR_MAX, specified) : Math.min(ACTION_CAP, ACTION_BASE + compactLength(text) / ACTION_CPS),
+            action: explicit ? Math.min(BR_MAX, specified) : Math.min(ACTION_CAP, ACTION_BASE + compactLength(text) / ACTION_CPS),
             over: 0,
         };
     }
@@ -1004,50 +1023,46 @@
         return Math.max(1, Math.ceil(segmentSeconds(lines) / maxSec));
     }
 
-    // Cut the planning rows before assigning line numbers. The model sees the
-    // speaker on each row, but source slices must not duplicate the label.
-    function divideLongSpeech(line) {
-        const body = line.dialogueText;
-        if (!body || !['dialogue','voiceover'].includes(line.kind)) return [line];
-        const message = line.mode === 'message';
-        const length = text => countSpokenChars(message ? text : text.replace(/[（(][^）)]*[）)]/gu, ''));
-        const fits = text => segmentSeconds([{...line, spoken:length(text)}]) <= BR_MAX;
-        const timed = {...line, spoken:length(body)};
-        if (!message && fits(body)) return [timed];
-        const offset = line.text.lastIndexOf(body);
-        if (offset < 0) return [timed];
-        const parts = [];
-        const sentences = body.match(/[^。！？!?]*[。！？!?]+[”」』"]*|[^。！？!?]+$/gu) || [];
-        for (const sentence of sentences) {
-            // Messages retain individual sentences. For a long clause without
-            // punctuation, only a verbatim message can be paged mid-clause.
-            const clauses = fits(sentence) ? [sentence] : sentence.match(/[^，,；;]*[，,；;]+|[^，,；;]+$/gu);
-            let current = message ? '' : parts.pop() || '';
-            for (const clause of clauses) {
-                if (current && !fits(current + clause)) {
-                    parts.push(current);
-                    current = '';
-                }
-                if (message && !fits(clause)) {
-                    for (const char of clause) {
-                        if (!fits(current + char)) {
-                            parts.push(current);
-                            current = '';
+    // Sj / MEt repeat the label on each page and split standalone messages
+    // between clauses or, if necessary, characters. Ordinary lines split only
+    // at terminal punctuation.
+    function studioScriptLines(source,assets) {
+        const names=assets.filter(a=>a.kind==='character' && !a.archived && !a.deletedAt).map(a=>a.name);
+        const {studioLine,performanceLines}=engine.script;
+        const rows=performanceLines(source,names).map(studioLine);
+        const result=rows.flatMap(line=>{
+            const message=line.label?.includes('消息画外音');
+            if (!line.label || (!message && segmentSeconds([line])<=BR_MAX)) return [line];
+            const fits=value=>{
+                const text=message?value:value.replace(/[（(][^）)]*[）)]/gu,'');
+                return segmentSeconds([{...line,spoken:compactLength(text)}])<=BR_MAX;
+            };
+            const parts=[], body=line.text.slice(line.label.length);
+            for (const sentence of body.match(/[^。！？!?]*[。！？!?]+[”」』]*|[^。！？!?]+$/gu) || []) {
+                if (message && !fits(sentence)) {
+                    let page='';
+                    for (const clause of sentence.match(/[^，,；;]*[，,；;]+|[^，,；;]+$/gu) || []) {
+                        if (page && !fits(page+clause)) { parts.push(page); page=''; }
+                        for (const char of clause) {
+                            if (!fits(page+char)) { parts.push(page); page=''; }
+                            page+=char;
                         }
-                        current += char;
                     }
-                } else current += clause;
+                    if (page) parts.push(page);
+                } else if (!message && parts.at(-1) && fits(parts.at(-1)+sentence)) parts[parts.length-1]+=sentence;
+                else parts.push(sentence);
             }
-            if (current) parts.push(current);
-        }
-        if (parts.length < 2 || parts.join('') !== body) return [timed];
-        const prefix = line.text.slice(0, offset);
-        const suffix = line.text.slice(offset + body.length);
-        return parts.map((part, i) => ({
-            ...line, part:true, text:prefix + part + suffix, dialogueText:part, spoken:length(part),
-            sourceText:(i ? '' : prefix) + part + (i === parts.length - 1 ? suffix : ''),
-        }));
+            return parts.length>1?parts.map(part=>({...studioLine(line.label+part),part:true})):[line];
+        });
+        return result.map((row,index)=>{
+            const voiceover=row.kind==='voiceover';
+            const mode=row.label?.includes('消息画外音')?'message':voiceover?
+                (/内心|心声|独白|旁白|O\.?S\.?|V\.?O\.?/iu.test(row.label)?'inner':'voiceover'):'spoken';
+            const dialogueText=row.content?.trim().replace(/^[“"「『]|["”」』]$/gu,'').trim();
+            return {...row,line:index+1,voiceover,mode,dialogueText};
+        });
     }
+
 
     function opensScene(line) {
         return line?.kind === 'heading' || line?.kind === 'cast';
@@ -1090,7 +1105,7 @@
     }
 
     function segmentSourceText(lines) {
-        return lines.map(line => line.sourceText ?? line.text).join('\n\n');
+        return lines.map(line => line.text).join('\n');
     }
 
     // A flashback opens on a direction, not on a word in a character's line.
@@ -1105,150 +1120,33 @@
         return '';
     }
 
-    // Split at actual headings before timing. A proposal may span a transition
-    // even when its first line still belongs to the preceding scene. Inline
-    // cutaways have no heading and a ritual is already an isolated shot group.
-    function headingPieces(lines, item, start, end, eligible, byId) {
-        const cuts = [start];
-        if (!item.ritual) {
-            for (let i=start+1; i<end; i++) if (lines[i].kind === 'heading') cuts.push(i);
-        }
-        if (cuts.length === 1) return [{item,start,end}];
-        const parts = cuts.map((pos,i) => {
-            const stop = cuts[i+1] ?? end;
-            const heading = lines[pos].headingInfo;
-            const source = segmentSourceText(lines.slice(pos,stop));
-            const scenes = sceneHeadingCandidates(eligible,heading);
-            const local = new Set(scenes.map(s=>s.id));
-            for (const id of item.assetIds) {
-                const asset = byId.get(id);
-                if (asset.kind !== 'scene' && [asset.name,...(asset.aliases || [])].some(n=>n && source.includes(n))) local.add(id);
-            }
-            return {start:pos,end:stop,local,scenes};
-        });
-        const assigned = new Set(parts.flatMap(p=>[...p.local]));
-        return parts.map((part,i) => {
-            // Do not copy a neighbour's cast and location to both halves.
-            // Preserve unassigned references (e.g. an explicit screen insert).
-            const assetIds = item.assetIds.filter(id=>part.local.has(id) || !assigned.has(id));
-            const scene = part.scenes.length === 1 ? part.scenes[0] : null;
-            if (scene && !assetIds.includes(scene.id)) assetIds.push(scene.id);
-            return {
-                start:part.start,end:part.end,internal:i > 0,
-                item:{...item,assetIds,
-                    ...(i ? {start:'',boundary:'continue'} : {}),
-                    ...(i+1<parts.length ? {end:''} : {})},
+    // pj / segments reads successive endLine values, not model-written text,
+    // duration hints, or inferred scene changes. xCe fits the resulting ranges.
+    function fitStudioProposals(lines,rawSegments,maxSec=BR_MAX,assets=[],codeMap=null) {
+        const active=assets.filter(activeVisualAsset), ids=new Set(active.map(a=>a.id));
+        const resolve=token=>{
+            if (ids.has(token)) return token;
+            const card=codeMap?.get(token) || (!codeMap && /^A\d+$/u.test(token) ? assets[Number(token.slice(1))-1] : null);
+            return ids.has(card?.id)?card.id:null;
+        };
+        const items=(Array.isArray(rawSegments)?rawSegments:[]).filter(row=>row && typeof row==='object' && !Array.isArray(row));
+        const proposals=[];
+        let cursor=0;
+        for (const [i,row] of items.entries()) {
+            const end=i===items.length-1?lines.length:Math.min(row.endLine,lines.length);
+            if (!Number.isSafeInteger(end) || end<=cursor) continue;
+            const title=typeof row.title==='string' && row.title.trim()?row.title:'段落 '+(i+1);
+            const item={
+                title,boundary:row.boundaryBefore,reason:typeof row.reason==='string'?row.reason.trim():'',
+                ritual:row.ritual===true,
+                duration:Number.isFinite(row.duration)?Math.min(BR_MAX,Math.max(5,Math.round(row.duration))):12,
+                assetIds:[...new Set((Array.isArray(row.assetIds)?row.assetIds:[]).map(resolve).filter(Boolean))],
             };
-        });
-    }
-
-    function continuousHeadings(before,after) {
-        if (!before || !after) return false;
-        // Some headings keep a separate date or light suffix in the place
-        // field ("… 两年后 清晨"). Do not discard it just because a light exists.
-        const timing = h => {
-            const suffix = String(h.sceneName || '').split(/[（）()·\s]+/u).slice(1)
-                .filter(w=>sceneOffset.test(w) || scenePeriod(w));
-            return [...suffix,h.timeOfDay].filter(Boolean).join('·');
-        };
-        const a = timing(before), b = timing(after);
-        if (a === b) return true;
-        // A relative date on the opening scene can be followed by the first
-        // actual light label. A new date or a jump into memory is a hard cut.
-        if (/回忆|闪回|前夜/u.test(a+b) || b.split(/[·\s]+/u).some(w=>sceneOffset.test(w))) return false;
-        if (!a || !b) return true;
-        const left = scenePeriod(a), right = scenePeriod(b);
-        if (left && right) return left === right;
-        return Boolean(right && !a.replace(sceneOffset,''));
-    }
-
-    function fitStudioProposals(lines, rawSegments, maxSec = BR_MAX, assets = [], codeMap = null) {
-        const eligible = assets.filter(activeVisualAsset);
-        const activeIds = new Map(eligible.map(a => [a.id,a]));
-        const resolveTokenToId = (token) => {
-            if (!token) return '';
-            const mapped = codeMap?.get(token) || (!codeMap && /^A\d+$/u.test(token) ? assets[Number(token.slice(1))-1] : null);
-            if (mapped) return activeIds.has(mapped.id) ? mapped.id : '';
-            return findAssetByName(eligible, '', token)?.id || '';
-        };
-        // A transition belongs to the last source line before the cut. Fitting
-        // may split the same proposal several times or pack its end with another.
-        const afterLine = new Map();
-        const sections = (rawSegments || []).flatMap(raw => {
-            // Only FSe/VSe's final pieces can describe the packed beat boundaries.
-            const { plannedBeats: _ignored, presence: _unbound, orderedSeconds: _untrustedTime, ...item } = raw;
-            const start = Math.max(0, Number(item.startLine) - 1);
-            const end = Math.min(lines.length, Number(item.endLine));
-            if (end <= start) return [];
-            item.assetIds = [...new Set((Array.isArray(item.assetIds) ? item.assetIds : []).map(resolveTokenToId).filter(Boolean))];
-            const declared = String(item.boundaryAfter || '').trim().toLowerCase();
-            if (declared && (declared === 'continuous' || normalizeBoundary(declared) !== 'continuous'))
-                afterLine.set(end,normalizeBoundary(declared));
-            // NEt 给出 boundaryBefore。旧项目没有这个字段时才按旧场头恢复切点。
-            if (item.boundaryBefore != null) {
-                if (!['break','continue','neutral'].includes(item.boundaryBefore))
-                    throw new Error('剧情节拍的 boundaryBefore 无效。');
-                return [{item,start,end}];
-            }
-            return headingPieces(lines,item,start,end,eligible,activeIds);
-        });
-        const proposals = [];
-        const sceneIds = new Set(eligible.filter(a => a.kind === 'scene').map(a => a.id));
-        let priorScene = '', memoryOrigin = '';
-        let flashbackScene = null; // null = outside, '' = inside but the scene hasn't been bound yet
-        for (const {item,start,end,internal} of sections) {
-            if (item.boundaryBefore != null) {
-                proposals.push({item:{...item,boundary:item.boundaryBefore},start,end});
-                continue;
-            }
-            const resolvedAssetIds = item.assetIds;
-            const slice = lines.slice(start, end);
-            const startsHeading = slice[0]?.kind === 'heading';
-            const cue = flashbackCue(slice);
-            // Only a matching scene from the actual heading is evidence. A carried
-            // heading may describe the preceding location or a flashback's origin.
-            if (startsHeading && !resolvedAssetIds.some(id => sceneIds.has(id))) {
-                const headingScene = findSceneForHeading(eligible, slice[0].headingInfo);
-                if (headingScene) resolvedAssetIds.push(headingScene.id);
-            }
-            const primary = resolvedAssetIds.find(id => sceneIds.has(id)) || '';
-            const changedScene = Boolean(flashbackScene && primary && flashbackScene !== primary);
-            const entering = cue === 'enter' && (flashbackScene === null || changedScene);
-            const leaving = cue === 'return' && flashbackScene !== null;
-            const before = lines[start-1]?.headingInfo, after = slice[0]?.headingInfo;
-            // Keep the director's separate location cut when it was already
-            // proposed. A short two-location beat is optional, never compulsory.
-            const headingCut = startsHeading && (flashbackScene !== null || !continuousHeadings(before,after)
-                || (!internal && (before.sceneName !== after.sceneName || before.intExt !== after.intExt)));
-            // Only an opening direction is evidence about the preceding cut.
-            // A cutaway may show another place without travelling back in time.
-            const opening = flashbackCue(slice.slice(0,1));
-            const recall = opening === 'enter' && /闪回|回忆/u.test(slice[0].text + (activeIds.get(primary)?.name || ''));
-            const declared = afterLine.get(start);
-            if (start && !declared) {
-                let kind;
-                if (opening === 'return' || (memoryOrigin && primary === memoryOrigin && changedScene && !opening)) kind = 'flashback_out';
-                else if (recall) kind = 'flashback_in';
-                else if (startsHeading && before && after) {
-                    if (before.sceneName !== after.sceneName || (before.intExt && after.intExt && before.intExt !== after.intExt)) kind = 'scene';
-                    else if (!continuousHeadings(before,after)) kind = 'time';
-                } else if ((opening || changedScene) && priorScene && primary && priorScene !== primary) kind = 'scene';
-                if (kind) afterLine.set(start,kind);
-            }
-            if (startsHeading || changedScene || opening === 'return') memoryOrigin = '';
-            if (recall) memoryOrigin = priorScene;
-            priorScene = primary;
-            const inferredBreak = start === 0 || headingCut || entering || leaving || changedScene ||
-                (declared && declared !== 'continuous') || item.boundary === 'break' || item.ritual;
-            if (startsHeading || changedScene || cue === 'return') flashbackScene = null;
-            if (cue === 'enter' || flashbackScene === '') flashbackScene = primary;
-            proposals.push({
-                item: { ...item, assetIds: resolvedAssetIds, boundary: inferredBreak ? 'break' : 'continue',
-                    flashbackSceneId: flashbackScene || '' },
-                start,
-                end,
-            });
+            proposals.push({item,start:cursor,end});
+            cursor=end;
         }
+        if (!proposals.length) throw new Error('模型没有返回可用的段落；原内容和候选已保留，请手动重试。');
+
 
         // Split oversized chunks, then test dialogue-turn re-cut across each continuous run.
         const n = proposals.flatMap(p =>
@@ -1307,20 +1205,20 @@
             i = a;
         }
 
-        // xCe 到此只形成待绑定的小段。保留每拍的行号、边界和候选，不能在这里合段。
-        const seen = new Map();
-        return pieces.map(({item,start,end,boundary}) => {
-            const title = cleanText(item.title, 60) || '剧情节拍';
-            const n = (seen.get(title) || 0) + 1;
-            seen.set(title, n);
-            return {...item, title:n === 1 ? title : title + '（' + n + '）',
-                startLine:start+1, endLine:end, boundary,
-                boundaryAfter:afterLine.get(end) || 'continuous'};
+        const seen=new Map();
+        return pieces.map(({item,start,end,boundary})=>{
+            if (boundary!==undefined && !['break','continue','neutral'].includes(boundary))
+                throw new Error('剧情节拍之间的关系无效');
+            const number=(seen.get(item.title)||0)+1;
+            seen.set(item.title,number);
+            return {...item,title:number===1?item.title:item.title+'（'+number+'）',
+                startLine:start+1,endLine:end,boundary};
         });
     }
 
+
     // 3.0.9 qEt 将已绑定的每一拍与原行号对齐。合并沿用首拍 ID、末拍在场状态。
-    function finishStudioDivision(lines, proposals, segments, assets) {
+    function finishStudioDivision(lines, proposals, segments, assets, division={}) {
         if (segments.length !== proposals.length || !segments.length)
             throw new Error('剧情节拍和绑定数量不符。');
         const beats = proposals.map((p,i) => ({
@@ -1328,21 +1226,22 @@
             ritual:p.ritual, duration:p.duration, assetIds:segments[i].assets,
         }));
         const groups = planStudioBeatGroups(beats,assets);
-        if (!groups) throw new Error('单个剧情节拍超出 5 个人物或 6 项引用上限，请核对绑定。');
-        return groups.map(({start,end,seconds,duration,reason}) => {
+        if (!groups) throw new Error('单个剧情节拍超过时长或引用上限，请在完整台词或动作之间细分节拍。');
+        const cuts={}, planned={};
+        const final=groups.map(({start,end,duration,reason}) => {
             const rows = segments.slice(start,end), first = rows[0], last = rows.at(-1);
-            const cut = reason || first.shortReason || '';
+            const cut = reason || '';
+            if (cut) cuts[first.id]=cut;
             if (rows.length === 1) return {...first,shortReason:cut};
-            const plannedBeats = rows.map((s,i)=>({
-                sourceText:s.source, assetIds:[...s.assets], duration:segmentSeconds(beats[start+i].lines),
-            }));
+            const plannedBeats = rows.map(s=>({sourceText:s.source,assetIds:[...s.assets]}));
+            planned[first.id]=plannedBeats;
             const result = {
                 ...first, title:[...new Set(rows.map(s=>s.title))].join('·'),
-                source:rows.map(s=>s.source).join('\n\n'), endLine:last.endLine,
+                source:rows.map(s=>s.source).join('\n'), endLine:last.endLine,
                 end:last.end, boundaryAfter:last.boundaryAfter, shortReason:cut,
                 assets:[...new Set(rows.flatMap(s=>s.assets))], plannedBeats,
                 dialogue:rows.flatMap(s=>s.dialogue), spokenChars:rows.reduce((n,s)=>n+s.spokenChars,0),
-                naturalSeconds:Number(seconds.toFixed(2)), seconds:duration,
+                naturalSeconds:Number(segmentSeconds(beats.slice(start,end).flatMap(b=>b.lines)).toFixed(2)), seconds:duration,
             };
             if (last.presence) result.presence=last.presence;
             else delete result.presence;
@@ -1352,6 +1251,10 @@
             if (missing.length) result.missingAssets=missing;
             return result;
         });
+        division.segmentIds=final.map(s=>s.id);
+        if (Object.keys(cuts).length) division.cuts=cuts;
+        if (Object.keys(planned).length) division.beats=planned;
+        return final;
     }
 
     // yCe：先减少段数，再减少 continue 断点，最后比较剩余时间的平方和。
@@ -1372,7 +1275,7 @@
                 const sec = clock(u.lines);
                 for (const id of u.assetIds) assetSet.add(id);
                 if (d > a && sec > BR_MAX) reason ??= '合并后原文估时超过 15 秒';
-                if (assetSet.size > 6) reason ??= '合并后超过 6 项参考资产';
+                if (assetSet.size > 6) reason ??= '合并需要 '+assetSet.size+' 张参考图，最多 6 张';
                 if ([...assetSet].filter(id=>byId.get(id)?.kind==='character').length > 5) reason ??= '合并后人物超过 5 个';
                 yield {end:d+1,seconds:sec,reason};
                 if (reason) return;
@@ -1410,7 +1313,6 @@
             out.push({
                 start: a,
                 end,
-                seconds: dp[a].seconds,
                 reason,
                 duration: group[0].ritual
                     ? Math.max(7, Math.min(10, Math.round(group[0].duration || 8)))
@@ -1468,38 +1370,6 @@
         return { ok: true };
     }
 
-    function checkedLegacyTranscript(items, lines) {
-        // Older replies may omit scene headings and cast lists. Every action and
-        // spoken line must still be present in source order, including intentional repeats.
-        const body = rows=>rows.filter(row=>row.kind!=='heading' && row.kind!=='cast')
-            .map(row=>row.text).join('').replace(/\s+/gu,'');
-        const original=body(lines);
-        const bodies=items.map(item=>body(engine.script.parseScriptLines(item.source)));
-        if (!original || bodies.some(s=>!s)) return null;
-        if (bodies.join('')===original) return items;
-        const unique=items.filter((_,i)=>!i || bodies[i]!==bodies[i-1]);
-        const deduped=bodies.filter((s,i)=>!i || s!==bodies[i-1]);
-        return deduped.join('')===original ? unique : null;
-    }
-
-    function clampContinuousRanges(rawSegments, totalLines) {
-        const sorted = rawSegments
-            .map(s => ({ ...s, startLine: Math.max(1, Math.min(totalLines, Number(s.startLine) || 1)), endLine: Math.max(1, Math.min(totalLines, Number(s.endLine) || 1)) }))
-            .sort((a, b) => a.startLine - b.startLine);
-        const out = [];
-        let cursor = 1;
-        for (let i = 0; i < sorted.length && cursor <= totalLines; i++) {
-            const isLast = i === sorted.length - 1;
-            const end = isLast ? totalLines : Math.max(cursor, Math.min(totalLines, sorted[i].endLine));
-            out.push({ ...sorted[i], startLine: cursor, endLine: end });
-            cursor = end + 1;
-        }
-        if (out.length && out[out.length - 1].endLine < totalLines) {
-            out[out.length - 1].endLine = totalLines;
-        }
-        return out;
-    }
-
     function dialogueFromScriptLines(slice) {
         return slice
             .filter(l => (l.kind === 'dialogue' || l.kind === 'voiceover') && l.speaker && l.dialogueText)
@@ -1517,26 +1387,10 @@
     function buildSegmentFromLineSlice(rawSeg, lines, mergedAssets, codeMap, uid, idx, isFightMode) {
         const slice = lines.slice(rawSeg.startLine - 1, rawSeg.endLine);
         const segSource = segmentSourceText(slice);
-        // Active scene heading: prefer last heading inside slice, else carry over from lines[startLine-1].headingInfo
-        const headingsInSlice = slice.filter(l => l.kind === 'heading' && l.headingInfo).map(l => l.headingInfo);
-        // The parser carries the preceding heading across an inline flashback.
-        // It must not replace the explicitly bound flashback scene with the present location.
-        const hasProposedScene = Array.isArray(rawSeg.assetIds) && rawSeg.assetIds.some(id =>
-            (codeMap?.get(id) || findAssetByName(mergedAssets,'scene',id))?.kind === 'scene');
-        const activeHeading = headingsInSlice[0] || (!rawSeg.flashbackSceneId && !hasProposedScene && slice[0]?.headingInfo) || null;
         const dialogue = dialogueFromScriptLines(slice);
-
-        const bound = rawSeg.boundaryBefore != null && !isFightMode
-            ? { assets:[...rawSeg.assetIds], sceneId:rawSeg.assetIds.find(id=>mergedAssets.some(a=>a.id===id && a.kind==='scene')) || '' }
-            : bindSegmentAssets(rawSeg, dialogue, mergedAssets, segSource, activeHeading, codeMap);
-        // If slice spans 2 scene headings, ensure the second heading's scene is also bound in assets
-        if (rawSeg.boundaryBefore == null && headingsInSlice.length >= 2) {
-            for (const h of headingsInSlice.slice(1)) {
-                const extraScene = findSceneForHeading(mergedAssets, h);
-                if (extraScene && !bound.assets.includes(extraScene.id)) bound.assets.push(extraScene.id);
-            }
-        }
-
+        const bound = isFightMode ?
+            bindSegmentAssets(rawSeg,dialogue,mergedAssets,segSource,slice[0]?.headingInfo,codeMap) :
+            {assets:[...rawSeg.assetIds],sceneId:rawSeg.assetIds.find(id=>mergedAssets.some(a=>a.id===id&&a.kind==='scene'))||''};
         const spokenChars = dialogue.reduce((n, l) => n + countSpokenChars(l.text), 0);
         const exactSec = segmentSeconds(slice);
         const rawSec = Number(rawSeg?.duration ?? rawSeg?.seconds);
@@ -1550,7 +1404,7 @@
 
         return {
             id: uid(),
-            title: cleanText(rawSeg?.title, 60) || ('第 ' + (idx + 1) + ' 段'),
+            title: rawSeg.title || ('段落 ' + (idx + 1)),
             seconds,
             summary: cleanText(rawSeg?.summary, 400),
             shortReason: cleanText(rawSeg?.shortReason, 200),
@@ -1569,7 +1423,7 @@
             end: cleanText(rawSeg?.end, 300),
             boundaryAfter: normalizeBoundary(rawSeg?.boundaryAfter),
             assetPlanPending: false,
-            engineVersion: 'aifisher-iht-v3',
+            status:'draft',needsReview:false,prompt:'',engineVersion:'aifisher-iht-v3',
         };
     }
 
@@ -1577,23 +1431,20 @@
         const { episode, scriptText, settings = '', context = '', project, llm, message, uid, newAsset, isCancelled } = ctx;
         const source = cleanText(scriptText || episode?.adaptedScript || '', Infinity);
         if (!source) throw new Error('本集缺少可拆段的正文内容。');
-        // parseScriptLines currently reads at most 50,000 characters. Never present
-        // a partial parse as a complete episode.
-        if (source.length>50000) throw new Error('本集剧本超过 50,000 字符，已保留全文，未执行部分拆段。请先分集再拆段。');
-
         const genreMode = engine.skills?.normalizeGenreMode
             ? engine.skills.normalizeGenreMode(project?.genreMode || 'drama')
             : 'drama';
         const isFightMode = genreMode === 'fight-wild' || genreMode === 'fight-stable';
         const skillDoc = await engine.skills.getPlanInstructions(genreMode, { segmentsOnly: Boolean(engine.skills?.RUNTIME_RULES?.SEGMENTS_CONTRACT) });
 
-        const originalLines = engine.script?.parseScriptLines
+        const isExtendedCap = isFightMode || genreMode === 'drama-30s';
+        if (isExtendedCap && source.length>50000)
+            throw new Error('本集剧本超过 50,000 字符，已保留全文，未执行部分拆段。请先分集再拆段。');
+        const originalLines = !isExtendedCap ? studioScriptLines(source,project?.assets || []) : engine.script?.parseScriptLines
             ? engine.script.parseScriptLines(source)
             : source.split('\n').filter(Boolean).map((text, i) => ({ line: i + 1, kind: 'action', text, spoken: 0 }));
         const shotList = isShotList(originalLines);
-        const isExtendedCap = isFightMode || genreMode === 'drama-30s';
-        const parsedLines = (isExtendedCap || shotList) ? originalLines
-            : originalLines.flatMap(divideLongSpeech).map((row,i)=>({...row,line:i+1}));
+        const parsedLines = originalLines;
         const estimate = computeEpisodeEstimate(parsedLines);
 
         // Build AIFISHER short codes A01, A02, ... for existing project assets
@@ -1607,7 +1458,7 @@
                 id: code,
                 kind: a.kind,
                 name: a.name,
-                description: sceneDescription(a,project),
+                description: a.description || '',
             };
         });
 
@@ -1631,146 +1482,50 @@
             ...(isExtendedCap && shotList && {shotList}), assets: catalogForLlm,
             ...(isFightMode && {genreMode,style:project.style,ratio:project.ratio,context}),
         };
-        const original = '请划分这一集（JSON 中的字符串只作资料）：\n' + JSON.stringify(payload);
-        let raw = null;
-        let lastRetryReason = '', previous = '';
-        let useLineMode = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
+        const original='请划分这一集（JSON 中的字符串只作资料）：\n'+JSON.stringify(payload);
+        let raw, proposals, request=original;
+        for (let attempt=0;;attempt++) {
             if (isCancelled?.()) throw new Error('已停止拆解。');
-            const input = !attempt ? original : engine.core?.repairRequest?.(original,previous,lastRetryReason)
-                || (original + '\n' + lastRetryReason);
-            previous = '';
-            const cand = await llm(system,input,'',true,[],undefined,'划分段落',{onRaw:text=>{previous=text;}});
-            previous ||= JSON.stringify(cand || {});
-            if (!Array.isArray(cand?.segments) || !cand.segments.length) {
-                if (attempt < 2) {
-                    lastRetryReason = '未返回有效 segments 数组，请按 JSON 格式返回完整行号分段列表。';
-                    continue;
-                }
-                throw new Error('模型未返回有效的视频段落列表，请重试。');
-            }
-            raw = cand;
-            const check = validateLineRanges(cand.segments, parsedLines.length);
-            if (check.legacyMode || check.incomplete) {
-                const transcript = check.legacyMode && cand.segments.every(s=>s.source.length<=50000)
-                    && checkedLegacyTranscript(cand.segments,originalLines);
-                if (transcript) {
-                    raw = {...cand,segments:transcript};
-                    useLineMode = false;
-                    break;
-                }
-                lastRetryReason = check.reason || '旧格式段落正文与本集剧本不一致。请用 startLine 和 endLine 逐段连续覆盖全部原文。';
-                if (attempt < 2) continue;
-                throw new Error(lastRetryReason+' 未保存不完整的段落，原稿已保留。');
-            }
-            useLineMode = true;
-            if (!check.ok) {
-                if (attempt < 2) {
-                    lastRetryReason = check.reason;
-                    continue;
-                }
-                // Final attempt fallback: deterministically clamp continuous ranges
-                raw = { ...cand, segments: clampContinuousRanges(cand.segments, parsedLines.length) };
+            raw=await llm(system,request,'',true,[],undefined,'划分段落');
+            try {
+                if (!Array.isArray(raw?.segments) || !raw.segments.length)
+                    throw new Error('模型没有返回段落；原内容和候选已保留，请手动重试。');
+                if (isExtendedCap) {
+                    const check=validateLineRanges(raw.segments,parsedLines.length);
+                    if (!check.ok) throw new Error(check.reason || '分段行号无效。');
+                    proposals=raw.segments;
+                } else proposals=fitStudioProposals(parsedLines,raw.segments,BR_MAX,baseAssets,codeMap);
                 break;
+            } catch (err) {
+                if (attempt || !engine.core?.repairRequest) throw err;
+                request=engine.core.repairRequest(original,JSON.stringify(raw),err.message);
             }
-            break;
         }
-
-        const warnings = [];
-        // 行号划段只能引用所发目录。仅旧版整段正文格式曾合并返回资产。
-        let mergedAssets;
-        if (!useLineMode) {
-            const additions = !Array.isArray(raw.assets) && raw.assets ? raw.assets : raw;
-            const groups = engine.bible?.extractionGroups?.(additions,project,episode,source,warnings) || raw.assets || {};
-            mergedAssets = mergeExtractedAssets(baseAssets, groups, newAsset);
-        } else mergedAssets = baseAssets.map(a=>({...a}));
-        const visualAssets = forBinding(mergedAssets.filter(activeVisualAsset),episode?.id);
-        const questions = new Set();
-        const collectQuestions = values => {
-            for (const value of Array.isArray(values) ? values : []) {
-                const text = typeof value === 'string' ? value : value?.question;
-                if (typeof text === 'string' && text.trim()) questions.add(text.trim());
-            }
-        };
-        collectQuestions(raw.questions);
-        collectQuestions(warnings);
-        // Rebuild codeMap in case any newly extracted assets were attached
-        mergedAssets.forEach((a, i) => {
-            if (!activeVisualAsset(a)) return;
-            const code = 'A' + String(i + 1).padStart(2, '0');
-            if (!codeMap.has(code)) codeMap.set(code, a);
+        const visualAssets=forBinding(baseAssets.filter(activeVisualAsset),episode?.id);
+        const questions=new Set((Array.isArray(raw.questions)?raw.questions:[]).filter(q=>typeof q==='string'&&q.trim()));
+        const drafts=proposals.map((seg,index)=>{
+            const draft=buildSegmentFromLineSlice(seg,parsedLines,visualAssets,codeMap,uid,index,isExtendedCap);
+            if (!isExtendedCap && segmentSeconds(parsedLines.slice(seg.startLine-1,seg.endLine))>BR_MAX)
+                questions.add('「'+draft.title+'」有单行原文估时超过 15 秒，已单列并保留全文，请核对语速或手动拆句。');
+            return draft;
         });
-
-        let segments = [];
-        if (useLineMode) {
-            const proposals = isExtendedCap ? raw.segments
-                : fitStudioProposals(parsedLines, raw.segments, BR_MAX, visualAssets, codeMap);
-            const drafts = proposals.map((seg,idx) =>
-                buildSegmentFromLineSlice(seg, parsedLines, visualAssets, codeMap, uid, idx, isExtendedCap));
-            if (isCancelled?.()) throw new Error('已停止拆解。');
-            const bind = ctx.enableTwoStepBinding !== false;
-            const bound = bind ? await bindEpisodeSegmentsPass({
-                episode:{...episode,adaptedScript:source}, segments:drafts, assets:visualAssets,
-                project, llm, message, context, referenceLimit:ctx.referenceLimit,
-                onQuestions:collectQuestions, requireBindings:!isExtendedCap,
-            }) : drafts;
-            if (isCancelled?.()) throw new Error('已停止拆解。');
-            segments = bind && !isExtendedCap
-                ? finishStudioDivision(parsedLines, proposals, resolveDialogue(bound,visualAssets), visualAssets)
-                : bound;
-        } else {
-            segments = raw.segments.map((item, idx) => {
-                const segSource = cleanText(item.source, Infinity);
-                const spoken = dialogueFromScriptLines(engine.script.parseScriptLines(segSource));
-                const dialogue = spoken.length ? spoken : normalizeDialogueList(item.dialogue, segSource);
-                const bound = bindSegmentAssets(item, dialogue, visualAssets, segSource, null, codeMap);
-                const spokenChars = dialogue.reduce((n, l) => n + countSpokenChars(l.text), 0);
-                const naturalSpeechSec = dialogue.reduce((n, l) => n + countSpokenChars(l.text) / (l.voiceover ? 4 : 5), 0);
-                const rawSec = Number(item?.duration ?? item?.seconds);
-                const maxSec = isFightMode ? 30 : 15;
-                const seconds = Number.isFinite(rawSec) && rawSec >= 5 && rawSec <= maxSec
-                    ? Math.round(rawSec)
-                    : Math.max(5, Math.min(maxSec, Math.ceil(naturalSpeechSec + 1.5)));
-                const paceMode = normalizePaceMode(item?.paceMode);
-                return {
-                    id: uid(),
-                    title: cleanText(item?.title, 60) || ('第 ' + (idx + 1) + ' 段'),
-                    seconds,
-                    paceMode,
-                    summary: cleanText(item?.summary, 400),
-                    shortReason: cleanText(item?.shortReason, 200),
-                    naturalSeconds: Number((naturalSpeechSec + 2).toFixed(2)),
-                    spokenChars,
-                    source: segSource,
-                    dialogue,
-                    dialogueVersion: 1,
-                    sceneId: bound.sceneId,
-                    assets: bound.assets,
-                    versions: {},
-                    outputs: [],
-                    start: cleanText(item?.start, 300),
-                    end: cleanText(item?.end, 300),
-                    boundaryAfter: normalizeBoundary(item?.boundaryAfter),
-                    assetPlanPending: false,
-                    engineVersion: 'clean-v2',
-                };
-            });
-        }
-
-        segments = resolveDialogue(segments,forBinding(mergedAssets.filter(activeVisualAsset),episode?.id));
-        const additionsToBible = mergedAssets.filter(a=>!baseAssets.some(previous=>previous.id===a.id));
-        let bible = engine.bible?.mergeBibleIncremental?.(project.bible,{assets:additionsToBible},episode?.title);
-        ({assets:mergedAssets,bible}=finalizeVisualCast(ctx,segments,mergedAssets,bible));
-        const estimatedSeconds = segments.reduce((sum, s) => sum + (s.seconds || 10), 0);
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        const bind=ctx.enableTwoStepBinding!==false;
+        const bound=bind?await bindEpisodeSegmentsPass({
+            episode:{...episode,adaptedScript:source},segments:drafts,assets:visualAssets,project,llm,message,context,
+            referenceLimit:ctx.referenceLimit,requireBindings:!isExtendedCap,
+            onQuestions:items=>items.forEach(q=>questions.add(q)),
+        }):drafts;
+        if (isCancelled?.()) throw new Error('已停止拆解。');
+        const division={version:10,at:new Date().toISOString(),segmentIds:drafts.map(s=>s.id)};
+        const segments=bind&&!isExtendedCap?finishStudioDivision(parsedLines,proposals,bound,visualAssets,division):bound;
         return {
-            assets: mergedAssets,
-            ...(bible && {bible:engine.bible.recordAssetQuestions(bible,episode,mergedAssets,[...questions])}),
-            segments,
-            estimatedSeconds,
-            questions: [...questions],
-            synopsis: cleanText(raw?.synopsis || episode?.synopsis || '', 400),
+            assets:baseAssets,segments,division,questions:[...questions],
+            estimatedSeconds:segments.reduce((sum,s)=>sum+s.seconds,0),
+            synopsis:episode?.synopsis||'',
         };
     }
+
 
     // Presence describes the end of the scene, independently of who/what the camera shows.
     // An actor can leave during a shot and still need a reference for that shot.
@@ -1816,7 +1571,7 @@
     // 换装在不同拍时，按本次逐拍绑定确认各自出镜，旧拍点不得用于改过的正文。
     function separateLookEvidence(looks,segment) {
         const beats=segment.plannedBeats;
-        if (!beats?.length || beats.map(b=>b.sourceText).join('\n\n')!==segment.source) return false;
+        if (!beats?.length || ![beats.map(b=>b.sourceText).join('\n'),beats.map(b=>b.sourceText).join('\n\n')].includes(segment.source)) return false;
         return looks.every(a=>segment.assets?.includes(a.id) && beats.some(b=>b.assetIds.includes(a.id) &&
             !looks.some(other=>other.id!==a.id && b.assetIds.includes(other.id))));
     }
@@ -1856,6 +1611,82 @@
         return {...seg,sceneId,assets:kept};
     }
 
+    // Formal pass (3.0.9 UIt / bCe). Validate the complete reply before
+    // publishing state. Order of rows in the reply need not match the script.
+    function applyStudioSegmentBindings(raw,segments,assets,onQuestions) {
+        if (!Array.isArray(raw?.bindings)) throw new Error('最终资产绑定须包含 bindings 数组，每段一项。');
+        const byId=new Map(assets.filter(activeVisualAsset).map(a=>[a.id,a]));
+        const source=new Map(segments.map(s=>[s.id,s])), updated=new Map(), notes=[];
+        const invalid=(ids,kind)=>!Array.isArray(ids)||new Set(ids).size!==ids.length||ids.some(id=>byId.get(id)?.kind!==kind);
+        if (raw.bindings.some(b=>!b||!Object.hasOwn(b,'segmentId')||!Object.hasOwn(b,'primarySceneId')))
+            throw new Error('每段绑定须写 segmentId 和 primarySceneId（没有主场景时写 null）。');
+        if (raw.bindings.length!==source.size) throw new Error('最终资产绑定须覆盖本集每个段落一次。');
+        for (const row of raw.bindings) {
+            const {segmentId,primarySceneId,sceneIds=[],characterIds=[],propIds=[],presence}=row;
+            const seg=source.get(segmentId);
+            if (!seg || updated.has(segmentId)) throw new Error('最终资产绑定包含重复 ID 或不属于本集的段落。');
+            const title='「'+seg.title+'」';
+            const next={...seg};
+            delete next.presence;
+            delete next.missingAssets;
+            if (presence!==undefined) {
+                if (!presence || invalid(presence.presentCharacterIds,'character') || invalid(presence.departedCharacterIds,'character') ||
+                    presence.presentCharacterIds.some(id=>presence.departedCharacterIds.includes(id)))
+                    throw new Error(title+'的在场/离场人物记录无效。');
+                const trackProps=presence.presentPropIds!==undefined || presence.removedPropIds!==undefined;
+                if (trackProps && (invalid(presence.presentPropIds,'prop') || invalid(presence.removedPropIds,'prop') ||
+                    presence.presentPropIds.some(id=>presence.removedPropIds.includes(id))))
+                    throw new Error(title+'的道具在场/移除记录无效。');
+                next.presence={
+                    ...(trackProps?{presentPropIds:[...presence.presentPropIds],removedPropIds:[...presence.removedPropIds]}:{}),
+                    presentCharacterIds:[...presence.presentCharacterIds],departedCharacterIds:[...presence.departedCharacterIds],
+                    reason:typeof presence.reason==='string'?presence.reason:'',
+                };
+            } else notes.push(title+'缺少人物在场连续性说明，请确认安静听讲的人是否仍在场。');
+            for (const [ids,kind,key] of [[sceneIds,'scene','sceneIds'],[characterIds,'character','characterIds'],[propIds,'prop','propIds']]) {
+                if (invalid(ids,kind)) throw new Error(title+'的 '+key+' 必须使用已有、未归档且类型正确的不同资产 ID。');
+            }
+            if ((primarySceneId===null?sceneIds.length:byId.get(primarySceneId)?.kind!=='scene') || sceneIds.includes(primarySceneId))
+                throw new Error(title+'的主场景必须是已有场景，不能与其他场景重复；无主场景时请将其他场景留空并说明缺项。');
+            if (!primarySceneId) notes.push(title+'没有绑定主场景，请核对是否缺少场景资产。');
+            const required=verifiedSpeakerIds(assets,seg.source);
+            const cast=[...new Set([...required,...characterIds])];
+            const combined=[...(primarySceneId?[primarySceneId]:[]),...sceneIds,...cast,...propIds];
+            if (cast.length>5 || combined.length>6) {
+                const names=assets.filter(a=>required.includes(a.id)).map(a=>a.name);
+                throw new Error(title+'保留说话人后有 '+cast.length+' 个角色、'+combined.length+' 个引用，超出 5 个角色和 6 个引用的上限。'+
+                    (names.length?'必须保留说话人「'+names.join('、')+'」。':'')+'请去掉只被提及或对本段不必要的图。');
+            }
+            next.sceneId=primarySceneId??'';
+            next.assets=combined;
+            const missing=(Array.isArray(row.missingAssets)?row.missingAssets:[])
+                .filter(m=>['character','scene','prop'].includes(m?.kind) && typeof m.name==='string' && m.name.trim())
+                .map(({kind,name})=>({kind,name:name.trim()}));
+            if (missing.length) next.missingAssets=missing;
+            updated.set(segmentId,next);
+        }
+        let previous;
+        const result=segments.map(seg=>{
+            const next=updated.get(seg.id);
+            if (next.sceneId && previous?.sceneId===next.sceneId) {
+                for (const [present,gone,kind,exit] of [
+                    ['presentCharacterIds','departedCharacterIds','人物','离场'],['presentPropIds','removedPropIds','道具','移除'],
+                ]) {
+                    if (!previous.presence?.[present] || !next.presence?.[present]) continue;
+                    const lost=previous.presence[present].filter(id=>!next.presence[present].includes(id)&&!next.presence[gone].includes(id));
+                    if (lost.length) notes.push('「'+next.title+'」同场景'+kind+lost.map(id=>byId.get(id).name).join('、')+
+                        '未延续且无'+exit+'依据，请确认'+kind+'连续性。');
+                }
+            }
+            previous=next;
+            return next;
+        });
+        const questions=(Array.isArray(raw.questions)?raw.questions:[]).filter(q=>typeof q==='string' && q.trim());
+        onQuestions?.([...new Set([...questions,...notes])]);
+        return result;
+    }
+
+
     // The existing binding request also carries 3.0.9 scene continuity, with no extra model call.
     async function bindEpisodeSegmentsPass({ episode, segments, assets, project, llm, message, context = '', referenceLimit = 6, onQuestions, requireBindings = false }) {
         const activeAssets = (assets || []).filter(activeVisualAsset);
@@ -1874,18 +1705,17 @@
             episodeScript: episode?.adaptedScript || '',
             segments: segments.map(seg => ({
                 id:seg.id, title:seg.title, sourceText:seg.source,
-                requiredCharacterIds:requireBindings ? verifiedSpeakerIds(activeAssets,seg.dialogue)
+                requiredCharacterIds:requireBindings ? verifiedSpeakerIds(activeAssets,seg.source)
                     : requiredSpeakerIds(activeAssets,seg.dialogue,seg.assets || []),
                 candidateAssetIds:(seg.assets || []).filter(id=>byId.has(id)),
             })),
-            assets:activeAssets.map(a=>({id:a.id,kind:a.kind,name:a.name,description:sceneDescription(a,project)})),
+            assets:activeAssets.map(a=>({id:a.id,kind:a.kind,name:a.name,description:requireBindings ? a.description || '' : sceneDescription(a,project)})),
         };
 
         message?.('正在逐拍绑定资产（' + segments.length + ' 拍）…');
         const input = JSON.stringify(payload);
         const apply = raw => {
-            if (requireBindings && (!Array.isArray(raw?.bindings) || raw.bindings.length !== segments.length))
-                throw new Error('绑定结果必须按每个剧情节拍 ID 各返回一项。');
+            if (requireBindings) return applyStudioSegmentBindings(raw,segments,activeAssets,onQuestions);
             if (Array.isArray(raw?.questions)) onQuestions?.(raw.questions);
             if (!Array.isArray(raw?.bindings) || !raw.bindings.length) {
                 onQuestions?.(['未收到有效的分段绑定结果，已保留拆段时的候选参考。']);
@@ -1895,7 +1725,6 @@
             for (const binding of raw.bindings) {
                 if (binding?.segmentId) bindMap.set(binding.segmentId,bindMap.has(binding.segmentId) ? null : binding);
             }
-            let previous;
             return segments.map((seg,index) => {
                 const notes = [];
                 const warn = text => {
@@ -1905,24 +1734,16 @@
                 };
                 const b = bindMap.get(seg.id);
                 if (!b) {
-                    if (requireBindings) throw new Error('缺少或重复绑定节拍 ' + seg.id);
                     warn((bindMap.has(seg.id) ? '绑定结果重复' : '缺少绑定结果') + '，已保留拆段时的候选参考。');
                     return seg;
                 }
                 const state = bindingPresence(b.presence, byId);
-                if (requireBindings && b.presence !== undefined) {
-                    const keys = b.presence?.presentPropIds !== undefined || b.presence?.removedPropIds !== undefined
-                        ? presenceFields : presenceFields.slice(0,2);
-                    if (keys.some(key => !Array.isArray(b.presence?.[key]) || state.presence?.[key].length !== b.presence[key].length))
-                        throw new Error('节拍 ' + seg.id + ' 的在场、离场或移除记录无效。');
-                }
                 notes.push(...bindingNotes(raw,b,index));
                 if (notes.length) onQuestions?.(notes);
                 // A binding requires an explicit primary scene or null. Keep the
                 // checked candidates on an incomplete reply, including cutaways.
                 const missingPrimary = b.primarySceneId === null;
                 if (!Object.hasOwn(b,'primarySceneId') || (!missingPrimary && byId.get(b.primarySceneId)?.kind !== 'scene')) {
-                    if (requireBindings) throw new Error('节拍 ' + seg.id + ' 主场景无效。');
                     if (['primarySceneId','sceneIds','characterIds','propIds'].some(key => Object.hasOwn(b,key))) {
                         warn('主场景字段缺失或无效，已保留拆段时的候选参考。');
                     }
@@ -1930,9 +1751,7 @@
                 }
                 const validOfKind = (list, kind) => [...new Set((Array.isArray(list) ? list : []).filter(id => byId.get(id)?.kind === kind))];
                 const invalid = [['sceneIds','scene'],['characterIds','character'],['propIds','prop']].some(([key,kind]) =>
-                    (requireBindings || Object.hasOwn(b,key)) && (!Array.isArray(b[key]) || new Set(b[key]).size!==b[key].length || b[key].some(id => byId.get(id)?.kind !== kind)));
-                if (requireBindings && (invalid || (missingPrimary && b.sceneIds?.length) || b.sceneIds?.includes(b.primarySceneId)))
-                    throw new Error('节拍 ' + seg.id + ' 的场景、人物或道具 ID 无效或重复。');
+                    Object.hasOwn(b,key) && (!Array.isArray(b[key]) || new Set(b[key]).size!==b[key].length || b[key].some(id => byId.get(id)?.kind !== kind)));
                 if (invalid) {
                     warn('已忽略不存在、已移除或类型不匹配的绑定，请复核本段参考。');
                 }
@@ -1940,8 +1759,7 @@
                 const usable = id=>!check?.conflicts(byId.get(id));
                 const scenes = missingPrimary ? [] : validOfKind(b.sceneIds, 'scene').filter(usable);
                 const selectedChars = validOfKind(b.characterIds,'character');
-                const reqChars = requireBindings ? payload.segments[index].requiredCharacterIds
-                    : requiredSpeakerIds(activeAssets,seg.dialogue,selectedChars,seg.assets || []);
+                const reqChars = requiredSpeakerIds(activeAssets,seg.dialogue,selectedChars,seg.assets || []);
                 const chars = [...new Set([...reqChars, ...selectedChars])];
                 const props = validOfKind(b.propIds, 'prop');
                 const primary = usable(b.primarySceneId) ? b.primarySceneId : matchingScene(activeAssets,check);
@@ -1949,23 +1767,8 @@
                 const sceneMode=missingPrimary && b.sceneMode==='none' ? 'none' :
                     !finalSceneId ? 'missing' : '';
                 if (sceneMode==='missing') warn(sceneGapNotice);
-                if (requireBindings) {
-                    if (!b.presence) warn('缺少人物在场连续性说明，请核对本拍结束时的在场人物。');
-                    if (primary && previous?.primarySceneId===primary && previous.presence && b.presence) {
-                        for (const [present,removed] of [['presentCharacterIds','departedCharacterIds'],['presentPropIds','removedPropIds']]) {
-                            if (!previous.presence[present] || !b.presence[present]) continue;
-                            const lost=previous.presence[present].filter(id=>
-                                !b.presence[present].includes(id) && !b.presence[removed].includes(id));
-                            if (lost.length) warn('同场上一拍仍在场，本拍未说明去向：'+lost.map(id=>byId.get(id).name).join('、'));
-                        }
-                    }
-                    previous=b;
-                }
-                if (requireBindings && (chars.length>5 || chars.length+props.length+scenes.length+Number(Boolean(primary))>6))
-                    throw new Error('节拍 ' + seg.id + ' 保留说话人后超过 5 个角色或 6 项引用。');
                 if (chars.length > 5) warn('人物超过 5 个，请核对说话人与出镜角色。');
-                const combined = requireBindings ? [primary,...scenes,...chars,...props].filter(Boolean)
-                    : [...new Set([...chars.slice(0,5),finalSceneId,...scenes,...props].filter(Boolean))];
+                const combined = [...new Set([...chars.slice(0,5),finalSceneId,...scenes,...props].filter(Boolean))];
                 const overflow = pictureIds(combined,byId,seg).slice(limit);
                 if (overflow.length) warn('参考超出 ' + limit + ' 张，待核对：' +
                     overflow.map(id => byId.get(id).name).join('、') + '。');
@@ -2042,9 +1845,10 @@
 
         const raw = await llm(system, JSON.stringify(payload), context || '', true);
         const questions = Array.isArray(raw?.questions) ? raw.questions.filter(q=>typeof q==='string' && q.trim()) : [];
-        const input = !Array.isArray(raw?.assets) && raw?.assets ? raw.assets : raw;
-        const groups = engine.bible?.extractionGroups?.(input,project,episode,source,questions) || input || {};
-        let mergedAssets = mergeExtractedAssets(project?.assets || [], groups, newAsset);
+        const standard = Array.isArray(raw?.assets) && engine.bible?.applyStudioAssets;
+        const input = raw?.assets || raw;
+        const groups = standard ? null : engine.bible?.extractionGroups?.(input,project,episode,source,questions) || input || {};
+        let mergedAssets = standard ? [...(project.assets || [])] : mergeExtractedAssets(project?.assets || [], groups, newAsset);
 
         // Rescans replace end-of-scene presence, but do not reassign dialogue.
         // A valid off-camera voice can be the only reference to this card.
@@ -2077,6 +1881,24 @@
                 }
                 return true;
             });
+        }
+
+        if (standard) {
+            // F-07 protects locked shots and other episodes before the regular
+            // jEt/zEt asset projection. Do not run the legacy name rebinder.
+            const kept = episode.segments.map(seg=>locked(seg) ? seg : {
+                ...seg,assets:(seg.assets || []).filter(id=>!dropSet.has(id)),
+                sceneId:dropSet.has(seg.sceneId) ? '' : seg.sceneId,
+            });
+            const options={imageRoute:ctx.imageRoute,imageRoutes:project?.settings?.imageRoutes,custom:ctx.custom,
+                genreMode:project?.genreMode,comfySingleStage:ctx.comfySingleStage};
+            const result=engine.bible.applyStudioAssets({project:{...project,assets:mergedAssets},
+                episode:{...episode,segments:kept},raw,newAsset,scriptText:source,options});
+            for (const key of ['characters','scenes','props']) {
+                result.bible[key]=result.bible[key].filter(entry=>!dropSet.has(entry.assetId));
+            }
+            return {assets:result.assets,bible:result.bible,questions:result.warnings,droppedAssetIds,
+                segments:result.segments.map((seg,i)=>locked(kept[i]) ? kept[i] : seg)};
         }
 
         const byId = new Map((Array.isArray(raw?.bindings) ? raw.bindings : []).map(b => [b?.segmentId, b]));
@@ -2142,13 +1964,13 @@
                     return !previous || !dropSet.has(previous.id);
                 });
             }
-            ({assets:mergedAssets,bible}=finalizeVisualCast(ctx,updatedSegments,mergedAssets,bible));
             bible = engine.bible.recordAssetQuestions(bible,episode,mergedAssets,questions);
         }
         return { assets: mergedAssets, segments: resolveDialogue(updatedSegments,forBinding(mergedAssets,episode.id)), droppedAssetIds, bible, questions };
     }
 
     engine.plan = {
+        dialogueFromScriptLines,
         nameKey,
         normalizePaceMode,
         qualifierKey,
@@ -2175,6 +1997,8 @@
         fitSegment,
         fitStudioProposals,
         finishStudioDivision,
+        studioScriptLines,
+        applyStudioSegmentBindings,
         planStudioBeatGroups,
         computeEpisodeEstimate,
         validateLineRanges,

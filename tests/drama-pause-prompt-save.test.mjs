@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const read = file => readFileSync(new URL('../static/js/'+file,import.meta.url),'utf8');
 const studio = read('drama-studio.js');
-const camera = read('drama-engine/engine-video-prompt.js');
+const camera = read('drama-engine/aifisher-core.js')+'\n'+read('drama-engine/engine-video-prompt.js');
 const entry = /\binit\(\);\s*\}\)\(\);\s*$/u;
 assert.match(studio,entry);
 
@@ -47,7 +47,7 @@ function session(count = 1){
             const kind = phase==='draft' ? 'draft'+payload.requestedSegmentIds[0] : phase;
             calls.push(kind);
             hooks[kind]?.();
-            if(phase==='draft') return {segments:payload.requestedSegmentIds.map(id=>({id,storyboard:{
+            if(phase==='draft') return {characters:[],questions:[],segments:payload.requestedSegmentIds.map(id=>({id,storyboard:{
                 characterIds:[],voiceOnlyCharacterIds:[],sceneId:'ref',propIds:[],blocking:'走廊左端是门。',
                 shots:[{action:'走廊全景，门打开。音效：门响。',visibleCharacterIds:[],dialogue:[]}],
             }}))};
@@ -105,12 +105,17 @@ test('暂停时保存完整首稿，继续只做待核对步骤，不重写该�
     assert.deepEqual(h.calls,['plan','draftp0']);
     assert.match(h.first().prompt,/走廊全景，门打开。/u);
     assert.equal(h.first().cameraReviewPending.plan.shots[0].event,'门打开');
+    assert.equal(h.first().cameraReviewPending.studioFormat,true);
+    assert.equal(h.first().needsReview,true);
+    assert.equal(h.first().cameraReviewPending.rawBoard.shots[0].action,h.first().storyboardData.shots[0].action);
     h.resume();
     assert.equal((await h.run()).length,0);
     assert.deepEqual(h.calls,['plan','draftp0','review']);
     assert.equal(h.first().cameraReviewPending,undefined);
     assert.equal(h.first().cameraReviewStatus,'reviewed');
     assert.match(h.first().prompt,/门锁特写，门打开。/u);
+    assert.equal(h.first().needsReview,false);
+    assert.equal(h.first().promptFormat,'high-drama-v1');
     assert.doesNotMatch(h.first().prompt,/走廊全景/u);
 });
 

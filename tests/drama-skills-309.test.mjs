@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -93,11 +94,11 @@ test('3.0.9 分集、改编、整理和精修的首包分别使用原有章节�
     assert.doesNotMatch(calls.精修, /### 参考文件：references\/hooks\.md/);
 });
 
-test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (manju-3d vs gpt-3d topFace)', async () => {
+test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (WEt / GV)', async () => {
     const eng = createEngineSandbox();
     const seen = [];
 
-    // 1) 3D 漫剧 + 常规生图（ComfyUI/晨羽） -> manju-character-design（《药泥藏玉面》四视图+三锚点+负面词）
+    // 1) 3D 漫剧 + 本地 ComfyUI -> manju-character-design（《药泥藏玉面》四视图+三锚点+负面词）
     const charManju = { id: 'c_manju', kind: 'character', name: '柳翠娘', gender: '女', description: '右颊暗红胎记的农家少妇' };
     const pManju = await eng.assetPrompt.buildAssetImagePrompt({
         asset: charManju,
@@ -112,13 +113,13 @@ test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (ma
         },
     });
     assert.match(seen[0], /漫剧人物设计/);
-    assert.equal(charManju.promptRule, 'manju-3d');
+    assert.equal(charManju.promptRule, 'gpt-3d');
     assert.match(pManju, /画面左侧是超大人物脸部胸像正面特写正视镜头/);
     assert.match(pManju, /45°侧面全身/);
     assert.match(pManju, /负面提示词：/);
     assert.equal(/梦幻/.test(pManju), false, '3D manju character prompt should not inject live-action 梦幻 tail');
 
-    // 2) 3D 漫剧 + GPT 生图 -> gpt-3d-drama-assets（中文 prompt + 英文 topFace imagePrompt）
+    // 2) 3D 漫剧 + GPT 生图 -> 与归档项目同一四视图规则
     const charGpt3d = { id: 'c1', kind: 'character', name: '陈惜玉', gender: '女', description: '武侠女主' };
     const pGpt3d = await eng.assetPrompt.buildAssetImagePrompt({
         asset: charGpt3d,
@@ -129,28 +130,20 @@ test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (ma
             seen.push(sys);
             return {
                 prompt: '陈惜玉是一位美丽清冷的年轻女性，二十二岁上下，身高约一米六八，身形修长挺拔，面容精致，肤色白皙透亮，眉形平直利落，杏眼深棕瞳仁清亮有神，乌黑长发半束高马尾，穿深青色立领长袍外搭暗银单肩轻甲，腰系赤红丝带，下着同色长裤与黑色短靴，整体线条利落，充满古典武侠气质。'.repeat(5),
-                named: true,
-                topFace: {
-                    gender: 'FEMALE',
-                    faceShape: 'EA_CLEAR',
-                    irises: 'deep brown',
-                    contrast: 'CLEAR',
-                    profile: 'COOL',
-                    makeup: 'GENERAL',
-                    casting: 'She is Chen Xiyu, a 22-year-old East Asian woman, lead of a martial arts drama.',
-                    styling: 'Styling: long jet-black hair in a high half-ponytail, slender 168 cm build, deep teal mandarin-collar robe with dark silver single shoulder armor, dark trousers and black boots. The front overlaps neatly at her collarbone and the narrow silk belt cinches her waist. The robe falls just below her knees and reveals the tucked trousers, the clean boot shafts and the single silver clasp keeping her long hair in place.',
-                    complexion: '',
-                },
+                nonhuman: false,
             };
         },
     });
-    assert.match(seen[1], /GPT 3D 漫剧资产生成/);
+    assert.equal(seen[1], seen[0]);
+    assert.match(seen[1], /"nonhuman":false/);
     assert.equal(charGpt3d.promptRule, 'gpt-3d');
-    assert.match(pGpt3d, /16:9 横版高精度 3D CG 漫剧角色设定图/);
-    assert.ok(charGpt3d.topFace, 'topFace should be attached on GPT 3D character asset');
-    assert.match(charGpt3d.imagePrompt, /One landscape 16:9 character sheet/);
+    assert.match(pGpt3d, /45°侧面全身/);
+    assert.equal(eng.assetPrompt.wrapGpt3dCharacterSheet(pGpt3d), pGpt3d);
+    assert.match(eng.assetPrompt.withoutGpt3dSheet(pGpt3d), /^陈惜玉是一位美丽清冷的年轻女性/);
+    assert.equal(charGpt3d.topFace, undefined);
+    assert.equal(charGpt3d.imagePrompt, undefined);
 
-    // 3) 真人写实人物 -> gpt-live-action-character-sheet + ComfyUI LoRA 梦幻尾缀
+    // 3) 真人写实人物 -> studio-character-assets + ComfyUI LoRA 梦幻尾缀
     const charLive = { id: 'c2', kind: 'character', name: '颜枫', gender: '男', description: '男主' };
     const pLive = await eng.assetPrompt.buildAssetImagePrompt({
         asset: charLive,
@@ -162,7 +155,7 @@ test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (ma
             return { prompt: '开机前的定妆照，二十八岁中国男演员。'.repeat(40) };
         },
     });
-    assert.match(seen[2], /真人电影角色定妆图/);
+    assert.match(seen[2], /# 人物生图提示词/);
     assert.match(pLive, /梦幻，$/);
 
     // 4) 真人写实场景 -> studio-scene-assets（不含梦幻）
@@ -368,7 +361,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
                 synopsis:'面馆试探与走廊嘱托',
                 segments:[
                     {title:'面馆自称女友',startLine:1,endLine:5,duration:13,assetIds:['A01','A02','A05']},
-                    {title:'走廊嘱托',startLine:6,endLine:8,duration:10,boundary:'break',assetIds:['A01']},
+                    {title:'走廊嘱托',startLine:6,endLine:8,duration:10,boundaryBefore:'break',assetIds:['A01']},
                 ],
             };
             assert.equal(data.operation,'bind-segment-assets');
@@ -434,7 +427,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
             }});
         assert.deepEqual(sent,['assets','segments','bind-segment-assets']);
         assert.equal(result.assets.find(a=>a.id===old.id).adopted,'still');
-        return result;
+        return {...initial,...result};
     }
     const noodleScene={kind:'scene',name:'老面馆（夜）'};
     const pendingRoom=await sceneAfterBinding(2,'2-1、老面馆 夜 内\n人物：颜枫、陈夕\n△吃面。',noodleScene);
@@ -465,7 +458,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
         assert.deepEqual(Array.from(unresolved.assets.filter(a=>a.kind==='scene'),a=>a.id),['old']);
         assert.deepEqual(Array.from(unresolved.bible.scenes,s=>s.name),['饭店包间（夜）']);
         assert.ok(!unresolved.segments[0].sceneId);
-        assert.equal(unresolved.segments[0].visualPlan.sceneMode,'missing');
+        assert.equal(unresolved.segments[0].missingAssets?.[0]?.name,reply?.name);
         assert.ok(unresolved.questions.some(q=>q.includes('主场景')));
     }
 
@@ -486,7 +479,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     }, '第3集');
     assert.deepEqual(Array.from(bProps.props, p => p.name), ['仙人掌','手机','新棉被','燕麦片']);
 
-    // 10) Q-07 blocking on-screen character backfill + Q-08 phone caller resolution & off-screen sound-source Subject
+    // 10) Q-07 blocking on-screen character backfill + Q-08 preserve phone speaker labels & off-screen sound-source Subject
     const phoneParsed = eng.script.parseScriptLines(
         '3-4、颜枫家客厅 深夜 内\n' +
         '电话里（中年女声）：喂？是小枫吗？\n' +
@@ -495,7 +488,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     );
     const phoneLines = phoneParsed.filter(l => l.mode === 'phone');
     assert.equal(phoneLines.length, 3);
-    assert.deepEqual(Array.from(phoneLines, l => l.speaker), ['表姨妈', '表姨妈', '表姨妈']);
+    assert.deepEqual(Array.from(phoneLines, l => l.speaker), ['中年女声', '中年女声', '表姨妈']);
 
     const q78ProjAssets = [
         { id: 'c_yf', kind: 'character', name: '颜枫', englishName: 'Yan Feng', description: '深灰西装', voice: '男中低音' },
@@ -550,7 +543,8 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     });
     assert.match(q8Compiled.prompt, /<Subject2>表姨妈是画外声音来源。本段仅闻其声，该人物始终不出镜。/);
     assert.match(q8Compiled.prompt, /<Subject 2> \(S2\) says in an off-screen voiceover: <d>\[Chinese\]喂，是小枫吗？<\/d>/);
-    assert.equal(q8Compiled.syncedAssetIds?.includes('c_by'), false, 'Q-08: phone-only caller must NOT be attached as a visual portrait ref');
+    assert.equal(q8Compiled.syncedAssetIds, null, '电话声源仍在原绑定内');
+    assert.ok(q8Compiled.compiledRefs.some(r=>r.id==='c_by' && r.voiceOnlyInSegment));
 
     // 11) Real-world P10/P11 wording ("表姨妈只以电话听筒里的声音出现" + "陈夕仍留在卧室内") must keep 表姨妈 voiceOnly & exclude closed-door 陈夕
     const q8RealCompiled = eng.videoPrompt.compileSegmentPrompt({
@@ -754,7 +748,10 @@ test('16 个 Skill 目录的 Markdown 能从对应读取入口加载，按相对
     await skills.getManjuDesignExtras();
     await skills.getIpScoutInstructions();
     const read = new Set(loaded.filter(file => file.endsWith('.md')));
-    assert.deepEqual(read, new Set(docs));
+    const obsolete = 'gpt-3d-drama-assets/references/character.md';
+    assert.ok(docs.includes(obsolete));
+    assert.ok(!read.has(obsolete), '3.0.9 R5e 的人物走 manju-character-design');
+    assert.deepEqual(read, new Set(docs.filter(file => file !== obsolete)));
 });
 
 test('3.0.9 辅助读取器与既有精修、上下文、绑定、重识别和编排模拟回归', async () => {
@@ -794,7 +791,7 @@ test('3.0.9 辅助读取器与既有精修、上下文、绑定、重识别和�
         episode: { id: 'e1', title: '第1集' },
         llm: async (sys) => {
             assert.match(sys, /加快节奏|第二十四之二/);
-            return { script: baseScript.replace('盯着酒杯里的倒影沉默了两秒，慢慢抬起眼', '指节收紧，抬眼看她') };
+            return sceneReply(baseScript.replace('盯着酒杯里的倒影沉默了两秒，慢慢抬起眼', '指节收紧，抬眼看她'));
         },
     });
     assert.equal(tightenedOk.paced, true);
@@ -803,10 +800,11 @@ test('3.0.9 辅助读取器与既有精修、上下文、绑定、重识别和�
         script: baseScript,
         epNum: 1,
         episode: { id: 'e1', title: '第1集' },
-        llm: async () => ({ script: '1-1、包间\n顾倾：走吧。' }),
+        llm: async () => sceneReply('1-1、包间 夜 内\n人物：顾倾\n顾倾：走吧。'),
     });
-    assert.equal(tightenedGuard.paced, false);
-    assert.equal(tightenedGuard.script, baseScript, 'tightenEpisodeScript must discard outputs shorter than 50% of original');
+    assert.equal(tightenedGuard.paced,true);
+    assert.match(tightenedGuard.script,/顾倾：走吧。/u);
+    assert.ok(tightenedGuard.questions.length>0,'原版短稿提醒，不退回首稿');
 
     // 4) A3: collectKnownPlaces + collectCharacterNotes + childhood age-stage dedupe (小白曦 <-> 白曦（童年）)
     const projCtx = {
@@ -1130,7 +1128,7 @@ test('既有剧本清理、资产编号、人物外貌与画外音逻辑回归',
         projectAssets: [pomoAsset, liuAsset, { id: 's_gate', kind: 'scene', name: '鲁家大门外（日）' }],
     });
     assert.match(p01Compiled.prompt, /鲁家婆母是画外声音来源。本段仅闻其声，该人物始终不出镜。/);
-    assert.equal(p01Compiled.syncedAssetIds?.includes('c_pomo'), false, 'Off-screen shouting speaker must not occupy a visual portrait slot');
+    assert.equal(p01Compiled.syncedAssetIds?.includes('c_pomo'), true, '已建卡的画外人物保留引用');
 });
 
 test('场景提取共用原文语境，普通物件按独立剧情用途及可读文字保留',()=>{
