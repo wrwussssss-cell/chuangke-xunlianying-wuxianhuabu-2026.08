@@ -61,12 +61,10 @@ test('同一场所时段字段、括号、分隔符三种写法可复用，换�
     assert.deepEqual(plain(draft.scenes.map(s=>s.name)),['北区·会议室·清晨','北区·会议室·夜','北区·培训室·清晨']);
 });
 
-test('正式绑定保留长目录末项，按缺景段增量补正，拒绝夹带的无关卡和重用的模型编号',async()=>{
-    const {extract,plan}=setup();
+test('正式绑定保留长目录末项，缺景仅记缺口和待核对问题，不用模型编号增建卡',async()=>{
+    const {extract,plan,bible}=setup();
     const ep={id:'e',adaptedScript:'1-1、试车场 日 外\n△引擎启动。\n1-2、车棚 夜 内\n△灯亮。'};
     const first=[room('试车场（日）',{id:'A01',prompt:'构图'.repeat(8000)}),person('A02','唐允'),{id:'A03',kind:'prop',name:'调度指令单'}];
-    const second=[room('场地新名称（日）',{id:'A01'}),person('A02','唐允（第二版）'),
-        room('车棚（夜）',{id:'A01'}),{id:'A04',kind:'prop',name:'无关票据'}];
     const initial=await extract(ep,[{assets:first}]);
     assert.equal(initial.sent.length,1);
     assert.equal(initial.assets.length,3);
@@ -79,48 +77,50 @@ test('正式绑定保留长目录末项，按缺景段增量补正，拒绝夹�
             const data=JSON.parse(input.slice(input.indexOf('{')));
             sent.push(data);
             if (!data.operation) return {segments:[
-                {startLine:1,endLine:2,assetIds:[track.id]},{startLine:3,endLine:4,boundary:'break',assetIds:[]}]};
-            if (data.operation==='bind-segment-assets') return {bindings:[
-                {segmentId:'race',primarySceneId:track.id},
-                {segmentId:'shed',primarySceneId:null,sceneMode:'missing'}]};
-            return {assets:second,segments:[
-                {segmentId:'race',scene:{...second[0],description:'无关场景',evidence:'引擎启动。'}},
-                {segmentId:'shed',scene:{...second[2],description:'车棚内亮着灯。',evidence:'灯亮。'}}]};
+                {startLine:1,endLine:2,assetIds:['A02']},{startLine:3,endLine:4,boundary:'break',assetIds:[]}]};
+            assert.equal(data.operation,'bind-segment-assets');
+            return {bindings:[
+                {segmentId:'race',primarySceneId:track.id,sceneIds:[],characterIds:[],propIds:[]},
+                {segmentId:'shed',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[],
+                    missingAssets:[{kind:'scene',name:'车棚（夜）'}]}],questions:['shed 缺少车棚（夜）']};
         }});
-    assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets','supplement-visual-bindings']);
+    assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets']);
     assert.deepEqual(sent[1].assets.map(x=>x.name),['唐允','试车场（日）','调度指令单']);
     assert.ok(sent[1].assets.every(x=>!x.prompt && x.kind && x.id));
-    assert.deepEqual(sent[2].segments.map(s=>[s.segmentId,s.missingScene]),[['shed',true]]);
-    assert.deepEqual(sent[2].assets.map(a=>a.id),[track.id]);
-    assert.ok(!sent[2].assets[0].prompt);
-    assert.deepEqual(Array.from(result.assets,a=>a.name).sort(),['唐允','试车场（日）','车棚（夜）','调度指令单'].sort());
-    assert.deepEqual(Array.from(result.segments,s=>s.sceneId),[track.id,'local-车棚（夜）']);
-    assert.deepEqual(Array.from(result.assets.filter(a=>a.id!==result.segments[1].sceneId),a=>a.id),initial.assets.map(a=>a.id));
-    assert.equal(new Set(result.assets.map(a=>a.id)).size,4);
+    assert.deepEqual(Array.from(result.assets,a=>a.id),initial.assets.map(a=>a.id));
+    assert.deepEqual(Array.from(result.segments,s=>s.sceneId || ''),[track.id,'']);
+    assert.deepEqual(plain(result.segments[1].missingAssets),[{kind:'scene',name:'车棚（夜）'}]);
+    assert.ok(result.questions.includes('shed 缺少车棚（夜）'));
+    const payload=bible.extractionPayload(result,ep,ep.adaptedScript,result.segments);
+    assert.deepEqual([...payload.missingSceneSegments],['shed']);
+    assert.deepEqual(plain(payload.segments[0].assetIds),[track.id]);
 });
 
-test('空目录在正式段落后按证据补真实主景，补空保留段级缺口，明确无景不追问',async()=>{
-    const {extract,plan}=setup();
+test('空目录照常逐拍核对，缺图不造卡，复提时排除正在生成或已删除的段',async()=>{
+    const {extract,plan,bible}=setup();
     const episode={id:'e',adaptedScript:'1-1、潮汐站 日 内\n△测量员推开控制台前的座椅。'};
-    for(const mode of ['empty','found','none']){
-        const initial=await extract(episode,[{assets:mode==='none' ? [room('潮汐站（夜）')] : []}]);
-        const operations=[];
-        const result=await plan.planEpisodeAndAssets({episode,project:{...initial,episodes:[episode]},
-            uid:()=>'p',newAsset:r=>({...r,id:'local',versions:[]}),llm:async(_,input)=>{
-                const data=JSON.parse(input.slice(input.indexOf('{')));
-                if(!data.operation) return {segments:[{startLine:1,endLine:2,assetIds:[]}]};
-                operations.push(data.operation);
-                if(data.operation==='bind-segment-assets') return {bindings:[{segmentId:'p',primarySceneId:null,sceneMode:'none'}]};
-                return {segments:mode==='found' ? [{segmentId:'p',scene:{name:'潮汐站（日）',description:'室内一排控制台。',
-                    evidence:'测量员推开控制台前的座椅。'}}] : []};
-            }});
-        const seg=result.segments[0];
-        assert.deepEqual(operations,[mode==='none' ? 'bind-segment-assets' : 'supplement-visual-bindings']);
-        assert.equal(result.assets.length,mode==='empty' ? 0 : 1);
-        assert.equal(seg.sceneId || '',mode==='found' ? 'local' : '');
-        assert.equal(result.questions.some(q=>q.includes('没有合适的主场景')),mode==='empty');
-        assert.equal(Boolean(seg.visualPlan?.questions?.some(q=>q.includes('没有合适的主场景'))),mode==='empty');
-    }
+    const initial=await extract(episode,[{assets:[]}]);
+    const operations=[];
+    const result=await plan.planEpisodeAndAssets({episode,project:{...initial,episodes:[episode]},
+        uid:()=>'p',newAsset:()=>assert.fail('缺图不能自动造卡'),llm:async(_,input)=>{
+            const data=JSON.parse(input.slice(input.indexOf('{')));
+            operations.push(data.operation || 'segments');
+            if (!data.operation) return {segments:[{startLine:1,endLine:2,assetIds:[]}]};
+            assert.deepEqual(data.assets,[]);
+            return {bindings:[{segmentId:'p',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[],
+                missingAssets:[{kind:'scene',name:'潮汐站（日）'}]}],questions:['潮汐站（日）缺少主场景']};
+        }});
+    const seg=result.segments[0];
+    assert.deepEqual(operations,['segments','bind-segment-assets']);
+    assert.equal(result.assets.length,0);
+    assert.ok(!seg.sceneId);
+    assert.ok(result.questions.includes('潮汐站（日）缺少主场景'));
+    assert.equal(seg.missingAssets[0].name,'潮汐站（日）');
+    const payload=bible.extractionPayload(result,{...episode,segments:[
+        seg,{...seg,id:'busy',task:'t'},{...seg,id:'gone',deletedAt:1},
+    ]});
+    assert.deepEqual([...payload.missingSceneSegments],['p']);
+    assert.deepEqual(Array.from(payload.segments,s=>[s.id,s.generating]),[['p',false],['busy',true]]);
 });
 
 test('背景提及、时段冲突和多候选均不能靠开头描述强认同一空间',async()=>{
@@ -142,14 +142,15 @@ test('背景提及、时段冲突和多候选均不能靠开头描述强认同�
                 const data=JSON.parse(input.slice(input.indexOf('{')));
                 sent.push(data);
                 if (!data.operation) return {segments:[{startLine:1,endLine:2,assetIds:[]}]};
-                if (data.operation==='bind-segment-assets') return {bindings:[{segmentId:'dawn',primarySceneId:null,sceneMode:'missing'}]};
-                return {segments:[{segmentId:'dawn',scene:{name:'钟楼前庭（清晨）',description:'晨光照亮前庭。',evidence:'晨光洒下。'}}]};
+                assert.equal(data.operation,'bind-segment-assets');
+                return {bindings:[{segmentId:'dawn',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[],
+                    missingAssets:[{kind:'scene',name:'钟楼前庭（清晨）'}]}],questions:['缺晨光中的前庭']};
             }});
-        assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets','supplement-visual-bindings']);
-        assert.deepEqual(sent[2].segments.map(s=>[s.segmentId,s.missingScene]),[['dawn',true]]);
-        assert.equal(result.segments[0].sceneId,'courtyard');
-        assert.equal(plan.findSceneForHeading(result.assets,heading)?.name,'钟楼前庭（清晨）');
-        assert.equal(result.assets.length,first.length+1);
+        assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets']);
+        assert.ok(!result.segments[0].sceneId);
+        assert.equal(result.segments[0].missingAssets[0].name,'钟楼前庭（清晨）');
+        assert.equal(plan.findSceneForHeading(result.assets,heading),null);
+        assert.equal(result.assets.length,first.length);
     }
 });
 
@@ -202,10 +203,10 @@ test('重识别保留当前台词的独立声源，保护未锁段、已编排�
     const assets=[child,adult,room('走廊',{id:'hall'}),person('extra','无关角色')];
     const source='△孩子走过走廊。\n程乐内心声：我记得这里。';
     const dialogue=[{mode:'inner',voiceover:true,speaker:'程乐',text:'我记得这里。'}];
-    const [seed]=await plan.bindEpisodeSegmentsPass({episode:{id:'e'},assets,
-        segments:[{id:'s',source,dialogue,assets:['child','hall'],sceneId:'hall'}],
-        llm:async()=>({bindings:[{segmentId:'s',primarySceneId:'hall',characterIds:['child'],
-            voiceSources:[{cue:1,characterId:'adult'}],presence:{presentCharacterIds:['child'],reason:'旧状态'}}]})});
+    // 历史项目保存的独立声源仍受跨集保护。新绑定合同没有供模型选音色的字段。
+    const seed={id:'s',source,dialogue,assets:['child','hall'],sceneId:'hall',
+        presence:{presentCharacterIds:['child'],reason:'旧状态',
+            voiceSources:[{cue:1,characterId:'adult',speaker:dialogue[0].speaker,text:dialogue[0].text}]}};
     assert.deepEqual(plain(seed.assets),['child','hall']);
     for (const mode of ['open','locked','other']) {
         const original={id:'e',segments:[mode==='locked' ? {...seed,prompt:'已编排'} : seed]};
@@ -290,15 +291,14 @@ test('明确的本集别名复用要核对原场头、位置与动作，证据�
     const source='2-1、盐仓 白天 内\n△老周回到北港库房，关上铁门。';
     const ep={id:'e2',adaptedScript:source};
     const asset=room('盐仓',{timeOfDay:'白天',intExt:'内'});
-    const link={kind:'scene',assetId:'past',name:'盐仓',evidence:source};
-    const run=(links,prior=[saved])=>extract(ep,[{assets:[asset],assetLinks:links}],{assets:prior,episodes:[ep]});
-    const found=await run([link]);
+    const run=(adaptedScript,prior=[saved])=>extract({...ep,adaptedScript},[{assets:[asset]}],{assets:prior,episodes:[ep]});
+    const found=await run(source);
     assert.equal(found.assets.length,1);
     assert.equal(found.assets[0].adopted,'p1');
     assert.ok(found.assets[0].aliases.some(a=>a.includes('盐仓')));
-    assert.equal((await run([{...link,evidence:'原稿没有这句话'}])).assets.length,2);
-    assert.equal((await run([link],[{...saved,name:'北港库房（夜）'}])).assets.length,2);
-    assert.equal((await run([link,{...link,assetId:'other'}],[saved,{...saved,id:'other',name:'旧仓库（白天）'}])).assets.length,3);
+    assert.equal((await run(source.replace('北港库房','另一座库房'))).assets.length,2);
+    assert.equal((await run(source,[{...saved,name:'北港库房（夜）'}])).assets.length,2);
+    assert.equal((await run(source,[saved,{...saved,id:'other'}])).assets.length,3);
 });
 test('已核实的同一场头，关联与卡片使用长短名的任一组合均只合一张旧卡和一项总表',async()=>{
     const {extract,plan,script}=setup();
@@ -309,16 +309,15 @@ test('已核实的同一场头，关联与卡片使用长短名的任一组合�
     const [card]=prior.assets;
     Object.assign(card,{adopted:'original',versions:[{id:'original',url:'original.jpg'}]});
     const project={...prior,episodes:[previous,ep]};
-    for (const [name,alias] of [[heading.sceneName,heading.fullLabel],[heading.fullLabel,heading.sceneName]]) {
+    for (const name of [heading.sceneName,heading.fullLabel]) {
         const result=await extract(ep,[{
-            assets:[room(name,{inventory:['铜铭牌']})],
-            assetLinks:[{kind:'scene',assetId:card.id,name:alias,evidence:ep.adaptedScript}],
+            assets:[room(name,{description:'展柜前固定铜铭牌。'})],
         }],plain(project));
         assert.deepEqual(result.assets.map(a=>a.id),[card.id]);
         assert.equal(result.assets[0].adopted,card.adopted);
         assert.deepEqual(result.assets[0].versions,card.versions);
         assert.deepEqual(result.bible.scenes.map(a=>a.name),[card.name]);
-        assert.ok(result.bible.scenes[0].inventory.includes('铜铭牌'));
+        assert.ok(result.bible.scenes[0].description.includes('铜铭牌'));
         assert.equal(plan.findSceneForHeading(result.assets,heading)?.id,card.id);
     }
 });
@@ -328,20 +327,19 @@ test('长短名不能越过原文证据、时段、内外景及候选唯一性�
     const ep={id:'next',adaptedScript:'2-1、展柜前 日 内\n△她在北岸展厅的展柜前，俯身查看铜铭牌。'};
     const [heading]=script.extractScriptHeadings(ep.adaptedScript);
     const old=room('北岸展厅',{id:'saved',timeOfDay:'日',intExt:'内'});
-    const link={kind:'scene',assetId:old.id,name:heading.fullLabel,evidence:ep.adaptedScript};
-    const view=room(heading.sceneName,{inventory:['铜铭牌']});
+    const view=room(heading.sceneName,{description:'展柜前固定铜铭牌。'});
     const project={assets:[old],episodes:[ep]};
-    for (const [assets,relation] of [
-        [[view],{...link,evidence:'她在北岸展厅的展柜前，俯身查看铜铭牌。'}],
-        [[{...view,timeOfDay:'夜'}],link],
-        [[{...view,intExt:'外'}],link],
-        [[view,room(heading.fullLabel)],link],
+    for (const [assets,adaptedScript=ep.adaptedScript] of [
+        [[view],'△她在北岸展厅的展柜前，俯身查看铜铭牌。'],
+        [[{...view,timeOfDay:'夜'}]],
+        [[{...view,intExt:'外'}]],
+        [[view,room(heading.fullLabel)]],
     ]) {
-        const result=await extract(ep,[{assets,assetLinks:[relation]}],plain(project));
+        const result=await extract({...ep,adaptedScript},[{assets}],plain(project));
         assert.ok(result.assets.length>1);
         const saved=result.assets.find(a=>a.id===old.id);
         assert.ok(!saved.aliases?.length);
-        assert.ok(!saved.inventory?.includes('铜铭牌'));
+        assert.ok(!saved.description?.includes('铜铭牌'));
     }
 });
 

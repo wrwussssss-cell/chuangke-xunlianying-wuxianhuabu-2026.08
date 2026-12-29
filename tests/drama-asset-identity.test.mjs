@@ -39,7 +39,8 @@ test('本集自报姓名先合并再建卡，局部旧称只在该集指向实�
             episode,project:{...project,...result},uid:()=> 's',newAsset,enableTwoStepBinding:false,
             llm:async (sys,text)=>{
                 const input=JSON.parse(text.slice(text.indexOf('{')));
-                assert.deepEqual(input.assets[0].episodeNames,['少女']);
+                assert.deepEqual(Object.keys(input.assets[0]).sort(),['description','id','kind','name']);
+                assert.deepEqual(plain(card.episodeNames[episode.id]),['少女']);
                 return {segments:[{startLine:1,endLine:2,assetIds:['A01']}]};
             },
         });
@@ -91,21 +92,16 @@ test('同集临时称呼需要可靠证据，多候选、年龄变化、性别�
 
 test('不同空间共用场头时只承认本集原文可核实的局部关系，保留独立房间和昼夜',async()=>{
     const {extract,plan}=harness();
-    const ep={id:'e',adaptedScript:'△小时候的叶微家，叶微家的画架上散落了纸片。\n△她走进叶微家的储藏间。'};
-    const raw={
-        assets:[scene('s','小时候的叶微家'),scene('d','叶微家的画架'),scene('b','叶微家的储藏间'),scene('sn','小时候的叶微家（夜）')],
-        assetLinks:[
-            {kind:'scene',assetId:'s',name:'叶微家的画架',evidence:'叶微家的画架上散落了纸片。'},
-            {kind:'scene',assetId:'s',name:'叶微家的储藏间',evidence:'叶微家的储藏间是同个机位。'},
-        ],
-    };
+    const ep={id:'e',adaptedScript:'1-1、叶微家的画架 日 内\n△小时候的叶微家的画架上散落了纸片。\n1-2、叶微家的储藏间 日 内\n△她走进叶微家的储藏间。'};
+    const raw={assets:[scene('s','小时候的叶微家（日）',{description:'叶微家的画架斜靠在墙边。'}),
+        scene('d','叶微家的画架'),scene('b','叶微家的储藏间'),scene('sn','小时候的叶微家（夜）')]};
     const result=await extract({assets:[]},ep,raw);
-    assert.deepEqual(result.assets.map(a=>a.name),['小时候的叶微家','叶微家的储藏间','小时候的叶微家（夜）']);
-    assert.equal(plan.findAssetByName(result.assets,'scene','叶微家的画架')?.id,result.assets[0].id);
+    assert.deepEqual(result.assets.map(a=>a.name),['小时候的叶微家（日）','叶微家的储藏间','小时候的叶微家（夜）']);
+    assert.equal(plan.findSceneForHeading(result.assets,{sceneName:'叶微家的画架',fullLabel:'叶微家的画架（日）',timeOfDay:'日',intExt:'内'})?.id,result.assets[0].id);
     const next=plan.mergeExtractedAssets([],{
-        scenes:[scene('a','旧日北车库',{inventory:['检修台']}),scene('b','北车库的检修台'),scene('c','北车库的办公室')],
+        scenes:[scene('a','旧日北车库',{description:'中央是检修台。'}),scene('b','旧日北车库的检修台'),scene('c','旧日北车库的办公室')],
     },spec=>({...spec,id:spec.name}));
-    assert.deepEqual(next.map(a=>a.name),['旧日北车库','北车库的办公室']);
+    assert.deepEqual(next.map(a=>a.name),['旧日北车库','旧日北车库的办公室']);
 });
 
 test('同名候选不按输入顺序决定或再造卡，显式 ID 和已绑定说话人优先',()=>{

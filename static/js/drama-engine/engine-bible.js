@@ -18,7 +18,7 @@
 
     function isPronounName(name) {
         if (engine.skills?.isExcludedGenericExtra) return engine.skills.isExcludedGenericExtra(name);
-        return /^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|本人|自己|对方|众人|大家)$/u.test(String(name || '').trim());
+        return /^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|本人|自己|对方)$/u.test(String(name || '').trim());
     }
 
     function uniqueStrings(list, limit = 160) {
@@ -205,7 +205,6 @@
                 ...((found?.intExt || raw?.intExt) && {intExt:found?.intExt || cleanText(raw.intExt,8)}),
                 lighting: found?.lighting || cleanText(raw?.lighting, 300),
                 spatialAnchors: cleanText(facts.spatialAnchors, 1200),
-                inventory: uniqueStrings([...(found?.inventory || []), ...(raw?.inventory || [])], 240),
                 visibleText: uniqueStrings([...(found?.visibleText || []), ...(raw?.visibleText || [])], 300),
                 description: cleanText(facts.description, found ? 2800 : 2400),
                 episodes: uniqueStrings([...(found?.episodes || []), epTag], 80),
@@ -216,7 +215,7 @@
 
         for (const raw of groups.props) {
             const name = cleanText(raw?.name, 80);
-            if (!name || engine.skills?.isExcludedEverydayProp?.(name,raw)) continue;
+            if (!name) continue;
             const aliases = uniqueStrings(raw?.aliases, 60);
             let ambiguous = false;
             const found = matchEntry(next.props, name, aliases, { kind:'prop', row:raw,
@@ -276,11 +275,6 @@
         return kept.sort((a,b) => a.index - b.index).map(({title, script}) => ({ title, script }));
     }
 
-    const reuseContract = '本集首次揭示人物真名时，先对照已有资产与相邻整集。能确认同一造型就沿用原 ID，首次建卡用真名。' +
-        '同一实际空间的局部视角共用场景，独立空间、不同光照时段或确有变化的造型分别保留。' +
-        '可在顶层 assetLinks 中说明已核实的复用关系，每项写 {"kind":"character|scene|prop","assetId":"已有或本次新增的 ID","name":"本集另称或局部称呼","evidence":"含该称呼的连续原文"}。' +
-        '人物只在原文明确揭名时登记，证据须包含真名和对应称呼。关系不确定写入 questions。';
-
     // A caption can be shorter than the title used in the screenplay. Treat a
     // separate location + time in the opening of the visual definition as an
     // alias, but never a background mention or an ambiguous choice of spaces.
@@ -305,6 +299,54 @@
             : s);
     }
 
+    // 场头只在同场动作明确写出母场景、且描述或原句确认局部关系时复用。目录重发不算第二个候选。
+    function reuseNamedViews(incoming, project, source, headings) {
+        if (!headings.length) return incoming;
+        const prior = (project?.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt);
+        const rows = engine.script.parseScriptLines(source);
+        const catalogue = prior.concat(incoming.filter(s=>!prior.some(a=>a.name===s.name && engine.plan.compatibleScenes(s,a))));
+        const claimed = new Map();
+        for (const h of headings) {
+            const named = a=>a.name===h.sceneName || a.name===h.fullLabel;
+            if (prior.some(named)) continue;
+            const views = incoming.filter(named);
+            const [view] = views;
+            const heading = {...h,name:h.fullLabel};
+            if (views.length>1 || view && !engine.plan.compatibleScenes(view,heading)) continue;
+            const actions = rows.filter(r=>r.kind==='action' && r.headingInfo?.raw===h.raw);
+            const choices = catalogue.filter(a=>{
+                if (named(a) || a.imageRequest || a.imageTask || !engine.plan.compatibleScenes(a,heading)) return false;
+                const place = nameKey(a.name);
+                if (place.length<2 || place===nameKey(h.sceneName)) return false;
+                return actions.some(r=>r.text.includes(place) && (r.text.includes(place+'的'+h.sceneName) ||
+                    a.description?.includes(h.sceneName) || view?.description?.includes(place) && r.text.includes(h.sceneName)));
+            });
+            if (choices.length!==1) continue;
+            const [target] = choices;
+            if (!claimed.has(target)) claimed.set(target,[]);
+            claimed.get(target).push({view,heading});
+        }
+        const result = incoming.slice();
+        for (const [target,claims] of claimed) {
+            if (claims.some(({heading,view})=>claims.some(other=>!engine.plan.compatibleScenes(heading,other.heading)) ||
+                view && [...claimed].some(([other,rows])=>other!==target && rows.some(row=>row.view===view)))) continue;
+            const entry = prior.includes(target) ? {kind:'scene',assetId:target.id,name:target.name} : {...target};
+            const heading = claims[0].heading;
+            entry.timeOfDay = target.timeOfDay || heading.timeOfDay;
+            entry.intExt = target.intExt || heading.intExt;
+            entry.aliases = uniqueStrings([...(target.aliases || []),...claims.map(c=>c.view?.name || c.heading.fullLabel)],60);
+            for (const view of new Set(claims.map(c=>c.view).filter(Boolean))) {
+                Object.assign(entry,engine.plan.sceneFacts(entry,view));
+                const index=result.indexOf(view);
+                if (index>=0) result.splice(index,1);
+            }
+            const i=result.indexOf(target);
+            if (i<0) result.push(entry);
+            else result[i]=entry;
+        }
+        return result;
+    }
+
     function extractionGroups(raw,project,episode,source,warnings) {
         const groups = normalizeExtractedGroups(raw);
         const original = String(source || '').replace(/\r\n?/gu,'\n');
@@ -312,8 +354,13 @@
             if (!item || typeof item !== 'object') return item;
             const {visibleText,storyEvidence,propEvidence,...card} = item;
             const literal = v=>typeof v==='string' && v.trim() && original.includes(cleanText(v,Infinity));
-            const words = [visibleText,storyEvidence?.text].filter(Array.isArray).flat().filter(literal);
-            if (words.length) card.visibleText=words;
+            // Preserve literal labels from real flat prop cards, even if they carry only description and prompt.
+            const labels = [card.description,card.prompt].flatMap(value =>
+                Array.from(String(value || '').matchAll(/“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"/gu),
+                    match => cleanText(match[1] || match[2] || match[3] || match[4],Infinity))).filter(literal);
+            const words = [visibleText,storyEvidence?.text,labels].filter(Array.isArray).flat().filter(literal);
+            if (words.length) card.visibleText=uniqueStrings(words,Infinity);
+            if (labels.length) card.storyEvidence={kind:'text',text:uniqueStrings(labels,Infinity)};
             if (literal(propEvidence)) card.propEvidence=cleanText(propEvidence,Infinity);
             if (typeof storyEvidence?.kind==='string' && Array.isArray(storyEvidence.text) &&
                 storyEvidence.text.length && storyEvidence.text.every(literal)) {
@@ -329,59 +376,9 @@
             if (!first || matches.some(h=>h.fullLabel!==first.fullLabel || h.intExt!==first.intExt)) return row;
             return {...row,timeOfDay:row.timeOfDay || first.timeOfDay,intExt:row.intExt || first.intExt};
         });
-        // A quoted place alone does not prove identity.
-        let verified = [];
-        if (headings.length && Array.isArray(raw?.assetLinks) && raw.assetLinks.some(l=>l?.kind==='scene')) {
-            const existingAssets = (project.assets || []).filter(a=>a.kind==='scene' && !a.archived && !a.deletedAt);
-            const known = new Set(existingAssets.map(a=>a.id));
-            existingAssets.push(...groups.scenes.filter(a=>a?.id && !known.has(a.id)));
-            const targets = new Map(existingAssets.map(a=>[a.id,{...a,assetId:a.id}]));
-            verified = linkedSceneTitles({existingAssets,targets,headings},
-                raw.assetLinks,source,engine.script.parseScriptLines(source));
-        }
-        return engine.castContinuity?.canonicalGroups?.(groups,raw?.assetLinks,project,
-            {...episode,adaptedScript:source},warnings,verified) || groups;
-    }
-
-    // Verify links against active project IDs and the actual script block.
-    function linkedSceneTitles({existingAssets,targets,headings}, links, source, lines) {
-        const assignments=new Map();
-        const script=source.replace(/\r\n?/gu,'\n');
-        for (const link of Array.isArray(links) ? links : []) {
-            if (link?.kind!=='scene' || typeof link.evidence!=='string' || !link.assetId) continue;
-            const evidence=link.evidence.replace(/\r\n?/gu,'\n').trim();
-            if (!evidence || !script.includes(evidence)) continue;
-            const titles=engine.script.extractScriptHeadings(evidence);
-            if (titles.length!==1 || ![titles[0].fullLabel,titles[0].sceneName].includes(link.name)) continue;
-            const h=titles[0];
-            if (!headings.some(m=>m.fullLabel===h.fullLabel && m.intExt===h.intExt)) continue;
-            const actions=lines.filter(l=>l.kind==='action' && l.headingInfo?.raw===h.raw && evidence.includes(l.text));
-            if (!actions.length) continue;
-            if (existingAssets.filter(a=>a.id===link.assetId).length!==1) continue;
-            const target=targets.get(link.assetId);
-            if (!target || !sceneCoversHeading([{...target,aliases:[h.fullLabel]}],h)) continue;
-            // A real quotation can still be attached to the wrong ID. Require
-            // the place in the card or location words in both title and action.
-            const place=nameKey(target.name);
-            if (!place) continue;
-            const words=Array.from(place.matchAll(/(?=(.{2}))/gu),m=>m[1]);
-            if (!evidence.includes(place) && !String(target.description || '').includes(h.sceneName) &&
-                !(words.some(w=>h.sceneName.includes(w)) && actions.some(a=>words.some(w=>a.text.includes(w))))) continue;
-            const key=h.fullLabel+'\n'+h.intExt;
-            if (!assignments.has(key)) assignments.set(key,new Map());
-            assignments.get(key).set(target,h);
-        }
-        const result=[];
-        for (const choices of assignments.values()) {
-            if (choices.size!==1) continue;
-            const [[target,h]]=choices;
-            // Distinct views may point to one room. Never conflate incompatible editions.
-            if ([...assignments.values()].some(other=>other!==choices && other.has(target) &&
-                !engine.plan.compatibleScenes({...h,name:h.fullLabel},{...other.get(target),name:other.get(target).fullLabel}))) continue;
-            result.push({name:target.name,assetId:target.assetId,aliases:[h.fullLabel],
-                timeOfDay:target.timeOfDay || h.timeOfDay,intExt:target.intExt || h.intExt});
-        }
-        return result;
+        groups.scenes = reuseNamedViews(groups.scenes.filter(s=>s?.name),project,source,headings);
+        return engine.castContinuity?.canonicalGroups?.(groups,project,
+            {...episode,adaptedScript:source},warnings) || groups;
     }
 
     function lookContext(a) {
@@ -393,12 +390,32 @@
             ...(selected && {selected})};
     }
 
+    // 3.0.9 xj sends only the four catalogue fields. Keep media and local identity data on the card.
     function catalogEntry(a, episodeId, project) {
-        const names = a.episodeNames?.[episodeId] || [];
-        return {id:a.id,kind:a.kind,name:a.name,description:engine.plan.sceneDescription(a,project),...lookContext(a),
-            ...(a.resolvedName ? {resolvedName:a.resolvedName} : {}),
-            ...(names.length ? {episodeNames:names} : {}),
-            ...(a.aliases?.length ? {aliases:a.aliases} : {})};
+        return {id:a.id,kind:a.kind,name:a.name,description:engine.plan.sceneDescription(a,project)};
+    }
+
+    function extractionPayload(project, episode, source = episode?.adaptedScript || episode?.script || '', segments = episode?.segments || []) {
+        const existingAssets = (project?.assets || []).filter(a => !a.archived && !a.deletedAt)
+            .map(a=>catalogEntry(a, episode?.id, project));
+        const scenes = new Set(existingAssets.filter(a=>a.kind==='scene').map(a=>a.id));
+        const rows = segments.filter(s=>s.id && !s.archived && !s.deletedAt).map(s=>({
+            id:s.id, sourceText:s.source || '', assetIds:s.assets || [],
+            generating:Boolean(s.task || s.requestKey),
+        }));
+        const missingSceneSegments = rows.filter(s=>!s.generating && !s.assetIds.some(id=>scenes.has(id))).map(s=>s.id);
+        const characterNotes = engine.script?.collectCharacterNotes?.(project, episode) || [];
+        return {
+            ...(rows.length && {segments:rows}),
+            ...(missingSceneSegments.length && {missingSceneSegments}),
+            title: project?.title || '',
+            videoRatio: project?.ratio || '9:16',
+            episode: { title: episode?.title || '', script: source },
+            requiredCast: engine.script.recurringStudioCast(source),
+            ...(characterNotes.length && {characterNotes}),
+            otherEpisodes: otherEpisodeScripts(project, episode),
+            existingAssets,
+        };
     }
 
     async function buildOrMergeProjectBible(ctx) {
@@ -410,18 +427,9 @@
         const options = { imageRoute: ctx.imageRoute || '', comfySingleStage: ctx.comfySingleStage, genreMode: project?.genreMode };
         const skillDoc = await engine.skills.getAssetPlanningInstructions(style, options);
         const ruleFor = kind => engine.skills.resolveAssetPromptRule(kind, style, options);
-        const characterNotes = engine.script?.collectCharacterNotes?.(project, episode) || [];
-        const contract = engine.skills.assetExtractionContract(style, options, characterNotes.length > 0);
+        const payload = extractionPayload(project,episode,source,ctx.segments);
+        const contract = engine.skills.assetExtractionContract(style, options, Boolean(payload.characterNotes));
         const baseSystem = contract + '\n' + skillDoc;
-        const payload = {
-            title: project?.title || '',
-            videoRatio: project?.ratio || '9:16',
-            episode: { title: episode?.title || '', script: source },
-            ...(characterNotes.length ? { characterNotes } : {}),
-            otherEpisodes: otherEpisodeScripts(project, episode),
-            existingAssets: (project?.assets || []).filter(a => !a.archived && !a.deletedAt)
-                .map(a=>catalogEntry(a, episode?.id, project)),
-        };
         const request = data=>'请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(data, null, 2);
         const input = request(payload);
         message?.('正在提取「' + (episode?.title || '本集') + '」新增资产…');
@@ -515,12 +523,12 @@
         }
         // Require at least two distinct pairs (a three-character phrase or
         // two separate words), both found only in this beat.
-        const evidence = new Map();
+        const support = new Map();
         for (const fragment of pieces) {
             const hits = segments.filter(s=>s.source?.includes(fragment));
-            if (hits.length===1) evidence.set(hits[0],(evidence.get(hits[0]) || 0)+1);
+            if (hits.length===1) support.set(hits[0],(support.get(hits[0]) || 0)+1);
         }
-        const hits = [...evidence.keys()].filter(segment=>evidence.get(segment)>=2);
+        const hits = [...support.keys()].filter(segment=>support.get(segment)>=2);
         if (hits.length) return hits.length===1 ? hits[0] : null;
         // With only a person's name to go on, a single binding is unambiguous.
         const subjects = cards.filter(a=>[a.name,a.resolvedName,a.characterName,...(a.aliases || [])]
@@ -617,10 +625,16 @@
         function validBeat(at,b) {
             if (at!==segment && b.continues!==true) return false;
             if (typeof b.anchor!=='string' || b.anchor.trim().length<2) return false;
-            const pos=engine.plan?.lookEvidencePosition?.(at.source,b.evidence,assetId,references);
-            if (!(pos>=0) || !b.evidence.includes(b.anchor)) return false;
-            // The same set may host several scenes, even inside one clip.
-            return at===segment || !headings(at.source.slice(pos+b.evidence.length)).length;
+            // Old saved looks can still reference the literal action anchor. Never rely on a model-supplied quote.
+            const text=String(at.source || '');
+            const pos=text.indexOf(b.anchor);
+            if (pos<0 || pos!==text.lastIndexOf(b.anchor) || !/^\s*△/u.test(text.slice(text.lastIndexOf('\n',pos)+1,pos+b.anchor.length))) return false;
+            const line=text.slice(text.lastIndexOf('\n',pos)+1).split('\n',1)[0];
+            const cast=references.filter(r=>r.kind==='人物' || r.kind==='character').map(r=>({...r,kind:'character',
+                aliases:[...(r.aliases || []),r.characterName,r.resolvedName].filter(Boolean)}));
+            const named=engine.plan?.actionCharacterIds?.(cast,line);
+            if (named?.size && !named.has(assetId)) return false;
+            return at===segment || !headings(text.slice(pos+b.anchor.length)).length;
         }
         let later;
         for (let at=segment;at;at=segments[--i]) {
@@ -669,7 +683,7 @@
             if (!matchEntry(sceneList, a.name, a.aliases)) {
                 sceneList.push({
                     name: a.name, aliases: a.aliases || [], timeOfDay: '', lighting: '',
-                    inventory: [], visibleText: [], description: a.description || '', episodes: [],
+                    visibleText: [], description: a.description || '', episodes: [],
                 });
             }
         }
@@ -715,7 +729,6 @@
                     s.timeOfDay ? `- 时段：${s.timeOfDay}` : '',
                     s.lighting ? `- 光线基调：${s.lighting}` : '',
                     s.spatialAnchors ? `- 空间锚点与出入口：${s.spatialAnchors}` : '',
-                    s.inventory?.length ? `- 整集陈设与精确数量汇总：\n${s.inventory.map(item => '  - ' + item).join('\n')}` : '',
                     s.visibleText?.length ? `- 画面逐字文字：\n${s.visibleText.map(item => '  - ' + item).join('\n')}` : '',
                     (s.description || asset?.description) ? `- 场景总述：${s.description || asset?.description}` : '',
                     asset?.prompt ? `\n### 场景图片提示词\n\n\`\`\`text\n${asset.prompt.trim()}\n\`\`\`` : '',
@@ -793,7 +806,7 @@
         segmentAssetQuestions,
         segmentLookAnchors,
         extractionGroups,
-        reuseContract,
+        extractionPayload,
         catalogEntry,
         propDetails,
         lookContext,

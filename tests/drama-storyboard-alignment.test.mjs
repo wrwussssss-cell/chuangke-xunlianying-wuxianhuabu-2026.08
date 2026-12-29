@@ -221,7 +221,7 @@ test('定向修改只参照本集原稿，压缩其他集后仍能核对进出�
     const ctx=setup(async (system,input)=>{
         const data=userDoc(input);
         assert.equal(data.sourceScript.text,source);
-        assert.match(data.movementEvidence.join(''),/跑进展厅/);
+        assert.equal(Object.hasOwn(data,'movementEvidence'),false);
         assert.equal(data.episodes.length,1);
         assert.match(system,/抵达动作/);
         return {episodes:[{id:'e',script:'1-1、展厅 日 内\n人物：小晴\n△小晴跑进展厅，收起雨伞。'}]};
@@ -743,19 +743,24 @@ test('同一个人的不同造型按当句视角发声，旧台词的绑定、�
     const dialogue=[{mode:'inner',voiceover:true,speaker:'徐川',text:'我仍记得那座山。'}];
     const segment={id:'s',assets:['child','camp'],dialogue,source:'△远处，孩子背好行囊。\n徐川内心声：我仍记得那座山。'};
     const cast=[...stages,assets[1]];
+    const [s]=await e.plan.bindEpisodeSegmentsPass({episode:{id:'e'},segments:[segment],assets:cast,requireBindings:true,
+        llm:async(_,msg)=>{
+            const beat=JSON.parse(msg).segments[0];
+            assert.equal(Object.hasOwn(beat,'voiceChoices'),false);
+            assert.equal(beat.sourceText,segment.source);
+            assert.deepEqual(beat.requiredCharacterIds,['adult']);
+            return {bindings:[{segmentId:beat.id,primarySceneId:'camp',sceneIds:[],characterIds:['child'],propIds:[],
+                presence:{presentCharacterIds:['child'],departedCharacterIds:[],presentPropIds:[],removedPropIds:[]}}]};
+        }});
+    assert.deepEqual(Array.from(s.assets),['camp','adult','child']);
+    assert.deepEqual(Array.from(s.presence.presentCharacterIds),['child']);
+    assert.equal(Object.hasOwn(s.presence,'voiceSources'),false);
+    // 旧项目保存在本地的逐句选择只适用于原句。
     for(const voice of ['adult','child','friend',null]){
-        const [s]=await e.plan.bindEpisodeSegmentsPass({episode:{id:'e'},segments:[segment],assets:cast,
-            llm:async(_,msg)=>{
-                const choice=JSON.parse(msg).segments[0].voiceChoices[0];
-                assert.deepEqual(choice.characterIds.sort(),['adult','child']);
-                return {bindings:[{segmentId:'s',primarySceneId:'camp',characterIds:['child'],
-                    voiceSources:voice ? [{cue:1,characterId:voice}] : [],
-                    presence:{presentCharacterIds:['child']}}]};
-            }});
-        const map=lines=>vp.mapDialogueToSubjects(lines,selectedStages(['child','camp']),cast,{presence:s.presence})[0];
+        const presence=voice ? {...s.presence,voiceSources:[{...dialogue[0],cue:1,characterId:voice}]} : s.presence;
+        const map=lines=>vp.mapDialogueToSubjects(lines,selectedStages(['child','camp']),cast,{presence})[0];
         assert.equal(map(dialogue).characterId,voice==='child'?'child':'adult');
         assert.equal(map([{...dialogue[0],text:'新的想法'}]).characterId,'adult');
-        assert.deepEqual(Array.from(s.assets),['child','camp']);
     }
 });
 

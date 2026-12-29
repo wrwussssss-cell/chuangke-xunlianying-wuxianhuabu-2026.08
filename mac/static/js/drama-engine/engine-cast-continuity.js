@@ -5,17 +5,11 @@
     const engine = root.DramaEngine ||= {};
     const word = value => String(value || '').normalize('NFKC').replace(/[\s“”"'「」『』，。！、？…,.!?：:]/gu,'').toLowerCase();
     const escape = value => String(value).replace(/[.*+?^$\{\}()|[\]\\]/g,'\\$&');
-    const temporary = name => {
-        const value = word(name);
-        return Boolean(value && (engine.skills?.isGenericRoleAlias?.(value) ||
-            /(?:少女|少年|男孩|女孩|男生|女生|小孩|孩子|男童|女童|青年|男子|女子|男人|女人|老人|姑娘|大叔|阿姨|黑衣人|神秘人|陌生人|蒙面人|无名氏|路人|护士|医生|司机|店员|保安|服务员|警察|老板|女孩儿|小朋友|小伙子|少年郎|老者)(?:[甲乙丙丁一二三四五\dABab]|\([^)]+\))?$/u.test(value)));
-    };
+    const temporary = name => Boolean(name && engine.skills?.isGenericRoleAlias?.(name));
     const names = a => [...new Set([a.name,...(a.aliases || []),...(a.identityHints || [])].filter(n=>typeof n==='string' && n.trim()))];
     const gender = a => {
         const g = String(a.gender || '');
-        return /女|^female$/iu.test(g) ? 'f' : /男|^male$/iu.test(g) ? 'm' :
-            /少女|女子|女孩|姑娘|女生|女人/u.test(a.name) ? 'f' :
-            /少年|男子|男孩|男生|男人/u.test(a.name) ? 'm' : '';
+        return /女|^female$/iu.test(g) ? 'f' : /男|^male$/iu.test(g) ? 'm' : '';
     };
     const isCast = a => a?.kind === 'character' && !a.archived && !a.deletedAt && a.entityType !== 'voice_only' && a.visualType !== 'non_human_icon';
     const used = ep => new Set((ep.segments || []).flatMap(s=>s.archived || s.deletedAt ? [] : s.assets || []));
@@ -27,8 +21,8 @@
         return v && !v.identityIssue && /^\/(?:assets|output|api\/storage-files)\//u.test(v.url) && !v.url.includes('\\') ? v : null;
     };
     const alternative = a => Boolean(a.appearanceEvidence || a.lookReason || a.stageLook ||
-        (!temporary(a.name) && engine.plan?.qualifierKey?.(a.name)) ||
-        /(?:造型|换装|幼年|童年|少年时期|老年|易容|变装|伪装|婚服|穿越后|年后)/u.test(a.name));
+        (/[（(]/u.test(a.name) && engine.plan?.qualifierKey?.(a.name)) ||
+        /(?:造型|换装|幼年|童年|小时候|年幼|少年时期|老年|易容|变装|伪装|婚服|穿越后|年后)/u.test(a.name));
     const asksName = text=>/(?:你|您)(?:是叫|叫什么|的名字|贵姓|怎么称呼)/u.test(word(text));
     const nameAnswer = name=>new RegExp('^(?:我叫|我的名字是|我就是|我名叫)?'+escape(word(name))+'$','u');
     const sharedName = (a,b)=>names(a).some(n=>names(b).some(s=>word(s)===word(n)));
@@ -119,137 +113,61 @@
     // Use the existing reveal check before allocating cards. Only the current
     // episode can supply the missing relationship. A generic name never becomes
     // a synonym in the global catalogue.
-    function canonicalGroups(groups, links, project, ep, warnings, verifiedScenes = []) {
+    function canonicalGroups(groups, project, ep, warnings = []) {
         if (!ep?.id) return groups;
-        const result = {};
         const exchange = openingExchange(ep);
         const index = project.episodes?.findIndex(e=>e.id===ep.id) ?? -1;
         const last = project.episodes?.[index-1]?.segments?.findLast(s=>!s.archived && !s.deletedAt);
-        const headings = engine.script?.extractScriptHeadings?.(ep.adaptedScript) || [];
-        const verifiedHeading = (h,id) => verifiedScenes.some(v=>v.assetId===id &&
-            v.aliases.includes(h.fullLabel) && (!v.intExt || !h.intExt || v.intExt===h.intExt));
-        const script = [ep.adaptedScript, ep.originalSource, ep.script,...(ep.segments || []).map(s=>s.source)].filter(Boolean);
-        const rows = Array.isArray(links) ? links.filter(l=>l && typeof l.name==='string' && l.name.trim() &&
-            typeof l.assetId==='string' && typeof l.evidence==='string' && l.evidence.trim() &&
-            script.some(text=>text.includes(l.evidence)) && (l.evidence.includes(l.name) ||
-                (l.kind==='scene' && verifiedScenes.some(v=>v.assetId===l.assetId && v.aliases.includes(l.name))))) : [];
-        for (const [group,kind] of [['characters','character'],['scenes','scene'],['props','prop']]) {
-            // Ignore internal state from model output. Only this pass may create
-            // verified name mappings or assign an existing card's persistent id.
-            const incoming = groups[group].filter(a=>typeof a?.name==='string' && a.name.trim()).map(a=>{
-                const {assetId,resolvedName,episodeNames,localNames,...fields} = a;
-                return {...fields,kind};
-            });
-            const existing = (project.assets || []).filter(a=>a.kind===kind && !a.archived && !a.deletedAt);
-            const pool = existing.concat(incoming);
-            const assignments = new Map();
-            const candidates = new Map();
-            const unlisted = new Map();
-            // Full-catalogue replies often repeat a known card alongside its
-            // newly revealed name. The echo is not a second identity candidate.
-            // Preserve both inputs for the normal non-destructive metadata merge.
-            const cast = kind==='character' ? pool.filter(a=>existing.includes(a) ||
-                !existing.some(old=>old.name===a.name && sameLook(old,a) &&
-                    !a.castDistinct?.length && !a.resolvedName)) : [];
-            const roles = cast.filter(a=>temporary(a.name));
-            const people = cast.filter(a=>!temporary(a.name));
-            const verified = (role,person)=>{
-                if (roles.filter(a=>a.name===role.name).length>1 || people.filter(a=>a.name===person.name).length>1) return false;
-                if (role.id && existing.some(a=>a.castLink?.sourceId===role.id)) return false;
+        const script = [ep.adaptedScript, ep.originalSource, ep.script].filter(Boolean);
+        const existing = (project.assets || []).filter(isCast);
+        const incoming = groups.characters.filter(a=>typeof a?.name==='string' && a.name.trim()).map(a=>{
+            const {assetId,resolvedName,episodeNames,localNames,...fields} = a;
+            return {...fields,kind:'character'};
+        });
+        // 本集同时列出的两张人物卡不能凭模型写的别名合并。只允许剧中明确揭名或相邻两集唯一的问答。
+        const cast = existing.concat(incoming.filter(a=>isCast(a) &&
+            !existing.some(old=>old.name===a.name && sameLook(old,a) && !a.castDistinct?.length)));
+        for (const row of incoming) {
+            if (Array.isArray(row.aliases)) row.aliases=row.aliases.filter(name=>!cast.some(a=>a!==row && a.name===name));
+        }
+        const unique = cast.filter(a=>!inFlight(a) && cast.filter(b=>a.name===b.name).length===1);
+        const candidates = new Map();
+        const reveals = new Set();
+        for (const role of unique) {
+            if (role.id && existing.some(a=>a.castLink?.sourceId===role.id)) continue;
+            for (const person of unique) {
+                if (role===person || existing.includes(role) && existing.includes(person) || !sameLook(role,person)) continue;
+                if (!script.some(text=>text.includes(role.name) && text.includes(person.name))) continue;
                 const cue = reveal({...ep,segments:[]},role,person);
-                if (cue.conflict) return false;
-                if (cue.direct) return true;
-                if (!existing.includes(role) || !last?.assets?.includes(role.id) || !exchange?.(role,person)) return false;
-                const peers = roles.filter(a=>last.assets.includes(a.id) && exchange(a,person));
-                return peers.length===1 && (sharedName(role,person) || sharedPlace(role,person) ||
-                    last.source?.includes(role.name));
-            };
-            const suggest = (source,target) => {
-                if (source === target || source.name === target.name || inFlight(source) || inFlight(target)) return;
-                if (kind === 'character' && !sameLook(source,target)) return;
-                if (kind === 'scene') {
-                    const direct = headings.filter(h=>h.sceneName===source.name || h.fullLabel===source.name);
-                    if (!target.aliases?.includes(source.name) && direct.some(h=>!verifiedHeading(h,target.id))) return;
-                    const heading = direct[0];
-                    if (!engine.plan.compatibleScenes({...source,timeOfDay:source.timeOfDay || heading?.timeOfDay,
-                        intExt:source.intExt || heading?.intExt},target)) return;
+                if (cue.conflict) continue;
+                if (!cue.direct) {
+                    if (!existing.includes(role) || !last?.assets?.includes(role.id) || !exchange?.(role,person)) continue;
+                    if (cast.filter(a=>last.assets.includes(a.id) && exchange(a,person)).length!==1) continue;
+                    if (!sharedName(role,person) && !sharedPlace(role,person) && !last.source?.includes(role.name)) continue;
                 }
+                const [source,target] = existing.includes(role) ? [person,role] : [role,person];
                 if (!candidates.has(source)) candidates.set(source,new Set());
                 candidates.get(source).add(target);
-            };
-            for (const link of rows.filter(l=>l.kind===kind)) {
-                // An echoed card is not a second persistent scene ID.
-                const catalogue = kind==='scene' && existing.some(a=>a.id===link.assetId) ? existing : pool;
-                const targets = catalogue.filter(a=>a.id===link.assetId);
-                if (targets.length !== 1) continue;
-                // A verified heading can be cited by its short or full label.
-                // Resolve the actual row before falling back to an unlisted alias.
-                const heading = kind==='scene' && headings.find(h=>
-                    (link.name===h.sceneName || link.name===h.fullLabel) &&
-                    link.evidence.includes(h.raw) && verifiedHeading(h,link.assetId));
-                const matches = a=>a.name===link.name || (heading && (a.name===heading.sceneName || a.name===heading.fullLabel));
-                const sources = incoming.filter(matches);
-                if (sources.length > 1 || existing.some(matches)) continue;
-                if (heading && sources.length && !engine.plan.compatibleScenes(sources[0],{...heading,name:heading.fullLabel})) continue;
-                const target = targets[0];
-                if (!unlisted.has(link.name)) unlisted.set(link.name,{kind,name:link.name});
-                const source = sources[0] || unlisted.get(link.name);
-                if (kind==='character') {
-                    if (temporary(source.name)===temporary(target.name)) continue;
-                    const [role,named] = temporary(source.name) ? [source,target] : [target,source];
-                    if (!link.evidence.includes(named.name) || !link.evidence.includes(role.name) || !verified(role,named)) continue;
-                }
-                suggest(source,target);
+                if (target===role) reveals.add(role);
             }
-            if (kind === 'character') {
-                for (const role of roles) {
-                    for (const person of people) {
-                        if (existing.includes(role) && existing.includes(person)) continue;
-                        if (!script.some(text=>text.includes(role.name) && text.includes(person.name))) continue;
-                        if (!verified(role,person)) continue;
-                        if (existing.includes(role)) suggest(person,role);
-                        else suggest(role,person);
-                    }
-                }
-            }
-            for (const [source,options] of candidates) {
-                if (options.size!==1) continue;
-                const [target] = options;
-                if (candidates.has(target)) continue;
-                if (kind==='character' && temporary(target.name) &&
-                    [...candidates].some(([other,set])=>other!==source && other.name!==source.name && set.has(target))) continue;
-                assignments.set(source,target);
-            }
-            const keep = incoming.filter(row=>!assignments.has(row));
-            for (const target of new Set(assignments.values())) {
-                const extra = [...assignments].filter(([,t])=>t===target).map(([a])=>a.name);
-                const entry = existing.includes(target) ? {kind,name:target.name,assetId:target.id,gender:target.gender,
-                    visualType:target.visualType,timeOfDay:target.timeOfDay} : target;
-                if (kind === 'character') {
-                    entry.episodeNames = {...target.episodeNames,[ep.id]:[...new Set([...(target.episodeNames?.[ep.id] || []),...extra])]};
-                    if (temporary(target.name)) entry.resolvedName = extra[0];
-                    entry.identityHints = [...new Set([...(target.identityHints || []),...extra])];
-                } else {
-                    if (kind==='scene') {
-                        for (const [view,owner] of assignments) {
-                            if (owner===target) Object.assign(entry,engine.plan.sceneFacts(entry,view));
-                        }
-                    }
-                    const confirmed = kind==='scene' && verifiedScenes.find(v=>v.assetId===target.id &&
-                        headings.some(h=>v.aliases.includes(h.fullLabel) && (extra.includes(h.fullLabel) || extra.includes(h.sceneName))));
-                    if (confirmed) {
-                        entry.timeOfDay = confirmed.timeOfDay;
-                        entry.intExt = confirmed.intExt;
-                    }
-                    entry.aliases = [...new Set([...(target.aliases || []),...extra])];
-                }
-                if (entry!==target) keep.push(entry);
-            }
-            if (assignments.size < candidates.size) warnings.push('有多个资产可能对应同一称呼，请核对「'+
-                [...candidates.keys()].filter(a=>!assignments.has(a)).map(a=>a.name).join('、')+'」。');
-            result[group] = keep;
         }
-        return result;
+        const keep = incoming.slice();
+        for (const [source,options] of candidates) {
+            const [target] = options;
+            if (options.size!==1 || candidates.has(target) ||
+                [...candidates].some(([other,set])=>other!==source && set.has(target))) {
+                warnings.push('有多个资产可能对应同一称呼，请核对「'+source.name+'」。');
+                continue;
+            }
+            const entry = existing.includes(target) ? {kind:'character',name:target.name,assetId:target.id,
+                gender:target.gender,visualType:target.visualType} : target;
+            entry.episodeNames = {...target.episodeNames,[ep.id]:[...new Set([...(target.episodeNames?.[ep.id] || []),source.name])]};
+            if (reveals.has(target)) entry.resolvedName = source.name;
+            entry.identityHints = [...new Set([...(target.identityHints || []),source.name])];
+            keep.splice(keep.indexOf(source),1);
+            if (entry!==target) keep.push(entry);
+        }
+        return {...groups,characters:keep};
     }
 
     function remapSegment(seg, mapping, assets) {
@@ -309,10 +227,10 @@
         const movable = a => current.has(a.id) && !earlier.has(a.id) && !a.versions?.length && !a.adopted &&
             !a.voiceAudio?.url && !inFlight(a) && a.referenceMode!=='text' && !a.castLink;
         const people = assets.filter(isCast);
-        for (const role of people.filter(a=>temporary(a.name))) {
+        for (const role of people) {
             if (people.filter(a=>a.name===role.name).length!==1) continue;
             const candidates = people.filter(a=>{
-                if (temporary(a.name) || !sameLook(role,a) || inFlight(a) ||
+                if (a===role || !sameLook(role,a) || inFlight(a) ||
                     people.some(other=>other!==a && other.name===a.name) || !(current.has(role.id) || current.has(a.id))) return false;
                 const cue = reveal(ep,role,a);
                 return !cue.conflict && (cue.direct || role.resolvedName===a.name || a.episodeNames?.[ep.id]?.includes(role.name));
@@ -358,7 +276,7 @@
                 const provisional = temporary(source.name) || /身份未明|未写明姓名|不知姓名|暂无姓名|暂称|尚未揭/u.test(source.description || '');
                 const sameBase = target.characterName && word(target.characterName) === word(source.name);
                 const cue = reveal(ep,source,target);
-                if (!manualId && !provisional && !hint && !sameBase && !cue.direct) continue;
+                if (!manualId && !provisional && !hint && !sameBase && !cue.direct && !cue.asked && !cue.mentioned) continue;
                 const boundary = gap===1 && last.includes(source.id) && first.includes(target.id);
                 const mismatch = gender(target) && gender(source) && gender(target)!==gender(source);
                 const location = sharedPlace(source,target);

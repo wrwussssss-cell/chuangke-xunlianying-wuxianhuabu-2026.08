@@ -13,14 +13,22 @@ const parse = script.parseScriptLines;
 const hall={id:'hall',name:'演播厅',kind:'scene'};
 const host={id:'host',name:'齐悦',kind:'character',voice:'青年女声',englishName:'Qi Yue'};
 
-test('合并保留两轮独立声画的表演余量，普通对白和共用画外音不按字数强制拆段',()=>{
+test('两拍已绑定同场时按原文估时合段，接近 15 秒可合，超时才拆',()=>{
     const dialogue='齐悦：'+'字'.repeat(39)+'。';
-    const proposals=[1,3].map(startLine=>({startLine,endLine:startLine+1,assetIds:['hall']}));
-    const pack=rows=>structuredClone(plan.fitStudioProposals(parse(rows.join('\n')),proposals,15,[hall]));
+    const pack=rows=>{
+        const lines=parse(rows.join('\n'));
+        return structuredClone(plan.planStudioBeatGroups([
+            {lines:lines.slice(0,2),assetIds:[hall.id],boundary:'break'},
+            {lines:lines.slice(2),assetIds:[hall.id],boundary:'continue'},
+        ],[hall]));
+    };
     const lines=['△齐悦走到演示台。',dialogue,'△齐悦挥手向台下致意。',dialogue];
-    const cut=pack(lines);
-    assert.deepEqual(cut.map(s=>[s.startLine,s.endLine]),[[1,2],[3,4]]);
-    assert.match(cut[1].shortReason,/动作与回应余量/);
+    const merged=pack(lines);
+    assert.deepEqual(merged.map(s=>[s.start,s.end,s.duration]),[[0,2,15]]);
+    assert.equal(merged[0].seconds.toFixed(2),'14.58');
+    const cut=pack(lines.map(line=>line===dialogue ? line.replace('。','继续说。') : line));
+    assert.deepEqual(cut.map(s=>[s.start,s.end]),[[0,1],[1,2]]);
+    assert.match(cut[1].reason,/原文估时超过 15 秒/);
     assert.equal(pack([lines[0],'齐悦：上午好。',lines[2],'齐悦：欢迎。']).length,1);
     assert.equal(pack([lines[0],dialogue,'齐悦：好。','齐悦：'+'字'.repeat(35)+'。']).length,1);
     assert.equal(pack(['△天渐亮。','△晨雾 8 秒。','旁白：'+'字'.repeat(36),'△天际泛白 8 秒。']).length,1);

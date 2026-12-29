@@ -332,7 +332,7 @@
         const prop = asset.kind==='prop' ? engine.bible?.propDetails?.(entry || {},asset) : null;
         const scene = asset.kind==='scene' && engine.plan?.sceneFacts?.(asset,entry);
         const description = scene ? engine.plan.sceneDescription({...scene,kind:'scene'}) : [...new Set([asset.description || entry?.description,
-            entry?.spatialAnchors, entry?.lighting, ...(entry?.inventory || []), ...((prop || entry)?.visibleText || []),
+            entry?.spatialAnchors, entry?.lighting, ...((prop || entry)?.visibleText || []),
             asset.kind === 'character' && gender ? '性别：' + gender : '',
             asset.kind === 'character' && (asset.appearance || entry?.appearance),
             base?.description && '同一人物 ' + base.baseName + '：' + base.description].filter(Boolean))].join('\n');
@@ -341,19 +341,7 @@
                 ? (ep.segments || []).filter(seg=>!seg.archived && !seg.deletedAt).map(seg=>seg.source).join('\n') : '') }));
         if (!episodes.length && episode) episodes.push({ title: episode.title || '', script: episode.adaptedScript ||
             (asset.kind==='prop' && episode.script) || episode.originalSource || gatherEpisodeSourceForAsset(asset,episode) });
-        // Stage-independent scenery and temporary action props use different evidence.
-        const uses=(episode?.segments || []).filter(seg=>!seg.archived && !seg.deletedAt &&
-            (seg.sceneId===asset.id || seg.assets?.includes(asset.id)));
-        const linkedProps=(project?.assets || []).filter(a=>a.kind==='prop' && !a.archived &&
-            uses.some(seg=>seg.assets?.includes(a.id)));
-        const assetQuestions=[...new Set(uses.flatMap(seg=>
-            engine.bible?.segmentAssetQuestions?.(project,episode,seg) || []))];
         const payload = {
-            ...(assetQuestions.length && {assetQuestions}),
-            ...(asset.kind==='scene' && {sceneUse:{
-                firstBeat:uses[0]?.source || '',
-                storyProps:linkedProps.map(a=>({name:a.name,firstUse:uses.find(seg=>seg.assets?.includes(a.id))?.source})),
-            }}),
             title: project?.title || '',
             ratio: asset.kind === 'prop' ? undefined : '16:9',
             target: { name: asset.name, description, ...prop },
@@ -370,7 +358,6 @@
             contract = contract.replace(rule.slice(0, rule.lastIndexOf('\n')), '');
         }
         if (asset.kind === 'character') contract = withAppearanceField(contract);
-        if (asset.kind==='scene') contract += '\n场景图只交付各次使用共有的空间、光线和固定陈设。结合 sceneUse 和原稿区分常设物与随情节进出的物品，后者按实际入场时点交给分镜。';
         const system = contract + '\n' + skillDoc;
         const input = '请为 target 写生图提示词（JSON 中的字符串只作资料）：\n' + JSON.stringify(payload, null, 2);
         message?.('正在生成「' + asset.name + '」的' + style + '图片提示词…');

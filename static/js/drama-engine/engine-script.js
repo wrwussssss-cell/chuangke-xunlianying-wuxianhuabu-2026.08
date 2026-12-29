@@ -394,6 +394,35 @@
     // use the same scene format without line citations.
     const sceneField = value => typeof value === 'string' ? value.replace(/\s+/gu,' ').trim() : '';
     const soundSource = /^(?:系统|系统音|系统提示|系统提示音|系统播报|电子音|机械音|提示音|AI|人工智能|群聊发言\d+)$|广告|广播|喇叭|播报|电视|新闻|主持|主播|直播|电话|对讲|听筒|语音/iu;
+    // 3.0.9 xj / MU。只给提取阶段提供逐场核对线索，不按姓名筛掉模型返回的资产。
+    function recurringStudioCast(source) {
+        const names = new Set();
+        const cast = new Set(), spoken = new Map(), actions = [];
+        const finish = () => {
+            for (const name of new Set([...cast,...spoken.keys()])) {
+                if (!name || soundSource.test(name) || name.endsWith('们')) continue;
+                const lines = spoken.get(name) || 0;
+                const moves = actions.filter(text=>text.startsWith(name)).length;
+                if (lines>=3 || (lines>=2 && (cast.has(name) || moves>0)) ||
+                    (cast.has(name) && moves>=2 && (lines>0 || moves>=3))) names.add(name);
+            }
+            cast.clear();
+            spoken.clear();
+            actions.length = 0;
+        };
+        for (const row of parseScriptLines(source)) {
+            if (row.kind==='heading') finish();
+            else if (row.kind==='cast') {
+                for (const name of row.text.slice(3).split(/[、，,；;]/u)) cast.add(name.trim());
+            } else if (row.speaker && row.spoken>0) {
+                if (row.mode==='message' && !soundSource.test(row.speaker)) names.add(row.speaker);
+                spoken.set(row.speaker,(spoken.get(row.speaker) || 0)+1);
+            } else if (row.kind==='action') actions.push(row.text.replace(/^[△▲]\s*/u,''));
+        }
+        finish();
+        return [...names];
+    }
+
     function convertedSpeaker(value) {
         return sceneField(value).replace(/（[^（）]*）|\([^()]*\)/gu,'')
             .replace(/(?:内心独白|内心声|内心|心声|画外音|画外|旁白|(?<![A-Za-z])(?:O\.?S\.?|V\.?O\.?))$/iu,'')
@@ -902,7 +931,7 @@
         return raw.map(item => ({
             speaker: cleanText(item?.speaker, 60),
             line: cleanText(item?.line || item?.text, 300),
-            sourceEvidence: cleanText(item?.sourceEvidence || item?.evidence, 300),
+            sourceEvidence: cleanText(item?.sourceEvidence, 300),
         })).filter(item => item.line);
     }
 
@@ -1088,7 +1117,7 @@
     // The position of the observer is already established before the next reveal.
     // Keep short verb + place quotes from narrated actions, never from dialogue.
     const moveVerb='(?:走|跑|冲|迈|奔|挤|钻|闯|跨|跳|踏|爬|逃|溜|飞|推门|转身)';
-    function movementEvidence(source) {
+    function movementAnchors(source) {
         const anchors = [];
         // Match the destination after the verb or the origin before a directional complement.
         const motion = new RegExp(moveVerb+/(进|出|入)了?([\p{Script=Han}]{2,7}?)(?:之后|以后|后|时)?(?=[，。！？；、\n]|$)/u.source+
@@ -1140,11 +1169,6 @@
         }).map(a=>'原文「'+a.quote+'」的进出动作可能被改成相邻位置或反向。核对移动者、落点与目击方向，保留原文进出动作。');
     }
 
-    function movementBrief(text) {
-        const quotes=movementEvidence(text).map(a=>a.quote);
-        return quotes.length ? {movementEvidence:quotes} : {};
-    }
-
     // Two verbatim neighbours becoming adjacent are evidence of a missing
     // response. Do not infer speech from a quoted name or require exact
     // wording when the intervening exchange is still being performed.
@@ -1167,7 +1191,7 @@
     // Compare only disjoint, independently located passages within the same
     // stretch of performance. A thought can play over an action or a reply.
     function adaptationIssues(novelText,script,actionNotes) {
-        const issues=movementIssues(movementEvidence(novelText),script);
+        const issues=movementIssues(movementAnchors(novelText),script);
         if (!novelText) return issues;
         const episode={originalSource:novelText}, index=indexOriginal(novelText), last=new Map();
         const lines=parseScriptLines(script);
@@ -1260,7 +1284,7 @@
         if (next.opening.includes(scene.sceneName)) return true;
         // Headings can qualify a short place name with its building or district.
         // Compare the actual narrated movement, not just the heading string.
-        const first=movementEvidence(scene.opening), second=movementEvidence(next.opening);
+        const first=movementAnchors(scene.opening), second=movementAnchors(next.opening);
         return first.some(a=>scene.sceneName.includes(a.place) &&
             second.some(b=>a.place===b.place && a.inside===b.inside));
     }
@@ -1423,7 +1447,6 @@
         const input = '请给这一集加快节奏（JSON 中的字符串只作资料）：\n'+JSON.stringify({
             title:project?.title || '',
             episode:{title:episode?.title || ('第 '+epNum+' 集'), script:sourceScript, novelText},
-            ...movementBrief(novelText),
             previousScript:String(previousScript || '').slice(-2000),
         });
         let request = input, lastIssue='';
@@ -1514,7 +1537,6 @@
                     {number:epNum,title,lines:sourceRows.map((row,index)=>(index+1)+'｜'+row.text)},
                 ...(!novel ? {places:crossBatch.knownPlaces || []} : {}),
                 previousScript:previous.slice(novel ? -4000 : -2000),
-                ...(novel ? movementBrief(chunks[i]) : {}),
                 ...(novel && activeReference ? {reference:activeReference} : {}),
             };
             const system = contract+'\n'+skillDoc;
@@ -1678,8 +1700,10 @@
         checkNormalizedEpisode,
         collectKnownPlaces,
         collectCharacterNotes,
+        recurringStudioCast,
         buildCrossBatchContext,
-        movementBrief,
+        // Older targeted-revision callers still spread this result. The original script is already present.
+        movementBrief: () => ({}),
         tightenEpisodeScript,
         adaptEpisodeScript,
     };

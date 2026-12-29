@@ -219,29 +219,13 @@ ${gptRule ? `${gptRule}\n${kind === 'character' ? singleGptOutput + Hmt : gpt3dO
     function isExcludedGenericExtra(name) {
         const s = String(name || '').normalize('NFKC').trim();
         if (!s) return true;
-        if (/^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|本人|自己|对方|众人|大家|某人|旁白|画外音)$/u.test(s)) return true;
-        if (/(?:[甲乙丙丁戊己庚辛]|[A-Za-z]|[0-9]+)$/u.test(s) && /(?:村民|路人|群众|围观|邻居|同学|同事|员工|食客|顾客|客人|学生|男生|女生|男人|女人|婆子|丫鬟|伙计|差役|侍卫|家丁|保镖|保安|服务员|店员|司机|记者|护士|医生|大妈|大爷|大叔|大婶|少年|少女|黑衣人|手下|打手|官差)/u.test(s)) {
-            return true;
-        }
-        if (/^(?:围观)?(?:村民|路人|群众|围观者|邻居|同学|同事|员工|食客|顾客|客人|服务员|店员|婆子|丫鬟|伙计|旁人|众人|背景村民|围观群众|工作人员|背景人物)(?:若干|们)?$/u.test(s)) {
-            return true;
-        }
+        if (/^(?:我|你|他|她|它|咱们|我们|你们|他们|她们|本人|自己|对方|旁白|画外音)$/u.test(s)) return true;
         return false;
     }
 
     function isGenericRoleAlias(name) {
-        const s = String(name || '').normalize('NFKC').replace(/[（(][^）)]*[）)]/gu, '').trim();
-        if (!s || s.length <= 1) return true;
-        return /^(?:老板|总裁|经理|主管|总监|主任|领导|上司|下属|老师|班主任|校长|医生|大夫|护士|保安|司机|服务员|店员|同事|同学|邻居|朋友|闺蜜|男友|女友|男朋友|女朋友|老公|老婆|丈夫|妻子|大叔|阿姨|叔叔|大爷|大妈|大婶|姐姐|哥哥|妹妹|弟弟|妈妈|爸爸|母亲|父亲|孩子|姑娘|丫头|小子|少年|少女|小姐|女士|先生|夫人|少爷|大小姐|师父|师兄|师姐|师弟|师妹|前辈|掌柜|东家|大人|公子|娘子|娘亲|爹爹)$/u.test(s);
-    }
-
-    function isExcludedEverydayProp(name, item) {
-        // 只在没有剧情用途与可读信息时按普通陈设处理，避免覆盖上游已确认的物品用途。
-        if (item && (String(item.role || '').trim() || item.storyEvidence ||
-            (Array.isArray(item.visibleText) && item.visibleText.some(v=>String(v || '').trim())))) return false;
-        const s = String(name || '').normalize('NFKC').replace(/[（(][^）)]*[）)]/gu, '').trim();
-        if (!s) return true;
-        return /^(?:手机|智能手机|钱包|手提包|酒瓶|杯子|水杯|茶杯|酒杯|菜品|饭菜|钥匙|银行卡|棉被|新棉被|燕麦片)$/u.test(s);
+        const label = String(name || '').normalize('NFKC').replace(/[（(][^）)]*[）)]/gu, '').trim();
+        return label.length <= 1 || isExcludedGenericExtra(label);
     }
 
     // cIt / lIt select whole, untrimmed sections in the source order.
@@ -577,7 +561,6 @@ ${gptRule ? `${gptRule}\n${kind === 'character' ? singleGptOutput + Hmt : gpt3dO
         buildAssetScopeContract,
         isExcludedGenericExtra,
         isGenericRoleAlias,
-        isExcludedEverydayProp,
         normalizeGenreMode,
         stripFrontmatter,
         selectNovelSections,

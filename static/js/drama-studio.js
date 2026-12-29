@@ -622,6 +622,7 @@ function confirmedImageQueue(episode){
     });
 }
 function missingReferences(episode = selectedEpisode()){
+    // 关键文字随实际绑定的道具逐段核对版本，不凭正文中的物件名另造挂图要求。
     return assetsNeeded(episode).filter(asset=>!asset.versions || episode.segments.some(segment=>{
         if(!segment.assets.includes(asset.id) || phoneOnlyAssetIds(segment).has(asset.id)) return false;
         if(chenyuTextFallback(segment,asset.id)) return false;
@@ -631,14 +632,14 @@ function missingReferences(episode = selectedEpisode()){
     }));
 }
 function assetsApproved(episode = selectedEpisode(), missing){
-    if(!scriptApproved(episode) || evidenceDiscoveryPending(episode) || episode.segments.some(segment=>segment.assetPlanPending) ||
+    if(!scriptApproved(episode) || episode.segments.some(segment=>segment.assetPlanPending) ||
         (missing ?? missingReferences(episode)).length) return false;
     return episode.assetsConfirmed ?? episode.segments.some(segment => segment.prompt || segment.outputs?.length || segment.task);
 }
 function segmentAssetsReady(episode,segment){
     const scope = {...episode,segments:[segment]};
     return scriptApproved(episode) && !segment.assetPlanPending && !missingSegmentSpeaker(segment) &&
-        !evidenceDiscoveryPending(scope) && !missingReferences(scope).length;
+        !missingReferences(scope).length;
 }
 function videoSegmentReady(episode,segment,episodeReady){
     return segment && (autoWorking || hasChenyuReferenceSelection(segment))
@@ -672,7 +673,6 @@ function checkEpisodeAssetBindings(episode){
     return multipleLooks;
 }
 function confirmEpisodeAssets(episode){
-    if(evidenceDiscoveryPending(episode)) throw new Error('请先准备本集的关键证据图。');
     if(episode.segments.some(segment=>segment.assetPlanPending)) throw new Error('请先完成本集逐段资产识别。');
     const missing = missingReferences(episode);
     if(missing.length) throw new Error('请为这些资产选择图片或填写文字描述：'+missing.map(asset=>asset.name).join('、'));
@@ -760,7 +760,7 @@ function refreshActions(){
     const canEditAsset = scriptOK && !busy;
     const canEditSegment = assetsOK && !busy;
     const imageQueue = scriptOK ? assetsToGenerate(episode) : [];
-    const assetPlanPending = evidenceDiscoveryPending(episode) || episode?.segments.some(segmentAssetRecognitionNeeded);
+    const assetPlanPending = episode?.segments.some(segmentAssetRecognitionNeeded);
     $('batchImages').disabled = !canEditAsset || !imageQueue.length && !assetPlanPending;
     set('batchImages',(assetPlanPending ? '继续逐段准备参考图' : imageQueue.some(item=>!pendingImage(item)) || !imageQueue.length ? '一键生成本集参考图' : '查看本集生图进度')+
         (imageQueue.length ? '（'+imageQueue.length+'）' : ''));
@@ -799,7 +799,7 @@ function refreshActions(){
     set('analyze',analyzeLabel);
     $('confirmPlan').disabled = busy || scriptDraft || !episodeComplete(episode) || scriptOK;
     set('confirmPlan',scriptOK ? '本集剧本已确认' : '确认本集剧本');
-    $('confirmAssets').disabled = !canEditAsset || evidenceDiscoveryPending(episode) || Boolean(missing.length) || assetsOK || assetDirty();
+    $('confirmAssets').disabled = !canEditAsset || Boolean(missing.length) || assetsOK || assetDirty();
     set('confirmAssets',assetsOK ? '本集资产已确认' : '确认本集资产');
     for(const id of ['assetName','assetDescription','assetEnglishName','assetVoice','assetAliases']){
         if($(id)) $(id).readOnly = busy;
@@ -2714,37 +2714,8 @@ function newAsset({kind,name,description,prompt,englishName,voice,characterName,
         ...(kind === 'character' && appearanceEvidence ? {appearanceEvidence:clean(appearanceEvidence,400)} : {}),
         ...(kind === 'prop' && propRole ? {propRole,propEvidence:clean(propEvidence,400)} : {})};
 }
-function storyEvidence(source){
-    const items = [];
-    const add = (name,kind,match,text)=>items.push({name,kind:'prop',propRole:'plot',propEvidence:match[0],
-        storyEvidence:{kind,text},from:match.index,to:match.index+match[0].length});
-    for(const match of source.matchAll(/名片(?:上|里)?(?:印着|写着|烫印着|刻着)[「“"《]?([^。！？；，、」”"》\r\n]{4,60})/gu)){
-        const context = source.slice(Math.max(0,match.index-75),match.index+match[0].length+75);
-        if(!/递|认出|身份|说这话的人|证据|交给|出示|看了|看到|拿起/u.test(context)) continue;
-        add(match[1]+'名片','card',match,[match[1]]);
-    }
-    for(const match of source.matchAll(/邮件[^。！？\r\n]*(?:[。！？][^\r\n]*){0,5}?(?:正文|邮件内容)(?:只有一行|写着|是)?[：:]\s*[“「"]([^”」"]{4,500})[”」"]/gu)){
-        add(/匿名|陌生|不明/u.test(match[0]) ? '匿名邮件界面' : '关键邮件界面','mail',match,[match[1]]);
-    }
-    for(const match of source.matchAll(/((?:监控|手机|电脑|电视|录像|视频)(?:屏幕|画面|界面)?)(?:上|里)?(?:显示|打出|写着)[：:]?\s*[“「"]([^”」"]{4,180})[”」"]/gu)){
-        add(match[1]+' · '+[...match[2]].slice(0,16).join(''),'screen',match,[match[2]]);
-    }
-    for(const match of source.matchAll(/(?:验收单(?:的)?签名栏|验收单(?:上|里)待签|(?:拿起|翻开|递出)验收单|验收单[^\r\n]{0,60}?(?:要签|没签|签名栏))/gu)){
-        add('验收单','form',match,['验收单','签名']);
-    }
-    for(const match of source.matchAll(/图纸[^\r\n]{0,80}?[“「"]([^”」"]{2,35})[”」"](?:四个字|几个字|字样)/gu)){
-        add(match[1]+'图纸','drawing',match,[match[1]]);
-    }
-    return items;
-}
 function evidenceKey(asset){
     return asset.storyEvidence ? JSON.stringify(asset.storyEvidence) : '';
-}
-function evidenceDiscoveryPending(episode){
-    if(!episode) return false;
-    const linked = new Set(episode.segments.flatMap(segment=>segment.assets));
-    const keys = new Set(project.assets.filter(asset=>linked.has(asset.id)).map(evidenceKey));
-    return storyEvidence(episode.segments.map(segment=>segment.source).join('\n\n')).some(asset=>!keys.has(evidenceKey(asset)));
 }
 function assetDefinition(asset){
     return [asset.name,asset.description || '',asset.englishName || '',asset.voice || '',asset.prompt || '',asset.voiceAudio?.url || '',
@@ -4934,7 +4905,7 @@ function saveComposedPrompt(input,composed){
     withSegment({...updated,prompt:composed.prompt,endState:composed.endState ?? composed.storyboard?.endState ?? '',
         cameraReviewPending,cameraHandoff:undefined,
         cameraReviewStatus:cameraReviewPending ? 'pending' : composed.cameraReviewStatus,
-        needsReview:Boolean(checks.length || cameraReviewPending || current.visualPlan?.missingLook),
+        needsReview:Boolean(checks.length || cameraReviewPending),
         storyboardData:board && checks.length ? {...board,checks} : board || null,promptStyle:project.style,promptPictures:pictures,promptBindingVersion:1,
         promptDialogueOverride:false,promptBasis:segmentBasis(updated),promptReferenceReview:referenceReviewKey(pictures),
         promptPhoneBasis:'',promptSpeechBasis:'',legacyPromptChanged:false},input.episode.id,true);
@@ -8551,7 +8522,7 @@ function restoreCompletedLookReview(){
 }
 function productionReviewSummary(episodes,questions=[]){
     const reviewCount = episodes.reduce((sum,ep)=>sum+ep.segments.filter(seg=>seg.needsReview ||
-        seg.storyboardData?.checks?.length || seg.visualPlan?.missingLook ||
+        seg.storyboardData?.checks?.length ||
         ['retained','missing','unplanned','pending'].includes(seg.cameraReviewStatus)).length,0);
     const paceCount = episodes.filter(ep=>ep.paceStatus === 'interrupted' || ep.paceStatus === 'retained').length;
     // Project notes are historical and may cover other episodes. Never count them as failed tasks.

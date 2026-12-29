@@ -15,11 +15,25 @@ engine.skillLoader=async file=>read('drama-skills/'+file);
 const room=(id,name,timeOfDay='')=>({id,name,kind:'scene',timeOfDay});
 const spans=segments=>Array.from(segments,s=>[s.startLine,s.endLine]);
 
+// 旧项目未提供 boundaryBefore 时，场头先还原小段，逐拍绑定后再检查最终段界。
+function groupedSceneSpans(lines,proposal,assets) {
+    const {plan}=engine;
+    const proposals=plan.fitStudioProposals(lines,[proposal],15,assets);
+    const beats=proposals.map(p=>{
+        const slice=lines.slice(p.startLine-1,p.endLine);
+        const source=slice.map(l=>l.text).join('\n');
+        const bound=plan.bindSegmentAssets(p,[],assets,source,slice[0].headingInfo);
+        return {lines:slice,boundary:p.boundary,ritual:p.ritual,duration:p.duration,assetIds:bound.assets};
+    });
+    return Array.from(plan.planStudioBeatGroups(beats,assets),({start,end})=>
+        [proposals[start].startLine,proposals[end-1].endLine]);
+}
+
 test('同一场景编号不掩盖相对时间跳跃，省略时段、同义时段和开场日期仍可连续',()=>{
     const {script,plan}=engine;
     const cut=(a,b)=>{
         const lines=script.parseScriptLines('1-1、走廊 '+a+' 内\n△脚步声靠近。\n1-2、走廊 '+b+' 内\n△灯亮了。');
-        return spans(plan.fitStudioProposals(lines,[{startLine:1,endLine:4,assetIds:['A01']}],15,[room('r','走廊')]));
+        return groupedSceneSpans(lines,{startLine:1,endLine:4,assetIds:['A01']},[room('r','走廊')]);
     };
     for (const [a,b] of [['清晨','两年后清晨'],['日','当夜'],['清晨','三个月后清晨'],['日','三年后夜'],
         ['清晨','两年后 清晨'],['日','当晚'],['午后','10分钟后'],['日','雨天'],['清晨','翌日早晨']])
@@ -102,23 +116,24 @@ test('越过硬场界的单次提案在计时前纠正，保留正文、场别�
     assert.deepEqual(Array.from(segments,s=>[s.start,s.end,s.boundaryAfter]),[['等车','','scene'],['','关门','time']]);
 });
 
-test('同一提案两处同时间短场可连续，独立时长、第三场、跳时与仪式例外分别判断',()=>{
-    const {plan,script}=engine;
+test('已绑定的连续场可跨地点合至 15 秒，超时与跳时断开，仪式保留独立节奏',()=>{
+    const {script}=engine;
     const assets=[room('a','办公室（日）'),room('b','食堂（日）'),room('c','球场（日）')];
-    const fit=(body,ids=['A01','A02'],extra={})=>{
+    const cut=(body,ids=['A01','A02'],extra={})=>{
         const lines=script.parseScriptLines(body);
-        return plan.fitStudioProposals(lines,[{startLine:1,endLine:lines.length,assetIds:ids,...extra}],15,assets);
+        return groupedSceneSpans(lines,{startLine:1,endLine:lines.length,assetIds:ids,...extra},assets);
     };
     const short='1-1、办公室 日 内\n△停顿7秒。\n1-2、食堂 日 内\n△定格7秒。';
-    assert.deepEqual(spans(fit(short)),[[1,4]]);
-    assert.deepEqual(spans(fit(short.replace('停顿7','停顿8'))),[[1,2],[3,4]]);
-    assert.deepEqual(spans(fit(short.replace('停顿7','停顿8').replace('食堂','办公室'),['A01'])),[[1,4]]);
-    assert.deepEqual(spans(fit(short.replace('食堂 日','食堂 次日'))),[[1,2],[3,4]]);
-    assert.deepEqual(spans(fit(short.replaceAll('7秒','2秒')+'\n1-3、球场 日 外\n△拉起球网，定格5秒。',['A01','A02','A03'])),[[1,4],[5,6]]);
+    assert.deepEqual(cut(short),[[1,4]]);
+    assert.deepEqual(cut(short.replace('停顿7','停顿8')),[[1,4]]);
+    assert.deepEqual(cut(short.replace('停顿7','停顿9')),[[1,2],[3,4]]);
+    assert.deepEqual(cut(short.replace('停顿7','停顿8').replace('食堂','办公室'),['A01']),[[1,4]]);
+    assert.deepEqual(cut(short.replace('食堂 日','食堂 次日')),[[1,2],[3,4]]);
+    assert.deepEqual(cut(short.replaceAll('7秒','2秒')+'\n1-3、球场 日 外\n△拉起球网，定格5秒。',['A01','A02','A03']),[[1,6]]);
     const ceremony=short.replaceAll('7秒','3秒').replace('食堂 日','食堂 夜');
-    assert.deepEqual(spans(fit(ceremony,undefined,{ritual:true,duration:8})),[[1,4]]);
+    assert.deepEqual(cut(ceremony,undefined,{ritual:true,duration:8}),[[1,4]]);
     const inline='1-1、办公室 日 内\n△她抬头。\n△（闪切）食堂里两人举杯。\n△镜头切回她手中的照片。';
-    assert.deepEqual(spans(fit(inline)),[[1,4]]);
+    assert.deepEqual(cut(inline),[[1,4]]);
 });
 
 async function run(outputs,source,draft) {

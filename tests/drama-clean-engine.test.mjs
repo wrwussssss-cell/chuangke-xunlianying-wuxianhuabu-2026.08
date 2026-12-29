@@ -113,9 +113,8 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
                     name: '写字楼十七层·办公区（深夜）',
                     timeOfDay: '深夜',
                     lighting: '单盏冷白格栅灯与显示器冷蓝光',
-                    inventory: ['十七只结咖啡渍纸杯', '凝油麻辣烫塑料碗', '纸质验收单'],
                     visibleText: ['3:48', '最终方案_v17_FINAL_真正最终版_再改是狗。'],
-                    description: '深夜开放办公区，仅一盏顶灯亮着',
+                    description: '深夜开放办公区，仅一盏顶灯亮着，桌上有十七只结咖啡渍纸杯、凝油麻辣烫塑料碗、纸质验收单。',
                 }],
                 props: [],
                 warnings: [],
@@ -125,7 +124,7 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
     project.bible = bibleRes.bible;
     project.assets = bibleRes.assets;
     assert.equal(project.bible.characters.length, 2);
-    assert.equal(project.bible.scenes[0].inventory.length, 3);
+    assert.match(project.bible.scenes[0].description,/十七只结咖啡渍纸杯、凝油麻辣烫塑料碗、纸质验收单/u);
 
     // 3. 03-拆段与资产绑定（带入项目总表）
     const planned = await engine.plan.planEpisodeAndAssets({
@@ -433,9 +432,8 @@ test('02 与 04A/B/C 定稿联动：多形态 stageLook/spatialAnchors 透传至
                     timeOfDay: '夜',
                     lighting: '暖黄吊灯',
                     spatialAnchors: '北侧红木大门为唯一入口，南侧落地窗，中央深棕皮沙发',
-                    inventory: ['深棕皮沙发', '红木茶几'],
                     visibleText: [],
-                    description: '老宅客厅夜戏',
+                    description: '老宅客厅夜戏，深棕皮沙发靠近红木茶几。',
                 }],
                 props: [{ name: '匿名纸条', role: '核心线索', visibleText: ['今晚十点'], description: '横格手写纸条' }],
                 warnings: [],

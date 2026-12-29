@@ -1,6 +1,6 @@
 // 提交前先跑 node --test tests/drama-template-freeze.test.mjs
 // AIFISHER_309_DIR 可指向明文目录做额外的逐字节复核。没有原档的机器使用同一组冻结摘要。
-// 第 2 步清理完后把 STRICT_FIELDS 改为 true。提前试验可用 DRAMA_FREEZE_STRICT=1。
+// 第 4 项默认拦截。第 3 步的待核项按入口和字段逐项列示。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +8,6 @@ import path from 'node:path';
 import { sandbox, assetRoutes, stages, capture } from './drama-system-capture.mjs';
 import { createHash } from 'node:crypto';
 
-const STRICT_FIELDS = false;
 const root = path.resolve(import.meta.dirname, '../static');
 const pack = path.join(root, 'drama-skills');
 const js = path.join(root, 'js');
@@ -282,8 +281,7 @@ test('3 / 3.0.9 实际首包、章节分配与旧规则隔离', async t => {
     report(t, issues);
 });
 
-// 方案列明的 7 个字段检查到任意层级。其余键以 12-26 留档的外壳 (b7a15b7)
-// 和 3.0.9 整理规则作差异筛查。差集是待核项，不凭旧画布代码断言模板禁止。
+// 3.0.9 xj、SCe 的输入及已冻结的原文契约。重新识别是 F-07 保留入口。
 const fields = ['inventory', 'assetLinks', 'evidence', 'sceneUse', 'movementEvidence', 'missingLook', 'voiceChoices'];
 const forbidden = new RegExp('\\b(?:' + fields.join('|') + ')\\b', 'g');
 const userKeys = {
@@ -291,10 +289,11 @@ const userKeys = {
     改编: 'title episode previousScript reference',
     整理: 'title episode places previousScript',
     精修: 'title episode previousScript',
-    提取: 'title videoRatio episode characterNotes otherEpisodes existingAssets missingSceneSegments',
+    提取: 'title videoRatio episode requiredCast characterNotes otherEpisodes existingAssets segments missingSceneSegments',
     正式拆段: 'title lines estimate shotList assets',
-    绑定: 'operation episodeId episodeTitle episodeScript segments assets',
-    重新识别: 'episodeTitle style projectBible existingAssets otherEpisodes segments',
+    绑定: 'operation episodeId episodeScript segments assets',
+    重新识别: 'episodeTitle style existingAssets otherEpisodes segments missingSceneSegments',
+    镜头规划: '',
     视频编排: 'sourceScript ratio assets episodes segments reservedIds requestedSegmentIds requiredDialogue requiredSoundLines neighbours scenePhotoLayouts holdFinalFrame',
     生图词: 'title ratio target others episodes characterNotes',
 };
@@ -306,11 +305,26 @@ const contractKeys = new Set((
     'scenes place time side cast lines type speaker'
 ).split(' '));
 
+const originalKeys = {
+    SCRIPT_NORMALIZE_CONTRACT: ['source'],
+    SEGMENTS_CONTRACT: ['boundaryBefore'],
+    BIND_SEGMENT_ASSETS: ['presence','presentCharacterIds','departedCharacterIds','presentPropIds','removedPropIds'],
+    VIDEO_STORYBOARD_RUNTIME: ['voiceOnlyCharacterIds'],
+    CAMERA_PLAN: ['visible','event','sound'],
+    CAMERA_REVIEW: ['edits','shot'],
+    REBOARD_CONTRACT: ['line'],
+};
+const pendingStage3 = {
+    视频编排: ['performance','pictureAssetIds','direction'],
+    镜头规划: ['segments','episodeScript'],
+};
+
 test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
     const hits = new Map();
-    function flag(key, where) {
-        if (!hits.has(key)) hits.set(key, new Set());
-        hits.get(key).add(where);
+    const pending = new Map();
+    function flag(key, where, target = hits) {
+        if (!target.has(key)) target.set(key, new Set());
+        target.get(key).add(where);
     }
     for (const { name, system, user } of calls) {
         for (const field of system.match(forbidden) || []) flag(field, name + '.system');
@@ -326,7 +340,17 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
         const stage = name.startsWith('改编') ? '改编' : name.endsWith('提取') ? '提取' : Object.hasOwn(userKeys, name) ? name : '生图词';
         const allowed = userKeys[stage].split(' ');
         for (const key of Object.keys(payload)) {
-            if (!allowed.includes(key) && !fields.includes(key)) flag('user 顶层待核 ' + key, name);
+            if (!allowed.includes(key) && !fields.includes(key))
+                flag('user 顶层 ' + key, name, pendingStage3[stage]?.includes(key) ? pending : hits);
+        }
+        if (stage === '提取') assert.ok(Array.isArray(payload.requiredCast), name + ' 缺少原版人物线索');
+        if (stage === '绑定' || stage === '正式拆段') {
+            const rows = stage === '绑定' ? payload.segments : payload.lines;
+            const keys = stage === '绑定' ? 'id title sourceText requiredCharacterIds candidateAssetIds' : 'line kind seconds text';
+            assert.deepEqual(Object.keys(payload).sort(), allowed.filter(k=>k !== 'shotList').sort(), name);
+            assert.ok(rows.length && payload.assets.length, name + ' 缺少核对样本');
+            for (const row of rows) assert.deepEqual(Object.keys(row).sort(), keys.split(' ').sort(), name);
+            for (const asset of payload.assets) assert.deepEqual(Object.keys(asset).sort(), ['description','id','kind','name'], name);
         }
     }
     const rules = sandbox().engine.skills.RUNTIME_RULES;
@@ -334,7 +358,7 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
         const value = typeof rule === 'string' ? rule : JSON.stringify(rule);
         for (const field of value.match(forbidden) || []) flag(field, name);
         for (const [, key] of value.matchAll(/"([a-zA-Z_]\w*)"\s*:/g)) {
-            if (!contractKeys.has(key) && !fields.includes(key)) flag('契约键待核 ' + name, key);
+            if (!contractKeys.has(key) && !originalKeys[name]?.includes(key) && !fields.includes(key)) flag('契约键待核 ' + name, key);
         }
     }
     // 补查首包可能未触发的条件分支、对象简写和拼接契约。普通局部变量 evidence 不算请求键。
@@ -345,22 +369,34 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
             for (const match of line.matchAll(forbidden)) {
                 const key = match[0];
                 const before = line.slice(0, match.index), after = line.slice(match.index + key.length);
+                if (file === 'engine-video-prompt.js' && key === 'movementEvidence' &&
+                    /^\s*isScript && 'sourceScript .*。movementEvidence 如有摘录，/.test(line)) {
+                    flag(key, where, pending);
+                    continue;
+                }
+                // 定向改写保留的旧 blocking 动作定位记录。若进入模型请求，前面的递归核对仍会拦截。
+                if (file === 'drama-studio.js' && key === 'evidence' &&
+                    /(?:route\.push\(\{scene,evidence,action,from\}\)|return route\.sort\(.*\{scene,evidence,action\})/.test(line)) continue;
+                const access = /(?:\.|\[\s*['"])$/.test(before) &&
+                    /^engine-(?:bible|plan|asset-prompt|skills|script|cast-continuity)\.js$/.test(file);
                 const property = /(?:^|[{,])\s*["']?$/.test(before) && /^["']?\s*:/.test(after);
-                const shorthand = /{\s*$/.test(before) && /^\s*[,}]/.test(after) && !/=>/.test(after);
+                const shorthand = /(?:^|[{,])\s*$/.test(before) && /^\s*[,}]/.test(after) &&
+                    (before.trim()==='' || before.lastIndexOf('{')>before.lastIndexOf('('));
                 const contract = /['"].*[\u4e00-\u9fff].*[\s。；，]$/.test(before);
-                if (file === 'engine-skills.js' || property || shorthand || contract || key === 'inventory') flag(key, where);
+                if (file === 'engine-skills.js' || access || property || shorthand || contract || key !== 'evidence') flag(key, where);
             }
             // 只查代码中的枚举及物件特判，不能误伤模板示例、画外声或通用屏幕文字保真。
-            if (/(?:手机|钱包|棉被|燕麦片|银行卡)(?:\||['"]\s*[,\]])/.test(line) && !/屏幕|听筒/.test(line))
+            if (/(?:手机|钱包|棉被|燕麦片|银行卡)(?:\||['"]|\)\??\$?\/|\$?\/[giu]*\.test)/.test(line) && !/屏幕|听筒/.test(line))
                 flag('普通物件名单', where);
-            if (/(?:村民|群众|服务员|医生|保安|老板|总裁)(?:\||['"]\s*,)/.test(line) && !/\.dialogueText\.match\(/.test(line))
+            if (/(?:村民|群众|服务员|医生|保安|老板|总裁)(?:\||['"]|\)\??\$?\/|\$?\/[giu]*\.test)/.test(line) && !/\.dialogueText\.match\(/.test(line))
                 flag('群众或职务名单', where);
-            if (/matchAll\(|new RegExp\(|\/[^/]*(?:名片|邮件|验收单)[^/]*\/[giu]*\.test\(/.test(line)) {
+            if (/matchAll\(|new RegExp\(|['"](?:名片|邮件|验收单)['"]|\/[^/]*(?:名片|邮件|验收单)[^/]*\/[giu]*\.test\(/.test(line)) {
                 for (const item of line.match(/名片|邮件|验收单/g) || []) flag(item + '特判', where);
             }
         });
     }
-    const strict = STRICT_FIELDS || process.env.DRAMA_FREEZE_STRICT === '1';
-    t.diagnostic((strict ? '强拦截' : '仅警告') + '，共 ' + hits.size + ' 组');
-    report(t, Array.from(hits, ([key, locations]) => key + ' → ' + [...locations].join('、')), !strict);
+    const list = map => Array.from(map, ([key, locations]) => key + ' → ' + [...locations].join('、'));
+    t.diagnostic('第 2 步强拦截，7 个字段 / 5 组旧名单及特判，偏差 ' + hits.size + ' 组。第 3 步待核 ' + pending.size + ' 组');
+    report(t, list(pending), true);
+    report(t, list(hits));
 });

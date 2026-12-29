@@ -174,7 +174,8 @@ test('小说按先后核对移动者和停留者，误把进门改成门前只�
     const out=await script.adaptEpisodeScript(ctx);
     assert.equal(req.length,2);
     assert.equal(out.script,good);
-    assert.match(payload(req[0]).movementEvidence[0],/跑进候车室/);
+    assert.equal(payload(req[0]).episode.text,ctx.outlineEntry.source);
+    assert.ok(!Object.hasOwn(payload(req[0]),'movementEvidence'));
     assert.match(req[1],/进出动作/);
     let calls=0;
     const unsure=await script.adaptEpisodeScript({...ctx,llm:async()=>{calls++;return {script:bad};}});
@@ -191,7 +192,8 @@ test('精修不覆盖正确的出场动作，口头计划与否定句不作已�
     const req=[];
     const result=await script.tightenEpisodeScript({episode,project:{episodes:[episode]},script:good,novelText,
         llm:async(_,user)=>{req.push(user);return {script:bad};}});
-    assert.equal(payload(req[0]).movementEvidence.length,1);
+    assert.equal(payload(req[0]).episode.novelText,novelText);
+    assert.ok(!Object.hasOwn(payload(req[0]),'movementEvidence'));
     assert.equal(req.length,2);
     assert.match(req[1],/走出仓库/);
     assert.equal(result.paced,false);
@@ -201,18 +203,18 @@ test('精修不覆盖正确的出场动作，口头计划与否定句不作已�
 test('地名在动作前可作起点，假设和否定不触发复核，后句实行动作仍保留',async()=>{
     const {script}=runtime().engine;
     const episode={id:'e',title:'归来'};
-    for (const [source,action,count] of [
-        ['小安走出仓库。','小安从仓库里走了出来。',1],
-        ['小安跑进候车室。','小安从候车室门口跑进去，坐在长椅上。',1],
-        ['如果小安走进仓库，就会触发警报。他没有擅自跑进车间。','小安站在仓库门前，望向车间门口。',0],
-        ['假如小安走进仓库，就会触发警报。他转身跑进候车室。','小安停在仓库门前，转身跑进候车室。',1],
+    for (const [source,action] of [
+        ['小安走出仓库。','小安从仓库里走了出来。'],
+        ['小安跑进候车室。','小安从候车室门口跑进去，坐在长椅上。'],
+        ['如果小安走进仓库，就会触发警报。他没有擅自跑进车间。','小安站在仓库门前，望向车间门口。'],
+        ['假如小安走进仓库，就会触发警报。他转身跑进候车室。','小安停在仓库门前，转身跑进候车室。'],
     ]) {
         const requests=[];
         const out=await script.adaptEpisodeScript({kind:'小说',episode,project:{episodes:[episode]},outlineEntry:{source},
             llm:async(_,user)=>{requests.push(user);return {script:'1-1、街道 夜 外\n\n人物：小安\n\n△'+action};}});
         assert.equal(requests.length,1,action);
-        assert.equal(payload(requests[0]).movementEvidence?.length || 0,count);
-        assert.deepEqual(payload(requests[0]).movementEvidence || [],Array.from(script.movementBrief(source).movementEvidence || []));
+        assert.equal(payload(requests[0]).episode.text,source);
+        assert.ok(!Object.hasOwn(payload(requests[0]),'movementEvidence'));
         assert.equal(out.questions.length,0);
     }
 });
@@ -268,7 +270,7 @@ test('从某处走出、带副词和先后词的移动按本人核对，另一�
         assert.ok(result.script.endsWith(good));
         assert.equal(result.questions.length,0);
     }
-    assert.equal(script.movementBrief('『林初走进排练厅。』她并没有从化妆间里走出来。').movementEvidence,undefined);
+    assert.deepEqual(Object.keys(script.movementBrief('林初走进排练厅。')),[]);
 });
 
 test('精修允许合并同一轮，保护单句动机、答复、场次空间和声音归属',async()=>{

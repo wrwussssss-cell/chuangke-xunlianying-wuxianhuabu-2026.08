@@ -362,19 +362,26 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
         project: { style: '真人写实', genreMode: 'drama', assets: [aYf, aCx, aMg, aZl, aBj] },
         uid: () => 'id_' + Math.random().toString(36).slice(2, 8),
         newAsset: (s) => ({ id: 'a_' + Math.random().toString(36).slice(2, 8), versions: [], ...s }),
-        llm: async () => ({
-            synopsis: '面馆试探与走廊嘱托',
-            segments: [
-                // Deliberately misbind scene to A05 (饭店包间) — heading-scene binding must correct it to 老面馆（夜）!
-                { title: '面馆自称女友', startLine: 1, endLine: 5, duration: 13, assetIds: ['A01', 'A02', 'A05'] },
-                // Deliberately omit sceneId — heading-scene binding must attach 学校教学楼走廊（日）!
-                { title: '走廊嘱托', startLine: 6, endLine: 8, duration: 10, assetIds: ['A01'] },
-            ],
-        }),
+        llm: async (_,input) => {
+            const data=JSON.parse(input.slice(input.indexOf('{')));
+            if (data.lines) return {
+                synopsis:'面馆试探与走廊嘱托',
+                segments:[
+                    {title:'面馆自称女友',startLine:1,endLine:5,duration:13,assetIds:['A01','A02','A05']},
+                    {title:'走廊嘱托',startLine:6,endLine:8,duration:10,boundary:'break',assetIds:['A01']},
+                ],
+            };
+            assert.equal(data.operation,'bind-segment-assets');
+            assert.equal(data.segments.length,2);
+            return {bindings:[
+                {segmentId:data.segments[0].id,primarySceneId:'a_mg',sceneIds:[],characterIds:['a_yf','a_cx'],propIds:[]},
+                {segmentId:data.segments[1].id,primarySceneId:'a_zl',sceneIds:[],characterIds:['a_yf'],propIds:[]},
+            ]};
+        },
     });
     assert.equal(planned.segments.length, 2);
-    assert.equal(planned.segments[0].sceneId, 'a_mg', 'Heading 2-1 老面馆 must override wrong 饭店包间 binding');
-    assert.equal(planned.segments[1].sceneId, 'a_zl', 'Heading 2-2 走廊 must prevent empty scene');
+    assert.equal(planned.segments[0].sceneId,'a_mg');
+    assert.equal(planned.segments[1].sceneId,'a_zl');
     assert.equal(planned.segments[0].dialogue[0].voiceover, false);
     assert.equal(planned.segments[0].dialogue[1].voiceover, true);
 
@@ -400,7 +407,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     assert.match(backfillCompiled.prompt, /Chen Xi是陈夕/, 'On-screen 陈夕 missing from initial refs must auto-backfill from projectAssets');
     assert.ok(Array.from(backfillCompiled.syncedAssetIds || []).includes('a_cx'));
 
-    // 5) Normalize headings, then resolve a missing scene only after binding actual segments.
+    // 5) A missing scene remains a question until an asset actually exists.
     const normScript = eng.script.normalizeEpisodeHeadingNumbers('1-1、老面馆 夜 内\n人物：颜枫\n△吃面。\n1-2、颜枫家客厅 夜 内\n△开门。', 3);
     assert.match(normScript, /^3-1、老面馆 夜 内/mu);
     assert.match(normScript, /^3-2、颜枫家客厅 夜 内/mu);
@@ -413,7 +420,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
         const newAsset=s=>({...s,id:'x_'+s.name,versions:[]});
         const sent=[];
         const initial=await eng.bible.buildOrMergeProjectBible({project,episode,newAsset,
-            llm:async()=>{sent.push('assets');return {characters:[],scenes:[],props:[]};}});
+            llm:async()=>{sent.push('assets');return {assets:[]};}});
         assert.deepEqual(sent,['assets']);
         assert.deepEqual(Array.from(initial.bible.scenes,s=>s.name),[old.name]);
         const result=await eng.plan.planEpisodeAndAssets({project:{...project,...initial},episode,newAsset,uid:()=>'current',
@@ -421,21 +428,21 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
                 const data=JSON.parse(input.slice(input.indexOf('{')));
                 sent.push(data.operation || 'segments');
                 if (!data.operation) return {segments:[{startLine:1,endLine:3,assetIds:[]}]};
-                if (data.operation==='bind-segment-assets') return {bindings:[{
-                    segmentId:'current',primarySceneId:null,sceneMode:'missing'}]};
-                return {segments:scene ? [{segmentId:'current',scene}] : []};
+                assert.equal(data.operation,'bind-segment-assets');
+                return {bindings:[{segmentId:'current',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[],
+                    ...(scene && {missingAssets:[scene]})}],questions:['缺少主场景。']};
             }});
-        assert.deepEqual(sent,['assets','segments','bind-segment-assets','supplement-visual-bindings']);
+        assert.deepEqual(sent,['assets','segments','bind-segment-assets']);
         assert.equal(result.assets.find(a=>a.id===old.id).adopted,'still');
         return result;
     }
-    const noodleScene={name:'老面馆（夜）',description:'老式面馆',evidence:'吃面。'};
-    const restoredRoom=await sceneAfterBinding(2,'2-1、老面馆 夜 内\n人物：颜枫、陈夕\n△吃面。',noodleScene);
-    assert.ok(restoredRoom.bible.scenes.some(s=>s.name===noodleScene.name));
-    assert.equal(restoredRoom.segments[0].sceneId,'x_'+noodleScene.name);
-    assert.deepEqual(Array.from(restoredRoom.segments[0].assets),['x_'+noodleScene.name]);
+    const noodleScene={kind:'scene',name:'老面馆（夜）'};
+    const pendingRoom=await sceneAfterBinding(2,'2-1、老面馆 夜 内\n人物：颜枫、陈夕\n△吃面。',noodleScene);
+    assert.ok(!pendingRoom.bible.scenes.some(s=>s.name===noodleScene.name));
+    assert.equal(pendingRoom.segments[0].missingAssets[0].name,noodleScene.name);
+    assert.deepEqual(Array.from(pendingRoom.segments[0].assets),[]);
 
-    // 6) Runtime extra exclusion (AIFISHER Ibe): bare generic extras & numbered extras must NEVER be registered!
+    // 6) Keep every explicitly extracted role regardless of occupation or numbering.
     const bExtra = eng.bible.mergeBibleIncremental(null, {
         characters: [
             { name: '柳翠娘', gender: '女', description: '右半边脸暗红胎记' },
@@ -447,13 +454,13 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
             { name: '围观群众', gender: '无', description: '人群' },
         ],
     }, '第1集');
-    assert.deepEqual(Array.from(bExtra.characters, c => c.name), ['柳翠娘']);
+    assert.deepEqual(Array.from(bExtra.characters, c => c.name), ['柳翠娘','同事','路人','村民甲','村民乙','婆子甲','围观群众']);
     assert.equal(eng.skills.isExcludedGenericExtra('张叔'), false);
     assert.equal(eng.skills.isExcludedGenericExtra('男保安'), false);
 
-    // 7) A missing reply and evidence from a different episode both leave a visible gap.
+    // 7) A question alone or an explicit missing asset both leave a visible gap.
     const homeScript='3-2、颜枫家客厅 夜 内\n人物：颜枫、陈夕\n△颜枫推开门打开顶灯，客厅沙发上搭着外套，阳台立着一盆高大的仙人掌。';
-    for (const reply of [null,{name:'颜枫家客厅（夜）',description:'客厅里有沙发。',evidence:noodleScene.evidence}]) {
+    for (const reply of [null,{kind:'scene',name:'颜枫家客厅（夜）'}]) {
         const unresolved=await sceneAfterBinding(3,homeScript,reply);
         assert.deepEqual(Array.from(unresolved.assets.filter(a=>a.kind==='scene'),a=>a.id),['old']);
         assert.deepEqual(Array.from(unresolved.bible.scenes,s=>s.name),['饭店包间（夜）']);
@@ -468,7 +475,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
         '一盆仙人掌，产品展示图，浅灰纯色背景'
     );
 
-    // 9) Q-05 everyday prop ban: 手机/新棉被/燕麦片 blocked while 仙人掌/铁锤/休书 kept
+    // 9) All explicitly extracted items survive the local merge.
     const bProps = eng.bible.mergeBibleIncremental(null, {
         props: [
             { name: '仙人掌', description: '高大仙人掌' },
@@ -477,7 +484,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
             { name: '燕麦片', description: '袋装燕麦片' },
         ],
     }, '第3集');
-    assert.deepEqual(Array.from(bProps.props, p => p.name), ['仙人掌']);
+    assert.deepEqual(Array.from(bProps.props, p => p.name), ['仙人掌','手机','新棉被','燕麦片']);
 
     // 10) Q-07 blocking on-screen character backfill + Q-08 phone caller resolution & off-screen sound-source Subject
     const phoneParsed = eng.script.parseScriptLines(
@@ -859,7 +866,7 @@ test('3.0.9 辅助读取器与既有精修、上下文、绑定、重识别和�
                 bindings: [{
                     segmentId: parsedUser.segments[0].id,
                     primarySceneId: 'a_mg',
-                    sceneIds: ['a_mg'],
+                    sceneIds: [],
                     characterIds: ['a_yf', 'a_cx'],
                     propIds: ['a_card'],
                 }],
@@ -1130,9 +1137,11 @@ test('场景提取共用原文语境，普通物件按独立剧情用途及可�
     const eng=createEngineSandbox(),r=eng.skills.RUNTIME_RULES;
     assert.ok(r.ASSETS_EXTRACT_CONTRACT.includes(r.SCENE_WRITING));
     assert.match(r.ASSETS_EXTRACT_CONTRACT.replace(r.SCENE_WRITING,r.GPT_3D_CY.scene), /以随附 gpt-3d-drama-assets 场景规则为准/);
-    assert.equal(eng.skills.isExcludedEverydayProp('钱包'),true);
-    assert.equal(eng.skills.isExcludedEverydayProp('钱包',{role:'归还失主的关键证据'}),false);
-    assert.equal(eng.skills.isExcludedEverydayProp('手机',{visibleText:['清单']}),false);
+    const assets=[{kind:'prop',name:'钱包',description:'皮质钱包'},{kind:'prop',name:'手机',description:'屏幕写着“清单”'},
+        {kind:'character',name:'保安'},{kind:'character',name:'群众'}];
+    const book=eng.bible.mergeBibleIncremental(null,{assets});
+    assert.deepEqual(Array.from(book.props,a=>a.name),['钱包','手机']);
+    assert.deepEqual(Array.from(book.characters,a=>a.name),['保安','群众']);
 });
 
 test('KI 原档和单件物品保留第 3、4 节，正式拆段与整集提取按 cEt 过滤', async () => {

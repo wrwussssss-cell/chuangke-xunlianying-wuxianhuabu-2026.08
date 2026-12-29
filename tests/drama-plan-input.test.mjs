@@ -15,6 +15,7 @@ async function run(scriptText, genreMode='drama') {
     let request, contract, id = 0;
     const result = await engine.plan.planEpisodeAndAssets({
         episode:{title:'试演'}, project:{genreMode,assets:[]}, scriptText, uid:()=>String(++id),
+        enableTwoStepBinding:false,
         llm:async(system, user)=>{
             contract = system;
             request = JSON.parse(user.slice(user.indexOf('{')));
@@ -73,8 +74,9 @@ test('短对白维持原行，消息画外音逐句分行，长消息承接正�
 test('分镜表不重编行号，扩展时长的对白不走15秒预切',async()=>{
     const shots = [1,2,3].map(i=>'镜头'+i+' | 特写，推近，3 秒。音效：风声。');
     const shot = await run(shots.join('\n'));
-    assert.equal(shot.request.shotList,true);
+    assert.equal(Object.hasOwn(shot.request,'shotList'),false);
     assert.equal(shot.request.lines.length,3);
+    assert.deepEqual(shot.request.lines.map(l=>l.text),shots);
     const long = '甲：'+ '快'.repeat(50)+'。'+'跑'.repeat(50)+'！';
     assert.equal((await run(long,'drama-30s')).request.lines.length,1);
 });
@@ -91,39 +93,49 @@ async function bind(scriptText, first, second) {
     const result=await engine.plan.planEpisodeAndAssets({
         project:{assets:cast}, episode:{id:'e'}, scriptText, uid:()=>'s',
         llm:async(_,text)=>{
-            if (!text.startsWith('{')) return {segments:[{startLine:1,endLine:scriptText.split('\n').length,
-                assetIds:[...first,'rink']}]};
+            if (!text.startsWith('{')) {
+                const {lines,assets}=JSON.parse(text.slice(text.indexOf('{')));
+                const code=id=>assets.find(a=>a.name===cast.find(c=>c.id===id).name).id;
+                return {segments:[{startLine:1,endLine:lines.length,boundaryBefore:'neutral',
+                    assetIds:[...first,'rink'].map(code)}]};
+            }
             request = JSON.parse(text).segments[0];
-            return {bindings:[{segmentId:'s',primarySceneId:'rink',characterIds:second}]};
+            return {bindings:[{segmentId:request.id,primarySceneId:'rink',sceneIds:[],characterIds:second,propIds:[]}]};
         },
     });
     return {request,segment:JSON.parse(JSON.stringify(result.segments[0]))};
 }
 
-test('角色姓名和短别名嵌套不另挂基础造型，漏绑与重复回包均沿用正确阶段',async()=>{
+test('必需发声人由原句确定，不能把未核实的造型强制带入绑定',async()=>{
     for (const selected of [['base','race','friend'],['friend']]) {
         const {request,segment}=await bind('△苏明远扶着栏杆起身。\n苏明远内心声：坚持住。\n苏明远：我还行。',['race'],selected);
         assert.deepEqual(request.candidateAssetIds,['race','rink']);
-        assert.deepEqual(request.requiredCharacterIds,['race']);
-        assert.deepEqual(segment.assets,['race','friend','rink']);
+        assert.deepEqual(request.requiredCharacterIds,['base']);
+        assert.deepEqual(segment.assets,['rink','base',...selected.filter(id=>id!=='base')]);
+        assert.deepEqual(segment.dialogue.map(d=>d.speaker),['苏明远','苏明远']);
         assert.deepEqual(segment.dialogue.map(d=>d.mode),['inner','spoken']);
+        if (!selected.includes('base')) assert.equal(segment.dialogue[1].characterId,'base');
     }
     const alias=await bind('△苏明远准备上冰。\n苏教练：开始。',['race'],['race']);
-    assert.deepEqual(alias.request.requiredCharacterIds,['race']);
-    assert.deepEqual(alias.segment.assets,['race','rink']);
-    const explicit=await bind('△苏明远（比赛）冲线。\n苏明远：赢了！',[],['race']);
-    assert.deepEqual(explicit.request.requiredCharacterIds,['race']);
+    assert.deepEqual(alias.request.requiredCharacterIds,[]);
+    assert.deepEqual(alias.segment.assets,['rink','race']);
+    assert.equal(alias.segment.dialogue[0].characterId,'race');
+    const explicit=await bind('△苏明远（比赛）冲线。',[],['race']);
+    assert.deepEqual(explicit.request.candidateAssetIds,['rink']);
+    assert.deepEqual(explicit.request.requiredCharacterIds,[]);
+    assert.deepEqual(explicit.segment.assets,['rink','race']);
 });
 
 test('明确分开的两种造型共存，独立角色发声不被同名造型替代',async()=>{
     const script='△苏明远（比赛）冲线。\n△苏明远（领奖）上台。\n陈兴：祝贺你。';
     const {request,segment}=await bind(script,['race','friend'],['formal','race','friend']);
     assert.deepEqual(request.requiredCharacterIds,['friend']);
-    assert.ok(request.candidateAssetIds.includes('formal'));
-    assert.deepEqual(segment.assets,['friend','formal','race','rink']);
+    assert.deepEqual(request.candidateAssetIds,['race','friend','rink']);
+    assert.deepEqual(segment.assets,['rink','friend','formal','race']);
+    assert.equal(segment.dialogue[0].speaker,'陈兴');
     const both=await bind('△他换下比赛服，登上领奖台。\n苏明远：谢谢。',['race','formal'],['formal','race']);
-    assert.deepEqual(both.segment.assets,['formal','race','rink']);
-    assert.ok(!both.request.requiredCharacterIds.includes('base'));
+    assert.deepEqual(both.segment.assets,['rink','base','formal','race']);
+    assert.deepEqual(both.request.requiredCharacterIds,['base']);
 });
 
 test('电话和普通画外音保留为声源，不强加人物参考，明确切镜的消息仍允许出镜',async()=>{
@@ -131,11 +143,11 @@ test('电话和普通画外音保留为声源，不强加人物参考，明确�
         const {request,segment}=await bind('△陈兴听到苏明远的声音，摘下耳机。\n苏明远（'+mode+'）：听得到吗？',['friend'],['friend']);
         assert.deepEqual(request.requiredCharacterIds,[]);
         assert.deepEqual(request.candidateAssetIds,['friend','rink']);
-        assert.deepEqual(segment.assets,['friend','rink']);
+        assert.deepEqual(segment.assets,['rink','friend']);
         assert.equal(segment.dialogue[0].speaker,'苏明远');
         assert.ok(segment.dialogue[0].voiceover);
     }
     const remote=await bind('苏明远（消息画外音）：到终点了。',['race'],['race']);
-    assert.deepEqual(remote.request.requiredCharacterIds,['race']);
+    assert.deepEqual(remote.request.requiredCharacterIds,['base']);
     assert.equal(remote.segment.dialogue[0].remoteCutaway,true);
 });

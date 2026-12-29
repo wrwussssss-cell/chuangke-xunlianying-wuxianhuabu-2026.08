@@ -21,18 +21,32 @@ const assets = [
 ];
 const lines = ['1-1、车站 日 外','人物：艾琳','△艾琳推门。','艾琳：走了。','△她递出信封。','△门关上。'];
 const proposals = [
-    {startLine:1,endLine:3,title:'进站',assetIds:['A01','A02']},
-    {startLine:4,endLine:4,title:'告别',assetIds:['A01','A02']},
-    {startLine:5,endLine:5,title:'递信',assetIds:['A01','A02','A03','A03']},
-    {startLine:6,endLine:6,title:'关门',boundary:'break',assetIds:['A01'],
-        plannedBeats:[{sourceText:'伪造内容',assetIds:[]}]},
+    {startLine:1,endLine:3,title:'进站',boundaryBefore:'neutral',assetIds:['A01','A02']},
+    {startLine:4,endLine:4,title:'告别',boundaryBefore:'continue',assetIds:['A01','A02']},
+    {startLine:5,endLine:5,title:'递信',boundaryBefore:'continue',assetIds:['A01','A02']},
+    {startLine:6,endLine:6,title:'关门',boundaryBefore:'break',assetIds:['A01']},
 ];
+
+// 仅作结构测试。第三拍的道具由正式绑定补入，不得由拟拍候选预先决定。
+function stationBindings(prefix='seg') {
+    return proposals.map((_,i)=>({segmentId:prefix+(i+1),primarySceneId:'hall',sceneIds:[],
+        characterIds:i<3?['actor']:[],propIds:i===2?['letter']:[]}));
+}
+
+// 旧项目中已有逐拍引用时，直接检查后半段合并和段界保留，不模拟网络回包。
+function packed(plan,lines,parts,catalog=assets) {
+    const beats=plan.fitStudioProposals(lines,parts,15,catalog);
+    const segments=beats.map((p,i)=>({...p,id:String(i),assets:p.assetIds,dialogue:[],spokenChars:0,
+        source:lines.slice(p.startLine-1,p.endLine).map(l=>l.text).join('\n\n'),
+        seconds:plan.durationFor(lines.slice(p.startLine-1,p.endLine))}));
+    return structuredClone(plan.finishStudioDivision(lines,beats,segments,catalog));
+}
 
 const fiveRows=['1-1、庭院 夜 外','人物：阿甲、阿乙','△阿甲背着手叹气。','阿甲：不要走！','阿乙：我会回来的。'];
 function isolatedPlan(scriptText,respond) {
     const {plan}=load();
     let seq=0;
-    return plan.planEpisodeAndAssets({scriptText, episode:{id:'e',title:'归来'}, project:{assets:[]},
+    return plan.planEpisodeAndAssets({scriptText, enableTwoStepBinding:false, episode:{id:'e',title:'归来'}, project:{assets:[]},
         uid:()=> 's'+(++seq), llm:async(_,user)=>({segments:respond(user)})});
 }
 
@@ -94,12 +108,12 @@ test('旧正文超过四千字保留尾句，超过解析器长度上限明确�
 async function plan(binding) {
     const {plan} = load();
     const episode = {id:'episode',title:'离开',adaptedScript:lines.join('\n')};
-    let n = 0;
+    let n = 0, payload;
     const result = await plan.planEpisodeAndAssets({
         episode,project:{assets,episodes:[episode]},uid:()=> 'seg' + ++n,
         llm:async (_system, user) => {
             if (!user.startsWith('{')) return {segments:proposals};
-            const payload = JSON.parse(user);
+            payload ??= JSON.parse(user);
             assert.equal(payload.operation,'bind-segment-assets');
             return binding(payload);
         },
@@ -111,12 +125,14 @@ test('装段保留真实多拍拍点，二次绑定和持久化后仍对齐原�
     let request;
     const segments = await plan(payload => {
         request = payload;
-        return {bindings:[{segmentId:'seg1',primarySceneId:'hall',characterIds:['actor'],propIds:['letter']}]};
+        return {bindings:stationBindings()};
     });
-    assert.equal(request.segments.length,2);
+    assert.equal(request.segments.length,4);
+    assert.deepEqual(request.segments.map(b=>b.sourceText),[lines.slice(0,3).join('\n\n'),...lines.slice(3)]);
+    assert.ok(!request.segments[2].candidateAssetIds.includes('letter'));
     assert.deepEqual(segments.map(s => [s.startLine,s.endLine,s.seconds]), [[1,5,5],[6,6,5]]);
     const [first,last] = JSON.parse(JSON.stringify(segments));
-    assert.deepEqual(first.assets,['actor','hall','letter']);
+    assert.deepEqual(first.assets,['hall','actor','letter']);
     assert.equal(first.plannedBeats.map(b => b.sourceText).join('\n\n'),first.source);
     assert.deepEqual(first.plannedBeats.map(b => b.sourceText),[lines.slice(0,3).join('\n\n'),lines[3],lines[4]]);
     assert.deepEqual(first.plannedBeats.map(b => b.assetIds),[['hall','actor'],['hall','actor'],['hall','actor','letter']]);
@@ -125,13 +141,17 @@ test('装段保留真实多拍拍点，二次绑定和持久化后仍对齐原�
     assert.ok(!('plannedBeats' in last));
 });
 
-test('重新绑定移除拍点道具后不沿用旧计划，绑定请求出错时保留原有效计划', async () => {
-    const [rebound] = await plan(()=>({bindings:[{segmentId:'seg1',primarySceneId:'hall',characterIds:['actor']}]}));
-    assert.deepEqual(rebound.assets,['actor','hall']);
-    assert.ok(!('plannedBeats' in rebound));
-    const [fallback] = await plan(()=>{ throw new Error('离线模拟断线'); });
-    assert.equal(fallback.plannedBeats.length,3);
-    assert.equal(fallback.source,rebound.source);
+test('正式绑定未返回完整拍点时停止，不能把候选当作已核实的最终资产', async () => {
+    const bindings=stationBindings();
+    bindings[2].propIds=[];
+    const [rebound]=await plan(()=>({bindings}));
+    assert.deepEqual(rebound.assets,['hall','actor']);
+    assert.ok(rebound.plannedBeats.every(b=>!b.assetIds.includes('letter')));
+    await assert.rejects(plan(()=>{ throw new Error('离线模拟断线'); }),/断线/);
+    for (const invalid of [{propIds:['actor']},{sceneIds:['hall']},{characterIds:['actor','actor']},
+        {presence:{presentCharacterIds:['actor'],departedCharacterIds:['actor']}}]) {
+        await assert.rejects(plan(()=>({bindings:bindings.map((b,i)=>i?b:{...b,...invalid})})),/无效/);
+    }
 });
 
 test('二次绑定独立记录段末在场与移除，离场者仍可入镜，画外在场者不挂图', async () => {
@@ -149,22 +169,18 @@ test('二次绑定独立记录段末在场与移除，离场者仍可入镜，�
             calls++;
             if (!user.startsWith('{')) return {segments:proposals};
             bindingSystem = system;
-            return {bindings:[{
-                segmentId:'s1',primarySceneId:'hall',characterIds:['actor'],propIds:['letter'],
-                presence:{
-                    presentCharacterIds:['friend','actor','friend','hall','letter','voice','missing',null],
-                    departedCharacterIds:['actor','actor','letter'],
-                    presentPropIds:['bag','letter','bag','old','friend','missing',3],
-                    removedPropIds:['letter','letter','actor'],
-                    reason:'  艾琳离开，朋友和行李仍在现场。  ',
-                },
-            },{segmentId:'s2',presence:{presentCharacterIds:['friend'],presentPropIds:['bag']}}]};
+            const bindings=stationBindings('s');
+            bindings[0].presence={presentCharacterIds:['actor'],departedCharacterIds:[]};
+            bindings[2].presence={presentCharacterIds:['friend'],departedCharacterIds:['actor'],
+                presentPropIds:['bag'],removedPropIds:['letter'],reason:'艾琳离开，朋友和行李仍在现场。'};
+            bindings[3].presence={presentCharacterIds:['friend'],departedCharacterIds:[],presentPropIds:['bag'],removedPropIds:[]};
+            return {bindings};
         },
     });
     assert.equal(calls,2);
     assert.match(bindingSystem,/presentCharacterIds/);
     const [first,last] = JSON.parse(JSON.stringify(segments));
-    assert.deepEqual(first.assets,['actor','hall','letter']);
+    assert.deepEqual(first.assets,['hall','actor','letter']);
     assert.deepEqual(first.presence,{
         presentCharacterIds:['friend'],departedCharacterIds:['actor'],
         presentPropIds:['bag'],removedPropIds:['letter'],reason:'艾琳离开，朋友和行李仍在现场。',
@@ -233,12 +249,12 @@ test('先拆超长拍再并相邻短拍，仅记录实际装入本段的行，�
     const {script,plan} = load();
     const text = Array.from({length:5},(_,i) => '艾琳：' + (i+1) + '回来'.repeat(15) + '。');
     const parsed = script.parseScriptLines(text.join('\n'));
-    const fitted = structuredClone(plan.fitStudioProposals(parsed,[
+    const fitted = packed(plan,parsed,[
         {startLine:1,endLine:3,title:'前半',assetIds:['hall','actor']},
         {startLine:4,endLine:4,title:'后半',assetIds:['hall','actor']},
         {startLine:5,endLine:5,title:'结尾',boundary:'break',assetIds:['hall','actor']},
-    ],15,assets));
-    assert.deepEqual(fitted.map(s => [s.startLine,s.endLine,s.duration]),[[1,2,13],[3,4,13],[5,5,7]]);
+    ]);
+    assert.deepEqual(fitted.map(s => [s.startLine,s.endLine,s.seconds]),[[1,2,13],[3,4,13],[5,5,7]]);
     assert.deepEqual(fitted[1].plannedBeats.map(b => b.sourceText),text.slice(2,4));
     assert.deepEqual(fitted[1].plannedBeats.map(b => b.assetIds),[['hall','actor'],['hall','actor']]);
     assert.ok(!fitted[0].plannedBeats && !fitted[2].plannedBeats);
@@ -249,21 +265,21 @@ test('VSe 只合并有可用场景的短拍，不以虚构场景、已移除场�
     const parsed = script.parseScriptLines('△擦去窗上的雨水。\n△另一边，墙上挂钟摆动。');
     const catalog = [...assets,{id:'old',kind:'scene',name:'旧屋',archived:true}];
     for (const id of ['old','unknown','actor']) {
-        const fitted = plan.fitStudioProposals(parsed,[
+        const fitted = packed(plan,parsed,[
             {startLine:1,endLine:1,assetIds:['hall']},
             {startLine:2,endLine:2,assetIds:[id]},
-        ],15,catalog);
+        ],catalog);
         assert.equal(fitted.length,2);
         assert.match(fitted[1].shortReason,/缺少主场景/);
     }
     assert.equal(plan.findSceneForHeading([{id:'s',kind:'scene',name:'车站（夜）'}],
         {sceneName:'车站', timeOfDay:'日'}),null);
-    const [packed] = plan.fitStudioProposals(script.parseScriptLines(lines.slice(0,4).join('\n')),[
+    const [combined] = packed(plan,script.parseScriptLines(lines.slice(0,4).join('\n')),[
         {startLine:1,endLine:3,assetIds:['actor'],start:'进门',end:'错位'},
         {startLine:4,endLine:4,assetIds:['hall'],end:'告别',boundaryAfter:'scene'},
-    ],15,assets);
-    assert.equal(packed.endLine,4);
-    assert.deepEqual([packed.start,packed.end,packed.boundaryAfter],['进门','告别','scene']);
+    ]);
+    assert.equal(combined.endLine,4);
+    assert.deepEqual([combined.start,combined.end,combined.boundaryAfter],['进门','告别','scene']);
 });
 
 test('显式缺场景不回填旧图，段内实际切换场景不被上一段场头覆盖，问题随计划保存', async () => {
@@ -281,7 +297,7 @@ test('显式缺场景不回填旧图，段内实际切换场景不被上一段�
             candidates=JSON.parse(input).segments;
             return {questions:['缺少站外实景','确认时间'],bindings:[
                 {segmentId:'s1',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[]},
-                {segmentId:'s2',primarySceneId:'shed',sceneIds:['shed']},
+                {segmentId:'s2',primarySceneId:'shed',sceneIds:[],characterIds:[],propIds:[]},
             ]};
         },
     });
@@ -296,22 +312,20 @@ test('绑定使用本次拆段正文与完整场景定义，重复回包不以�
     let payload;
     const description='室内的陈设与灯光。'.repeat(24)+'窗在门的右侧。';
     const scriptText=lines.join('\n');
-    const result=await plan.planEpisodeAndAssets({
+    await assert.rejects(plan.planEpisodeAndAssets({
         episode:{id:'e',adaptedScript:'旧稿'},scriptText,uid:()=> 's',
         project:{assets:[{...assets[0],description},...assets.slice(1)]},
         llm:async(_,input)=>{
             if (!input.startsWith('{')) return {segments:[{startLine:1,endLine:6,assetIds:['A01']}]};
-            payload=JSON.parse(input);
+            payload ??= JSON.parse(input);
             return {bindings:[
                 {segmentId:'s',primarySceneId:'hall'},
                 {segmentId:'s',primarySceneId:null},
             ]};
         },
-    });
+    }),/各返回一项/);
     assert.equal(payload.episodeScript,scriptText);
     assert.equal(payload.assets[0].description,description);
-    assert.equal(result.segments[0].sceneId,'hall');
-    assert.ok(result.questions.some(q=>q.includes('重复')));
 });
 
 test('后续绑定支持晨羽八图，普通线路六图，装段始终按六图判断，超额项目可追查', async () => {
@@ -319,7 +333,7 @@ test('后续绑定支持晨羽八图，普通线路六图，装段始终按六�
     const props=Array.from({length:5},(_,i)=>({id:'p'+i,kind:'prop',name:'器材'+i}));
     const catalog=[...assets,...props];
     for (const referenceLimit of [undefined,8]) {
-        let index=0, inputLimit;
+        let index=0;
         const result=await plan.planEpisodeAndAssets({
             episode:{id:'e'},project:{assets:catalog},uid:()=> 's'+(++index),referenceLimit,
             scriptText:'△她推门。\n△她清点器材。',
@@ -328,17 +342,22 @@ test('后续绑定支持晨羽八图，普通线路六图，装段始终按六�
                     {startLine:1,endLine:1,assetIds:['A01','A02','A03']},
                     {startLine:2,endLine:2,assetIds:['A01','A04','A05','A06','A07','A08']},
                 ]};
-                inputLimit=JSON.parse(input).referenceLimit;
+                assert.ok(!Object.hasOwn(JSON.parse(input),'referenceLimit'));
                 return {bindings:[
-                    {segmentId:'s1',primarySceneId:'hall',characterIds:['actor'],propIds:['letter',...props.map(p=>p.id)]},
-                    {segmentId:'s2',primarySceneId:'hall',propIds:props.map(p=>p.id)},
+                    {segmentId:'s1',primarySceneId:'hall',sceneIds:[],characterIds:['actor'],propIds:['letter']},
+                    {segmentId:'s2',primarySceneId:'hall',sceneIds:[],characterIds:[],propIds:props.map(p=>p.id)},
                 ]};
             },
         });
         assert.equal(result.segments.length,2);
-        assert.equal(inputLimit,referenceLimit || 6);
-        assert.equal(result.segments[0].assets.length,inputLimit);
-        assert.equal(result.questions.some(q=>q.includes('器材4')),inputLimit===6);
+        assert.deepEqual(Array.from(result.segments,s=>s.assets.length),[3,6]);
+        const warnings=[];
+        const [manual]=await plan.bindEpisodeSegmentsPass({segments:[result.segments[0]],assets:catalog,
+            referenceLimit,onQuestions:rows=>warnings.push(...rows),
+            llm:async()=>({bindings:[{segmentId:'s1',primarySceneId:'hall',sceneIds:[],characterIds:['actor'],
+                propIds:['letter',...props.map(p=>p.id)]}]})});
+        assert.equal(manual.assets.length,referenceLimit || 6);
+        assert.equal(warnings.some(q=>q.includes('器材4')),referenceLimit!==8);
     }
 });
 
@@ -346,11 +365,9 @@ test('缺行或重叠时不把不完整拍点带给编排', () => {
     const {script,plan} = load();
     const parsed = script.parseScriptLines(lines.join('\n'));
     for (const startLine of [3,5]) {
-        const [segment] = plan.fitStudioProposals(parsed,[
-            proposals[0],{...proposals[2],startLine},
-        ],15,assets);
-        assert.equal(segment.endLine,5);
-        assert.ok(!segment.plannedBeats);
+        const parts=[proposals[0],{...proposals[2],startLine},proposals[3]];
+        assert.equal(plan.validateLineRanges(parts,parsed.length).ok,false);
+        assert.ok(plan.fitStudioProposals(parsed,parts,15,assets).every(p=>!p.plannedBeats));
     }
 });
 
@@ -373,7 +390,9 @@ test('同一闪回只首拍有标记，动作和内心声连续装段。段内�
     let seq=0;
     const result = await engine.plan.planEpisodeAndAssets({
         episode,project,uid:()=> 's' + ++seq,llm:async(_system,user)=>
-            user.startsWith('{') ? {bindings:[]} : {segments:proposals},
+            user.startsWith('{') ? {bindings:JSON.parse(user).segments.map(({id},i)=>({
+                segmentId:id,primarySceneId:i>0&&i<4?'memory':'hall',sceneIds:[],characterIds:['actor'],propIds:i===1?['letter']:[],
+            }))} : {segments:proposals},
     });
     episode.segments = structuredClone(result.segments);
     assert.deepEqual(episode.segments.map(s=>[s.startLine,s.endLine,s.sceneId]),[[1,3,'hall'],[4,7,'memory'],[8,9,'hall']]);
@@ -386,9 +405,9 @@ test('同一闪回只首拍有标记，动作和内心声连续装段。段内�
 
 test('普通对白编排收到完整拍点和独立的段末在场记录', async () => {
     const engine = load();
-    const episode = {id:'e',title:'告别',segments:await plan(()=>({bindings:[{
-        segmentId:'seg1',presence:{departedCharacterIds:['actor'],reason:'艾琳告别离开。'},
-    }]}))};
+    const bindings=stationBindings();
+    bindings[2].presence={presentCharacterIds:[],departedCharacterIds:['actor'],reason:'艾琳告别离开。'};
+    const episode = {id:'e',title:'告别',segments:await plan(()=>({bindings}))};
     const project = {assets:[...assets,{id:'past',kind:'character',name:'旧角色',archived:true}],episodes:[episode]};
     const segment = episode.segments[0];
     // A persisted record can outlive an asset removal, archival or kind change.
@@ -416,7 +435,7 @@ test('同地点的显式回切、手动硬断点与新场次都分开，台词�
     const cuts = (end,extra={}) => {
         const parsed = script.parseScriptLines(['△她抬起手。','△（闪回）她扶住旧门。','△她敲了两下。',end].join('\n'));
         const proposals = parsed.map((l,i)=>({startLine:l.line,endLine:l.line,assetIds:['hall'],...(i===3 && extra)}));
-        const result = plan.fitStudioProposals(parsed,proposals,15,assets);
+        const result = packed(plan,parsed,proposals);
         return structuredClone(result.map(s=>[s.startLine,s.endLine]));
     };
     for (const end of ['△（闪回结束）她睁眼。','△（切回）她收起手。','△画面回到现实。','1-2、车站 夜 外']) {
@@ -424,5 +443,5 @@ test('同地点的显式回切、手动硬断点与新场次都分开，台词�
     }
     assert.deepEqual(cuts('△她继续敲门。',{boundary:'break'}),[[1,1],[2,3],[4,4]]);
     const parsed = script.parseScriptLines('△她摇头。\n艾琳：这段闪回很好看。\n△镜头切回她的手。');
-    assert.equal(plan.fitStudioProposals(parsed,parsed.map(l=>({startLine:l.line,endLine:l.line,assetIds:['hall']})),15,assets).length,1);
+    assert.equal(packed(plan,parsed,parsed.map(l=>({startLine:l.line,endLine:l.line,assetIds:['hall']}))).length,1);
 });

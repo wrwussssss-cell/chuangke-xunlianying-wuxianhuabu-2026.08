@@ -233,7 +233,7 @@ test('精修拆出表演行只认同场唯一角色、紧邻的完整动作、�
 test('旧项目追加、保存重开及再次识别保留主景、转场、旧段采用图和成片',async()=>{
     const init=adapted();
     const actor={id:'person',kind:'character',name:'小秋'};
-    const room={id:'room',kind:'scene',name:'车站',timeOfDay:'夜',intExt:'外',inventory:['栏杆'],
+    const room={id:'room',kind:'scene',name:'车站',timeOfDay:'夜',intExt:'外',description:'栏杆',
         prompt:'原定稿',versions:[{id:'v1',url:'one.png'},{id:'v2',url:'two.png'}],adopted:'v2'};
     const dest={id:'dest',name:'车站外天桥',kind:'scene',timeOfDay:'夜',intExt:'外'};
     init.bible={scenes:[room,dest]};
