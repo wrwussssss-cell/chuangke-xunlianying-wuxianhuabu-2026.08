@@ -36,7 +36,7 @@ test('计时使用同一时钟，逐行精度为0.1秒，行动与对白重叠�
     assert.ok(request.lines.every(l=>!Object.hasOwn(l,'spoken')));
     assert.deepEqual(request.estimate,{naturalSeconds:15,segments:1});
     assert.equal(segments.length,1);
-    assert.match(contract,/seconds 是程序对该行的估时/);
+    assert.match(contract,/seconds 是程序按成片语速估的这一行时长/);
     assert.doesNotMatch(contract,/按 spoken|段数按 segments 来/);
 });
 

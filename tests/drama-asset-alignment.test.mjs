@@ -223,12 +223,13 @@ test('assets 按当前集、已整理的相邻剧本和可见资产发包，排�
         newAsset:spec=>({...spec,id:'new'}),llm:async (sys,user,context)=>{
             assert.equal(context,'');
             assert.ok(sys.includes(engine.skills.RUNTIME_RULES.CHAR_WRITING_LIVE));
-            assert.ok(sys.includes(engine.skills.RUNTIME_RULES.SCENE_SKILL_WRAP));
+            assert.ok(sys.includes(engine.skills.RUNTIME_RULES.SCENE_WRITING));
+            assert.ok(!sys.includes(engine.skills.RUNTIME_RULES.SCENE_SKILL_WRAP));
             for (const rule of ['SINGLE_CHARACTER_LOCK','FLASHBACK_AND_SCREEN_SCENES']) {
                 assert.equal(sys.split(engine.skills.RUNTIME_RULES[rule]).length,2);
             }
-            assert.match(sys,/baseCharacter 填原名/);
-            assert.doesNotMatch(sys,/同一人物只建一个人物资产/);
+            assert.match(sys,/同一人物只建一个人物资产/);
+            assert.doesNotMatch(sys,/baseCharacter 填原名|assetLinks/);
             assert.match(user,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/);
             const obj = JSON.parse(user.slice(user.indexOf('{')));
             assert.deepEqual(obj, {title:'剧',videoRatio:'9:16',episode:{title:'正篇',script:episode.adaptedScript},
@@ -258,15 +259,19 @@ test('3D 漫剧按实际路线组合，静态外貌独立，合并新增物品�
             llm:async sys=>{
                 const rules = engine.skills.RUNTIME_RULES;
                 assert.ok(sys.includes(rules.PROP_3D_PREFIX));
-                assert.ok(sys.includes(rules.GPT_3D_CY.scene));
-                assert.equal(sys.includes(rules.GPT_3D_CY.character),imageRoute === 'gpt-image');
-                assert.equal(sys.includes(rules.GPT_3D_ASSET_NOTE),imageRoute === 'gpt-image');
-                assert.equal(sys.includes(rules.GPT_3D_VMT.scene),imageRoute !== 'gpt-image');
-                assert.doesNotMatch(sys,/【胶片型号】|统一角色与场景资产模板/u);
+                const gpt = imageRoute === 'gpt-image';
+                assert.equal(sys.includes(rules.GPT_3D_CY.scene),gpt);
+                assert.equal(sys.includes(rules.GPT_3D_CY.character),gpt);
+                assert.equal(sys.includes(rules.GPT_3D_SHORT_LOOK_NOTE),gpt);
+                assert.ok(!sys.includes(rules.GPT_3D_ASSET_NOTE));
+                assert.equal(sys.includes(rules.SCENE_SKILL_WRAP),!gpt);
+                assert.equal(sys.includes('统一角色与场景资产模板'),!gpt);
                 return {assets:[{...actor,appearance:'黑发，窄脸，铜发卡，浅灰衬衫。',prompt:look,named:true,topFace:face},
                     {kind:'prop',name:'铜刻印章',prompt:'铜制印章，方底圆钮。'}],questions:[]};
             }});
-        assert.equal(loads.includes('shared-assets/SKILL.md'),false);
+        assert.equal(loads.includes('shared-assets/SKILL.md'),imageRoute !== 'gpt-image');
+        assert.equal(loads.includes('studio-assets-3d/SKILL.md'),imageRoute !== 'gpt-image');
+        assert.equal(loads.includes('manju-character-design/SKILL.md'),imageRoute === 'gpt-image');
         const who = output.assets.find(a=>a.kind==='character');
         assert.equal(who.appearance,'黑发，窄脸，铜发卡，浅灰衬衫。');
         assert.doesNotMatch(who.prompt,/梦幻，$/);

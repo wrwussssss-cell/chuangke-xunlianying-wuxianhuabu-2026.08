@@ -1979,11 +1979,7 @@
         segments = segments.map(withoutPresence);
         if (!activeAssets.length || !segments.length) return segments;
 
-        const system = (engine.skills?.RUNTIME_RULES?.BIND_SEGMENT_ASSETS ||
-            '按最终段落绑定资产。可附段末在场记录，独立于挂图。只返回 {"bindings":[{"segmentId":"","primarySceneId":null,"sceneIds":[],"characterIds":[],"propIds":[],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}。') +
-            '\n有明确外观证据时，单一造型也可填 looks，在该造型 evidence 中摘录连续原文 anchor，确定持续到下一段时填 continues=true。selected 是已采用图的可见外观。' +
-            '\n按提取阶段的准入标准判断是否缺卡，本步只绑定，不建卡。造型疑问点明实际角色，物品另列。\n' +
-            [engine.skills?.RUNTIME_RULES?.CHARACTER_ADMISSION,engine.skills?.RUNTIME_RULES?.PROP_ADMISSION].filter(Boolean).join('\n');
+        const system = engine.skills.RUNTIME_RULES.BIND_SEGMENT_ASSETS;
         const byId = new Map(activeAssets.map(a => [a.id, a]));
         const checks = segments.map(seg=>singleSceneCheck(seg.source));
         segments = segments.map((seg,i)=>checkedSceneFallback(seg,checks[i],activeAssets,byId));

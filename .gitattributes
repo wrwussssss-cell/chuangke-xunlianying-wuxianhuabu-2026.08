@@ -2,3 +2,7 @@
 /启动服务.bat -text whitespace=cr-at-eol
 /mac/*.command text eol=lf
 /创建桌面快捷方式.bat -text whitespace=cr-at-eol
+
+# Preserve the original 3.0.9 template bytes across checkouts and archives.
+/static/drama-skills/*/** -text whitespace=cr-at-eol
+/mac/static/drama-skills/*/** -text whitespace=cr-at-eol

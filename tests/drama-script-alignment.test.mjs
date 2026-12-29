@@ -112,8 +112,8 @@ test('新版整理返回 scenes 也做同一校验，空镜可省略空人物行
         llm:async()=>({scenes:[
             {place:'车站',time:'夜',side:'外',cast:['小艾','阿甲'],lines:[
                 {type:'action',text:'小艾拿着伞。'},
-                {type:'dialogue',speaker:'小艾',text:'你会回来吗？'},
-                {type:'dialogue',speaker:'阿甲',text:'明天就回。'},
+                {type:'dialogue',speaker:'小艾',text:'你会回来吗？',source:4},
+                {type:'dialogue',speaker:'阿甲',text:'明天就回。',source:5},
             ]},
             {place:'河畔',time:'夜',side:'外',cast:[],lines:[
                 {type:'action',text:'雨落河中。'},{type:'sound',text:'哗啦！'},

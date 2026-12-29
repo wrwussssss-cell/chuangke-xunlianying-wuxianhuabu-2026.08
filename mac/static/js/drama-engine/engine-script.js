@@ -389,37 +389,129 @@
         return { ok: issues.length === 0, issues };
     }
 
-    // The installed normalization skill may return scenes instead of a preformatted script.
-    // Both response shapes must pass the same checks below.
+    // 3.0.9 readConvertedScenes / renderDramaStudioScenes. Only normalization
+    // cites the non-empty lines sent in episode.lines. Adaptation and pacing
+    // use the same scene format without line citations.
+    const sceneField = value => typeof value === 'string' ? value.replace(/\s+/gu,' ').trim() : '';
+    const soundSource = /^(?:系统|系统音|系统提示|系统提示音|系统播报|电子音|机械音|提示音|AI|人工智能|群聊发言\d+)$|广告|广播|喇叭|播报|电视|新闻|主持|主播|直播|电话|对讲|听筒|语音/iu;
+    function convertedSpeaker(value) {
+        return sceneField(value).replace(/（[^（）]*）|\([^()]*\)/gu,'')
+            .replace(/(?:内心独白|内心声|内心|心声|画外音|画外|旁白|(?<![A-Za-z])(?:O\.?S\.?|V\.?O\.?))$/iu,'')
+            .replace(/[：:“”"「」『』△【】]/gu,'').trim();
+    }
+    const canonicalSpeech = text => text.replace(/[…⋯]+|\.{3,}/gu,'')
+        .replace(/[\s，,。；;：:！？!?、“”"「」『』—–―⸺⸻～~〜《》〈〉（）()【】〔〕［］[\]]/gu,'')
+        .replace(/(?<!\d)\.|\.(?!\d)/gu,'');
+    function checkSceneCitation(rows, line, cited, questions, cast) {
+        const speaker = convertedSpeaker(line.speaker);
+        const text = line.text.trim();
+        const number = Number(line.source?.line ?? line.source);
+        const row = Number.isSafeInteger(number) ? rows[number - 1] : null;
+        const quoted = /^(?:“[^“”]*”|「[^「」]*」|『[^『』]*』|"[^"]*")$/u;
+        const next = rows[number];
+        const label = row?.text.replace(/\*\*/gu,'').replace(/[：:]$/u,'').trim();
+        // A speaker label and the quoted line immediately below can cite either row.
+        const separate = label === speaker && quoted.test(next?.text);
+        const prior = rows[number - 2]?.text.replace(/\*\*/gu,'').replace(/[：:]$/u,'').trim();
+        const priorSpeaker = quoted.test(row?.text) && (prior === speaker || cast.has(prior)) ? prior : '';
+        const content = separate ? next.text : row?.speech?.dialogueText || row?.text;
+        if (line.type === 'message') {
+            if (!row?.text.includes(text)) throw new Error('消息正文与 source 引用的原文不一致。');
+        } else if (!content || !canonicalSpeech(content).includes(canonicalSpeech(text))) {
+            if (soundSource.test(speaker) && countSpokenChars(text) <= 40) {
+                questions.push(speaker+'台词「'+text+'」是按界面文字简化的，请确认。');
+                return;
+            }
+            throw new Error('台词「'+text.slice(0,30)+'」与 source 引用的原文行不符，请按非空行编号核对。');
+        }
+        const owner = priorSpeaker || row.speech?.speaker;
+        if (owner && owner !== '旁白' && owner !== speaker && !sourceMeta.test(owner) &&
+            !/^(?:他|她|它|他们|她们|有人|某人|未知|不详)$|[和与或、，及]/u.test(owner)) {
+            throw new Error('原文第 '+number+' 行署名「'+owner+'」，请保留原说话人。');
+        }
+        cited.add(row);
+        if (separate) cited.add(next);
+        if (priorSpeaker) cited.add(rows[number - 2]);
+    }
     function scriptFromResponse(raw, episodeNumber) {
-        const direct = raw?.script || raw?.adaptedScript;
-        if (typeof direct==='string' && direct.trim()) return direct;
+        // Older saved replies only have script. An invalid scenes payload must
+        // never be hidden by a second, unverified text field.
+        if (raw?.scenes === undefined) {
+            const direct = raw?.script || raw?.adaptedScript;
+            return typeof direct === 'string' ? direct : '';
+        }
         if (!Array.isArray(raw?.scenes)) return '';
         const rows = [];
         for (const [index,scene] of raw.scenes.entries()) {
-            if (!scene || ![scene.place,scene.time,scene.side].every(v=>typeof v==='string' && v.trim()) ||
-                !Array.isArray(scene.lines) || !scene.lines.length) return '';
-            rows.push(episodeNumber+'-'+(index+1)+'、'+scene.place.trim()+' '+scene.time.replace(/\s+/gu,'')+' '+scene.side.trim());
-            const cast = Array.isArray(scene.cast) ? scene.cast.map(name=>cleanText(name).replace(/[、，,：:]/gu,'')).filter(Boolean) : [];
+            if (!sceneField(scene?.place) || !Array.isArray(scene.lines)) return '';
+            const side = /^([内外])景?$/u.exec(sceneField(scene.side))?.[1] || '';
+            const heading = [sceneField(scene.place),sceneField(scene.time).replace(/\s+/gu,''),side].filter(Boolean);
+            rows.push(episodeNumber+'-'+(index+1)+'、'+heading.join(' '));
+            const cast = Array.isArray(scene.cast) ? scene.cast.map(name=>sceneField(name).replace(/[、，,：:]/gu,'')).filter(Boolean) : [];
             if (cast.length) rows.push('人物：'+[...new Set(cast)].join('、'));
+            const before = rows.length;
             for (const line of scene.lines) {
-                if (typeof line?.text!=='string' || !line.text.trim()) return '';
-                const text = line.text.trim(), speaker = cleanText(line.speaker).replace(/[：:]$/u,'');
+                const text = line?.type === 'message' && typeof line.text === 'string' ? line.text.trim() : sceneField(line?.text);
+                if (!compact(text)) continue;
+                const speaker = convertedSpeaker(line.speaker);
                 switch (line.type) {
-                case 'action': rows.push('△'+text.replace(/^△+/u,'')); break;
                 case 'sound': rows.push('“'+text.replace(/^[“"「『]+|[”"」』]+$/gu,'')+'”'); break;
                 case 'narration': rows.push((speaker ? speaker+'（旁白）' : '旁白')+'：'+text); break;
                 case 'message':
+                    if (!speaker) return '';
+                    rows.push(speaker+'（消息画外音）：'+text);
+                    break;
                 case 'inner':
                 case 'dialogue':
-                    if (!speaker) return '';
-                    rows.push(speaker+({inner:'内心声',message:'（消息画外音）',dialogue:''})[line.type]+'：'+text);
+                    rows.push((speaker ? speaker+(line.type==='inner'?'内心声':'') : '旁白')+'：'+text);
                     break;
-                default: return '';
+                default: rows.push('△'+text.replace(/^△+/u,'')); break;
                 }
             }
+            if (rows.length === before) return '';
         }
         return rows.join('\n\n');
+    }
+
+    function checkConvertedEpisode({rows,scenes,script,removed,source,episodeNumber}) {
+        const lines = (scenes || []).flatMap(scene=>scene.lines).filter(line=>compact(sceneField(line?.text)));
+        if (!scenes) {
+            return checkNormalizedEpisode({source,script,removed,episodeNumber});
+        }
+        // 3.0.9 checkConvertedEpisode uses the cited row, not a search for the
+        // first matching phrase in the episode. Coverage issues go to questions.
+        const cited = new Set(), questions = [];
+        const cast = new Set(rows.filter(row => /^(?:人物|角色)[：:]/u.test(row.text))
+            .flatMap(row => row.text.split(/[：:、，,；;]/u).slice(1).map(name => name.trim())));
+        for (const line of lines) {
+            if (['dialogue','inner','narration','message'].includes(line.type)) {
+                checkSceneCitation(rows,line,cited,questions,cast);
+            }
+        }
+        const first = Math.max(0,rows.findIndex(row=>row.heading));
+        const missing = [];
+        for (const [index,row] of rows.entries()) {
+            const speaker = row.speech?.speaker;
+            row.labelled = index >= first && !row.heading && speaker && !sourceMeta.test(speaker) &&
+                !/[。！？!?]$/u.test(speaker);
+            if (row.labelled && !cited.has(row)) missing.push(index+1);
+        }
+        const droppedText = collectValidRemovals(rows,removed);
+        const seen = new Set([script,...droppedText.map(item=>item.text)].flatMap(text=>bigrams(text)));
+        const lost = [];
+        for (const [index,row] of rows.entries()) {
+            if (row.heading || (row.labelled && !cited.has(row))) continue;
+            const pairs = bigrams(row.text);
+            if (pairs.length >= 2 && pairs.filter(pair=>seen.has(pair)).length < pairs.length*0.6) lost.push(index+1);
+        }
+        if (missing.length) questions.push('原文第 '+missing.slice(0,5).join('、')+' 行像是台词，结果里没有引用，请核对。');
+        if (lost.length) questions.push('原文第 '+lost.slice(0,5).join('、')+' 行内容大多未写入剧本或去掉清单，请核对。');
+        if (scenes.length < rows.filter(row=>row.heading).length) questions.push('请核对是否合并了原稿中分开的场次。');
+        const original = new Set(rows.flatMap(row=>bigrams(row.text)));
+        const actions = new Set(lines.filter(line=>line.type==='action').flatMap(line=>bigrams(line.text)));
+        const added = [...actions].filter(pair=>!original.has(pair)).length;
+        if (added > actions.size*0.25) questions.push('约 '+Math.round(added/actions.size*100)+'% 的动作描写在原文里找不到，请核对。');
+        return {script,droppedText,questions};
     }
 
     const removedReasons = new Set(['标题','集数','时长','时间码','字幕','简介','卖点','人物小传','作者的话','预告','备注','其他']);
@@ -541,8 +633,7 @@
                 if (!hits.length || hits.length!==pieces.length) {
                     const reordered = stream.includes(key);
                     const pairs = bigrams(text.normalize('NFKC'));
-                    const sound = /^(?:系统|系统音|系统提示|系统提示音|系统播报|电子音|机械音|提示音|AI|人工智能)$|广告|广播|喇叭|播报|电视|新闻|主持|主播|直播|电话|对讲|听筒|语音/iu.test(speech.speaker);
-                    if (!reordered && sound && [...key].length<=40 && pairs.length && pairs.filter(x=>sourcePairs.has(x)).length>=pairs.length/2) {
+                    if (!reordered && soundSource.test(speech.speaker) && [...key].length<=40 && pairs.length && pairs.filter(x=>sourcePairs.has(x)).length>=pairs.length/2) {
                         questions.push('第 '+row.line+' 行按界面文字简化了声音内容，请核对。');
                         continue;
                     }
@@ -1341,7 +1432,7 @@
                 if (isCancelled?.()) throw new Error('已停止拆解。');
                 const raw = await llm(system, request, '', true);
                 if (isCancelled?.()) throw new Error('已停止拆解。');
-                const tightened = normalizeEpisodeHeadingNumbers(cleanText(raw?.script || '', Infinity), epNum);
+                const tightened = normalizeEpisodeHeadingNumbers(scriptFromResponse(raw,epNum), epNum);
                 const nextHeadings = extractScriptHeadings(tightened);
                 const questions=Array.isArray(raw?.questions) ? raw.questions.filter(q=>typeof q==='string' && q.trim()) : [];
                 const pacingError = pacingIssue(originalTrace,pacingTrace(tightened),questions);
@@ -1415,9 +1506,12 @@
             message?.('正在按 AIFISHER 3.0.9 规范整理「' + (episode?.title || ('第 ' + epNum + ' 集')) + '」为标准可拍剧本' + partTag + '…');
             const novel = kind === '小说';
             const previous = scriptParts.at(-1) || crossBatch.previousScriptTail || '';
+            const sourceRows = novel ? null : readScriptRows(chunks[i]);
+            const title = episode?.title || ('第 '+epNum+' 集');
             const payload = {
                 title: project?.title || '',
-                episode: { ...(!novel ? {number:epNum} : {}), title: episode?.title || ('第 '+epNum+' 集'), text:chunks[i] },
+                episode: novel ? {title,text:chunks[i]} :
+                    {number:epNum,title,lines:sourceRows.map((row,index)=>(index+1)+'｜'+row.text)},
                 ...(!novel ? {places:crossBatch.knownPlaces || []} : {}),
                 previousScript:previous.slice(novel ? -4000 : -2000),
                 ...(novel ? movementBrief(chunks[i]) : {}),
@@ -1452,7 +1546,8 @@
                         scriptParts.push(formatted);
                         droppedAll.push(...normalizeDropped(removed));
                     } else {
-                        const checked = checkNormalizedEpisode({source:chunks[i],script,removed,episodeNumber:epNum});
+                        const checked = checkConvertedEpisode({rows:sourceRows,scenes:raw.scenes,
+                            source:chunks[i],script,removed,episodeNumber:epNum});
                         scriptParts.push(checked.script);
                         droppedAll.push(...checked.droppedText);
                         questions.push(...checked.questions);

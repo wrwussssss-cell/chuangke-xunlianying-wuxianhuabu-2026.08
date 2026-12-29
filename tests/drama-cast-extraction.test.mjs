@@ -35,7 +35,9 @@ test('the ordinary extraction call carries temporary names as evidence without r
         episode, project, newAsset:create,
         llm:async system => {
             calls++;
-            assert.match(system, /首次揭示人物真名/);
+            assert.equal(system, engine.skills.RUNTIME_RULES.ASSETS_EXTRACT_CONTRACT + '\n');
+            assert.match(system, /先对照 otherEpisodes 和 existingAssets 认出是谁/);
+            assert.doesNotMatch(system, /首次揭示人物真名|assetLinks/);
             return {assets:[revealed]};
         },
     });

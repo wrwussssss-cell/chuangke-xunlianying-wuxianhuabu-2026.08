@@ -280,8 +280,10 @@ async function planLooks(rows,answer=[]) {
             calls.push(msg);
             return {segments:msg.segments.map(s=>({segmentId:s.segmentId,looks:answer}))};
         }});
-    assert.ok(policy.includes(skills.RUNTIME_RULES.CHARACTER_ADMISSION));
-    assert.ok(policy.includes(skills.RUNTIME_RULES.PROP_ADMISSION));
+    assert.equal(policy, skills.RUNTIME_RULES.BIND_SEGMENT_ASSETS);
+    assert.match(policy, /逐拍核实/);
+    assert.ok(!policy.includes(skills.RUNTIME_RULES.CHARACTER_ADMISSION));
+    assert.ok(!policy.includes(skills.RUNTIME_RULES.PROP_ADMISSION));
     return {...out,calls};
 }
 

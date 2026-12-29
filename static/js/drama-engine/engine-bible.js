@@ -410,23 +410,9 @@
         const options = { imageRoute: ctx.imageRoute || '', comfySingleStage: ctx.comfySingleStage, genreMode: project?.genreMode };
         const skillDoc = await engine.skills.getAssetPlanningInstructions(style, options);
         const ruleFor = kind => engine.skills.resolveAssetPromptRule(kind, style, options);
-        const rules = engine.skills.RUNTIME_RULES;
         const characterNotes = engine.script?.collectCharacterNotes?.(project, episode) || [];
-        let contract = rules.ASSETS_EXTRACT_CONTRACT;
-        if (ruleFor('scene') === 'gpt-3d-scene') {
-            contract = contract.replace(rules.SCENE_WRITING, rules.GPT_3D_CY.scene);
-        }
-        // Keep the flat assets schema. The canvas consumes a separate static appearance field for each character.
-        contract = contract.replace('"prompt":"图像提示词"', '"prompt":"图像提示词","appearance":"人物静态外貌与常服锚点（100–160 字）","stageLook":"有独立造型才写所处阶段与特征","firstAppearance":"该造型初次出镜的原文片段","gender":"男|女|无","visualType":"human|non_human_icon","aliases":[]');
-        const lead = contract.lastIndexOf('\n');
-        const baseSystem = [
-            contract.slice(0,lead),
-            characterNotes.length ? rules.CHARACTER_NOTES_EPISODE_RULE : '',
-            ruleFor('character') === 'gpt-3d' ? rules.GPT_3D_SHORT_LOOK_NOTE + '\n' + rules.GPT_3D_ASSET_NOTE : '',
-            '人物 appearance 仅写发型发饰、脸型五官、标志特征、常服鞋履与固定配饰，不含临时动作、手持道具、环境或版式。',
-            reuseContract,
-            contract.slice(lead + 1), skillDoc,
-        ].filter(Boolean).join('\n');
+        const contract = engine.skills.assetExtractionContract(style, options, characterNotes.length > 0);
+        const baseSystem = contract + '\n' + skillDoc;
         const payload = {
             title: project?.title || '',
             videoRatio: project?.ratio || '9:16',
@@ -446,9 +432,8 @@
         const warnings = [];
         for (let attempt = 0; attempt < 2; attempt++) {
             if (isCancelled?.()) throw new Error('已停止拆解。');
-            const reqSystem = attempt ? baseSystem + '\n\n【重试补漏要求】' + retryNote : baseSystem;
             const user = attempt && engine.core?.repairRequest ? engine.core.repairRequest(input,JSON.stringify(raw),retryNote) : input;
-            raw = await llm(reqSystem, user, '', true);
+            raw = await llm(baseSystem, user, '', true);
             if (isCancelled?.()) throw new Error('已停止拆解。');
             if (![raw?.assets,raw?.characters,raw?.scenes,raw?.props].some(Array.isArray)) {
                 retryNote = '缺少 assets 数组，未新增资产也要返回空数组。';

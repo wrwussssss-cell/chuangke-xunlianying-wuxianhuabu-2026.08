@@ -73,7 +73,7 @@ test('外置提示词全部遵循统一 5 段骨架且精简可读，7 个引擎
     assert.ok(loadCleanEngine().core.checkedCall);
 });
 
-test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑定(48字/节奏档) → 04A/B/C分流与LoRA尾句 → 05分镜', async () => {
+test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑定(逐拍估时) → 04A/B/C分流与LoRA尾句 → 05分镜', async () => {
     const engine = loadCleanEngine();
     const project = { id: 'p_live', title: '人生翻盘', style: '真人写实', ratio: '9:16', assets: [], episodes: [] };
     const uid = () => randomUUID();
@@ -136,10 +136,10 @@ test('真人写实全链路：01整理 → 02增量总表落盘 → 03拆段绑�
         newAsset,
         llm: async (system, user) => {
             assert.match(system, /文戏读取与计划审核合同/u);
-            assert.match(system, /48 字/u);
-            assert.match(system, /自然时长除以 15 秒/u);
-            assert.match(system, /闪回仍是硬边界/u);
-            assert.doesNotMatch(system, /T ÷ 13\.5|先标记硬边界|将模板大纲交付为计划卡|单人场景的 OS/u);
+            assert.match(system, /每一行恰好在一段里，每拍控制在 15 秒以内/u);
+            assert.match(system, /每拍填 boundaryBefore 和 reason/u);
+            assert.match(system, /制作台按原文表演时长分段/u);
+            assert.doesNotMatch(system, /先标记硬边界|## 4\. 台词预算与动作密度/u);
             const parsed = JSON.parse(user.slice(user.indexOf("{")));
             assert.match(user,/^请划分这一集/u);
             assert.equal(parsed.assets.filter(a=>a.kind==='character').length,2);
@@ -322,7 +322,7 @@ test('3D 漫剧路由 04A/04C + 情绪特写表演档（paceMode=performance）�
         project,
         llm: async (system) => {
             assert.match(system, /物品按高精度 3D CG 渲染/u);
-            assert.doesNotMatch(system, /AI 绘图提示词模板/u);
+            assert.match(system, /## 3\. 划分 10–15 秒单元[\s\S]*## 4\. 台词预算与动作密度[\s\S]*AI 绘图提示词模板/u);
             return { prompt: '单幅 16:9 横版 3D CG 物品特写，黑框黑白遗像相框居中放置在干净浅灰背景中，玻璃内侧微凝水雾，画面纯净无手无人物。' };
         },
     });

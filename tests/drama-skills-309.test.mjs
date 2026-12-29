@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { assetRoutes, capture, sandbox, stages } from './drama-system-capture.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const SKILLS_DIR = path.join(ROOT, 'static', 'drama-skills');
@@ -57,36 +58,39 @@ test('3.0.9 Skill pack completeness and 训练营 rebranding', async () => {
     }
 });
 
-test('engine-script routes 小说 to novel-to-script and 剧本 to script-normalize', async () => {
-    const eng = createEngineSandbox();
-    const seenSystems = [];
-    const mockLlm = async (sys) => {
-        seenSystems.push(sys);
-        return {
-            script: '1-1、饭店包间 夜 内\n\n人物：颜枫、顾倾\n\n△顾倾端起酒杯。\n\n顾倾：还忘不了她？',
-            summary: '包间试探',
-            droppedText: [],
-            adaptedVoiceovers: [],
-        };
-    };
+function outputSchema(contract) {
+    const match = contract.match(/^本次只输出一个完整 JSON 对象，不要解释或 Markdown：(\{.*\})/mu);
+    assert.ok(match, '未读到原版输出示例');
+    return JSON.parse(match[1]);
+}
 
-    await eng.script.adaptEpisodeScript({
-        episode: { id: 'e1', title: '第1集' },
-        outlineEntry: { originalSource: '小说原文：包间里灯火通明，顾倾端着酒杯问他还忘不了她吗。' },
-        kind: '小说',
-        project: { episodes: [], assets: [] },
-        llm: mockLlm,
-    });
-    assert.match(seenSystems[0], /小说转剧本 Skill/);
-
-    await eng.script.adaptEpisodeScript({
-        episode: { id: 'e2', title: '第2集' },
-        outlineEntry: { originalSource: '### 第一场 内景·包间·夜\n人物：颜枫、顾倾\n△顾倾端起酒杯。\n**顾倾**：还忘不了她？' },
-        kind: '剧本',
-        project: { episodes: [], assets: [] },
-        llm: mockLlm,
-    });
-    assert.match(seenSystems[1], /剧本整理 Skill/);
+test('3.0.9 分集、改编、整理和精修的首包分别使用原有章节和结构化输出', async () => {
+    const calls = {};
+    for (const name of ['分集', '改编', '改编（带大纲）', '整理', '精修']) {
+        const {system} = await capture(...stages.find(row => row[0] === name));
+        calls[name] = system;
+        if (name === '分集') {
+            assert.deepEqual(Object.keys(outputSchema(system).episodes[0]),
+                ['title', 'startLine', 'endLine', 'hookLine', 'summary', 'payoff', 'hookType', 'hook', 'skippable']);
+            continue;
+        }
+        const schema = outputSchema(system);
+        assert.deepEqual(Object.keys(schema), name === '精修' ? ['scenes', 'questions'] : ['scenes', 'removed', 'questions']);
+        const scene = schema.scenes[0];
+        assert.deepEqual(Object.keys(scene), ['place', 'time', 'side', 'cast', 'lines']);
+        assert.deepEqual(scene.lines.map(line => line.type), ['action', 'dialogue', 'inner', 'narration', 'sound']);
+        assert.deepEqual(scene.lines.filter(line => 'source' in line).map(line => line.type),
+            name === '整理' ? ['dialogue', 'inner', 'narration'] : []);
+    }
+    assert.match(calls.分集, /# 二十一、单集四拍/);
+    assert.doesNotMatch(calls.分集, /# 〇、完整改编/);
+    assert.match(calls.改编, /# 〇、完整改编/);
+    assert.match(calls.改编, /### 参考文件：references\/hooks\.md/);
+    assert.doesNotMatch(calls.改编, /reference 是分集时定下的参考/);
+    assert.match(calls['改编（带大纲）'], /reference 是分集时定下的参考/);
+    assert.match(calls.整理, /# 剧本整理 Skill/);
+    assert.match(calls.精修, /# 二十四之二、加快节奏/);
+    assert.doesNotMatch(calls.精修, /### 参考文件：references\/hooks\.md/);
 });
 
 test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (manju-3d vs gpt-3d topFace)', async () => {
@@ -721,29 +725,33 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     assert.equal(fiveSecCheck.ok, true, JSON.stringify(fiveSecCheck.errors));
 });
 
-test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childhood dedupe, 2-step D0e/B0e, rescan+drop, cameraPlan, scenePhotoLayouts, revise', async () => {
-    const eng = createEngineSandbox();
+test('16 个 Skill 目录的 Markdown 能从对应读取入口加载，按相对路径区分同名文件', async () => {
+    const { engine: { skills }, loaded } = sandbox();
+    const docs = fs.readdirSync(SKILLS_DIR, {recursive: true})
+        .map(file => file.split(path.sep).join('/')).filter(file => file.endsWith('.md') && file !== 'README.md');
+    assert.equal(docs.filter(file => file.endsWith('/SKILL.md')).length, 16);
+    await skills.getScriptInstructions('小说');
+    await skills.getScriptInstructions('剧本');
+    await skills.getPlanInstructions('drama');
+    await skills.getVideoPromptInstructions('drama');
+    await skills.getVideoPromptInstructions('drama-30s');
+    await skills.getVideoPromptInstructions('fight-stable');
+    for (const sourceText of ['剑客', '纸伞', '凤凰', '雷龙']) {
+        await skills.getVideoPromptInstructions('fight-wild', {sourceText});
+    }
+    await skills.getAssetPromptInstructions('character', '3D 漫剧', {genreMode: 'fight-wild'});
+    for (const [, kind, style, options] of assetRoutes) {
+        await skills.getAssetPromptInstructions(kind, style, options);
+    }
+    await skills.getMidjourneyAssetInstructions();
+    await skills.getManjuDesignExtras();
+    await skills.getIpScoutInstructions();
+    const read = new Set(loaded.filter(file => file.endsWith('.md')));
+    assert.deepEqual(read, new Set(docs));
+});
 
-    // 1) Audit ALL 16 Skill directories & ALL .md files are referenced by engine-skills.js (zero unwired files)
-    const engineCode = fs.readdirSync(ENGINE_DIR)
-        .filter(f => f.endsWith('.js'))
-        .map(f => fs.readFileSync(path.join(ENGINE_DIR, f), 'utf8'))
-        .join('\n');
-    const skillDirs = fs.readdirSync(SKILLS_DIR).filter(d => fs.statSync(path.join(SKILLS_DIR, d)).isDirectory()).sort();
-    assert.equal(skillDirs.length, 16, 'Expected all 16 Skill directories');
-    const unwired = [];
-    const walk = (dir) => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            const full = path.join(dir, entry.name);
-            if (entry.isDirectory()) walk(full);
-            else if (entry.name.endsWith('.md')) {
-                const rel = path.relative(SKILLS_DIR, full).replace(/\\/g, '/');
-                if (!engineCode.includes(rel) && !engineCode.includes(entry.name)) unwired.push(rel);
-            }
-        }
-    };
-    for (const d of skillDirs) walk(path.join(SKILLS_DIR, d));
-    assert.deepEqual(unwired, [], 'All .md files across all 16 Skills must be wired into engine-skills.js');
+test('3.0.9 辅助读取器与既有精修、上下文、绑定、重识别和编排模拟回归', async () => {
+    const eng = createEngineSandbox();
 
     // 2) Skill loaders for newly wired skills: closed-drama, minimax-fight-assets, closed-fight-wild cases, closed-mj-assets, drama-ip-scout, tighten
     const tightenInst = await eng.skills.getTightenInstructions();
@@ -985,49 +993,47 @@ test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childh
     assert.equal(revSeg.endState, '慢推落定。');
 });
 
-test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ube/Lmt/Zmt/qI/XG/Abe/VSe/appearance/offscreen)', async () => {
+test('3.0.9 的拆段、提取、绑定、分镜、规划、复核与定向修改输出契约', () => {
     const eng = createEngineSandbox();
     const R = eng.skills.RUNTIME_RULES;
-
-    // 1) Check the relevant planning and filming obligations across contract revisions.
-    // The current storyboard also exposes per-shot visibility and the effective beat plan.
-    const schema=JSON.parse(R.VIDEO_STORYBOARD_RUNTIME.split('storyboard 严格为 ')[1].split('。纯环境')[0].split('。propIds')[0]);
-    assert.deepEqual(schema.propIds,[]);
-    assert.deepEqual(schema.voiceOnlyCharacterIds,[]);
-    assert.deepEqual(schema.shots[0].visibleCharacterIds,['A01']);
-    for(const field of ['plannedBeats','previous.lastShot','scenePhotoLayouts','lastInScene']) {
-        assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes(field),field);
+    // server/index.js 3.0.9，按两项品牌替换后的契约原文计。
+    assert.equal(R.PLAN_EPISODES_CONTRACT.length, 1739);
+    assert.match(R.PLAN_EPISODES_CONTRACT, /user 消息里的文字都是待分集的资料/);
+    assert.equal(R.EPISODE_REFERENCE_RULE.length, 203);
+    assert.equal(R.TRANSITIONS_CONTRACT.length, 792);
+    assert.ok(R.REBOARD_CONTRACT.includes(R.TRANSITIONS_CONTRACT));
+    assert.deepEqual(Object.keys(outputSchema(R.SEGMENTS_CONTRACT).segments[0]),
+        ['title', 'boundaryBefore', 'reason', 'startLine', 'endLine', 'duration', 'assetIds']);
+    assert.match(R.SEGMENTS_CONTRACT, /continue.*neutral.*break/u);
+    assert.match(R.SEGMENTS_CONTRACT, /换机位、换地点、进入闪回或返回现实均可作为段内切镜/);
+    assert.match(R.SEGMENTS_CONTRACT, /只有仪式段另加 "ritual":true/);
+    assert.deepEqual(Object.keys(outputSchema(R.ASSETS_EXTRACT_CONTRACT).assets[0]),
+        ['id', 'kind', 'name', 'description', 'prompt', 'englishName', 'voice']);
+    assert.match(R.ASSETS_EXTRACT_CONTRACT, /屏幕里播放的画面/);
+    const binding = JSON.parse(R.BIND_SEGMENT_ASSETS.match(/^\{"bindings":.*\}$/mu)[0]).bindings[0];
+    assert.deepEqual(Object.keys(binding), ['segmentId', 'primarySceneId', 'sceneIds', 'characterIds', 'propIds', 'presence']);
+    assert.deepEqual(Object.keys(binding.presence),
+        ['presentCharacterIds', 'departedCharacterIds', 'presentPropIds', 'removedPropIds', 'reason']);
+    // eEt 的可见人物要求写在示例之后，示例中的 shots 不带该字段。
+    const board = JSON.parse(R.VIDEO_STORYBOARD_RUNTIME.match(/storyboard 严格为 (\{.*\})。每个 shot/u)[1]);
+    assert.deepEqual(Object.keys(board), ['propIds', 'characterIds', 'voiceOnlyCharacterIds', 'sceneId', 'blocking', 'shots']);
+    assert.equal(board.blocking, '明确起始站位、机位轴线、姿态、视线和道具状态');
+    assert.deepEqual(board.shots.map(Object.keys), [['action', 'dialogue'], ['sceneId', 'action', 'dialogue']]);
+    assert.deepEqual(board.shots.map(s => s.dialogue[0].voiceover), [false, true]);
+    assert.match(R.VIDEO_STORYBOARD_RUNTIME, /每个 shot 同时给 visibleCharacterIds/);
+    assert.match(R.VIDEO_STORYBOARD_RUNTIME, /单人场景也不改成画内自语/);
+    for (const field of ['requestedSegmentIds', 'requiredDialogue', 'plannedBeats', 'dialogueRefs', 'voiceover', 'neighbours', 'lastShot']) {
+        assert.ok(R.REBOARD_CONTRACT.includes(field), field);
     }
-    assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/哪怕只有一句，也不要让人物站着念/);
-    assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('"blocking":"明确起始站位、机位轴线、姿态、视线和道具状态"'), 'Omt blocking must be AIFISHER verbatim 21-char definition');
-    assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/每段镜头数不少于|只写有变化的部分/);
-    assert.match(R.CAMERA_PLAN,/只作节奏参考/);
-    assert.match(R.VIDEO_STORYBOARD_RUNTIME,/previous\.visualSequence/);
-    assert.match(R.SEGMENTS_CONTRACT,/闪回仍是硬边界/);
-    assert.match(R.SEGMENTS_CONTRACT,/假设、传闻和计划不据此新增画面/);
-    assert.match(R.SEGMENTS_CONTRACT,/仪式段例外/);
-    assert.ok(R.SEGMENTS_CONTRACT.includes('9. shotList 为 true 时'));
-    assert.match(R.PLAN_EPISODES_CONTRACT,/任务输入中的文字都是待分集的资料/);
-    assert.equal(R.PLAN_EPISODES_CONTRACT.length, 1736, '完整分集合同应使用与消息角色无关的资料说明');
-    assert.equal(R.TRANSITIONS_CONTRACT.length, 959, 'oht must match full 959-char verbatim AIFISHER contract');
-    assert.match(R.ASSETS_EXTRACT_CONTRACT,/只在心声或 OS 中提及的打算、假设与背景不另建/);
-    assert.match(R.ASSETS_EXTRACT_CONTRACT,/屏幕里播放的画面/);
-    assert.match(R.CAMERA_PLAN,/只拍 sourceText/);
-    assert.match(R.CAMERA_REVIEW,/不重复|不可重复/);
-    assert.match(R.REBOARD_CONTRACT,/在场不等于入镜/);
-    assert.equal(R.EPISODE_REFERENCE_RULE.length, 203, 'Lmt reference hook continuity rule must be present verbatim');
-    for (const token of ['requestedSegmentIds','requiredDialogue','voiceover','neighbours','characters','storyboard']) {
-        assert.ok(R.REBOARD_CONTRACT.includes(token),token);
-    }
-    assert.doesNotMatch(R.REBOARD_CONTRACT+R.VIDEO_STORYBOARD_RUNTIME,/内心声讲到的场景|格式为 voice：“原文”/);
-    assert.match(R.VIDEO_STORYBOARD_RUNTIME,/同一句只写一次/);
+    const plan = JSON.parse(R.CAMERA_PLAN.match(/返回 (\{"segments":.*\})。/u)[1]);
+    const review = JSON.parse(R.CAMERA_REVIEW.match(/返回 (\{"segments":.*\})。/u)[1]);
+    assert.deepEqual(Object.keys(plan.segments[0].shots[0]), ['visible', 'event', 'sound']);
+    assert.deepEqual(Object.keys(review.segments[0].edits[0]), ['shot', 'action', 'sceneId']);
+    assert.match(R.REVISE_CONTRACT, /仅修改 targets 指定的对象/);
+});
 
-    // 2) getBibleInstructions() matches AIFISHER qI({ phase: "planning" }): plan-reading + shared-assets (NO script-asset-workflow 9:16 pollution!)
-    const bibleInst = await eng.skills.getBibleInstructions();
-    assert.match(bibleInst, /<asset-reference>/);
-    assert.match(bibleInst, /统一角色与场景资产模板/);
-    assert.equal(bibleInst.includes('角色为 9:16 单人完整全身资产'), false, '02 must NEVER load script-asset-workflow.md 9:16 full-body rule');
-
+test('既有剧本清理、资产编号、人物外貌与画外音逻辑回归', () => {
+    const eng = createEngineSandbox();
     // 3) XG (stripDramaStudioSourceNoise) + Lmt reference + Abe (checkDramaStudioStandardScript)
     const noisyNovel = '《凤面倾城》 作者：青岚\n简介：丑女神医逆袭记。\n卖点：强反差打脸。\n第一章 药泥藏玉面\n雨下得很大，鲁家婆母把木箱踹出门外。\n求收藏！\n作者有话说：感谢大家追读。\n本章完';
     const stripped = eng.script.stripDramaStudioSourceNoise(noisyNovel);
@@ -1123,20 +1129,45 @@ test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ub
 test('场景提取共用原文语境，普通物件按独立剧情用途及可读文字保留',()=>{
     const eng=createEngineSandbox(),r=eng.skills.RUNTIME_RULES;
     assert.ok(r.ASSETS_EXTRACT_CONTRACT.includes(r.SCENE_WRITING));
-    assert.ok(r.ASSETS_EXTRACT_CONTRACT.replace(r.SCENE_WRITING,r.GPT_3D_CY.scene).includes('沿剧本动作'));
+    assert.match(r.ASSETS_EXTRACT_CONTRACT.replace(r.SCENE_WRITING,r.GPT_3D_CY.scene), /以随附 gpt-3d-drama-assets 场景规则为准/);
     assert.equal(eng.skills.isExcludedEverydayProp('钱包'),true);
     assert.equal(eng.skills.isExcludedEverydayProp('钱包',{role:'归还失主的关键证据'}),false);
     assert.equal(eng.skills.isExcludedEverydayProp('手机',{visibleText:['清单']}),false);
 });
 
-test('a running storyboard receives the directing sections, not the upstream planner or its alternate speech contract', async () => {
+test('KI 原档和单件物品保留第 3、4 节，正式拆段与整集提取按 cEt 过滤', async () => {
     const {skills} = createEngineSandbox();
-    const full = await skills.getPlanInstructions();
-    const board = await skills.getVideoPromptInstructions('drama');
-    assert.match(full,/先标记硬边界/);
-    assert.doesNotMatch(board,/先标记硬边界|单人默认画内|首次编排默认仅|须正式绑定所有说话人|修复计划（调用一次文本模型）|当前只交付可审核的资产清单/);
-    for (const part of ['人物站位与连续性','段间过渡','说话名单与声线','Shot设计','12秒 | 4–6','依观众的注意力换取景','已确认格式示例','says in an off-screen voiceover','交付前检查']) {
-        assert.ok(board.includes(part),part);
+    const raw = await skills.getBibleInstructions();
+    assert.equal(raw.length, 12284);
+    assert.match(raw, /<asset-reference>/);
+    assert.match(raw, /## 3\. 划分 10–15 秒单元[\s\S]*先标记硬边界[\s\S]*## 4\. 台词预算与动作密度/);
+    assert.doesNotMatch(raw, /角色为 9:16 单人完整全身资产/);
+    for (const style of ['真人写实', '3D 漫剧']) {
+        assert.equal(await skills.getAssetPromptInstructions('prop', style), raw);
     }
-    assert.equal(await skills.getPlanInstructions(),full);
+    const plan = await skills.getPlanInstructions('drama', {segmentsOnly: true});
+    assert.equal(plan.length, 9505);
+    assert.equal(await skills.getPlanInstructions(), plan);
+    assert.match(plan, /## 2\. 人物与场景资产[\s\S]*## 5\. 将模板大纲交付为计划卡/);
+    assert.match(plan, /每段最多 15 秒，在连续的动作和接话之间安排必要镜头。$/);
+    const assets = await skills.getAssetPlanningInstructions('真人写实');
+    assert.ok(assets.startsWith(plan));
+    assert.doesNotMatch(assets, /## 3\. 划分|先标记硬边界|## 4\. 台词预算与动作密度/);
+});
+
+test('KI 视频读取清单与 cEt 最终保留的参考章节分别核对', async () => {
+    const {engine: {skills}, loaded} = sandbox();
+    const board = await skills.getVideoPromptInstructions('drama');
+    assert.deepEqual(loaded, [
+        'shared-assets/SKILL.md', 'minimax-drama-prompt/SKILL.md', 'minimax-drama-prompt/agent-skill.json',
+        ...['script-asset-workflow', 'prompt-contract', 'approved-format-example', 'single-image-flow']
+            .map(name => 'minimax-drama-prompt/references/' + name + '.md'),
+    ]);
+    assert.equal(board.length, 15472);
+    assert.deepEqual(board.match(/^### 参考文件：.*$/gm), ['### 参考文件：references/prompt-contract.md']);
+    assert.doesNotMatch(board, /## 划分10–15秒单元|## 台词与画外音格式|## 说话名单与声线/);
+    for (const part of ['# MiniMax 文戏资产与提示词', '人物站位与连续性', '段间过渡', 'Shot设计',
+        '依观众的注意力换取景', '统一角色与场景资产模板', '制作台按原文表演时长分段']) {
+        assert.ok(board.includes(part), part);
+    }
 });

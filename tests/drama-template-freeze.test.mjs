@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
+import { sandbox, assetRoutes, stages, capture } from './drama-system-capture.mjs';
 import { createHash } from 'node:crypto';
 
 const STRICT_FIELDS = false;
@@ -134,144 +134,102 @@ const engineFiles = files(engines).filter(f => f.endsWith('.js'));
 const sources = new Map(engineFiles.map(f => [f, lf(read(path.join(engines, f)))]));
 const studio = lf(read(path.join(js, 'drama-studio.js')));
 
-function sandbox() {
-    const context = vm.createContext({ window: {} }); // 不提供 fetch、require 或任何平台配置
-    const order = ['aifisher-core.js', 'engine-skills.js', 'engine-script.js', 'engine-bible.js',
-        'engine-plan.js', 'engine-cast-continuity.js', 'engine-asset-prompt.js', 'engine-video-prompt.js'];
-    for (const file of order) vm.runInContext(sources.get(file), context, { filename: file });
-    const engine = context.window.DramaEngine;
-    const loaded = [];
-    engine.skillLoader = async name => {
-        assert.ok(Object.hasOwn(manifest, name), '越界加载 ' + name);
-        loaded.push(name);
-        return read(path.join(pack, name));
-    };
-    return { engine, loaded };
-}
-
 const drama = 'minimax-drama-prompt/';
 const plan = drama + 'references/plan-reading.md';
 const shared = 'shared-assets/SKILL.md';
 const section3 = '## 3. 划分 10–15 秒单元：先装满，再切分';
-const live = '真人写实', cartoon = '3D 漫剧';
-const gpt = { imageRoute: 'gpt-image' };
-const assetRoutes = [
-    ['写实人物', 'character', live, { comfySingleStage: true }, 2824, ['studio-character-assets/SKILL.md']],
-    ['GPT 写实人物', 'character', live, gpt, 2030, ['gpt-live-action-character-sheet/SKILL.md']],
-    ['写实场景', 'scene', live, {}, 4420, ['studio-scene-assets/SKILL.md']],
-    ['写实物品', 'prop', live, {}, 11861, [plan, shared]],
-    ['3D 人物', 'character', cartoon, {}, 8015, ['manju-character-design/SKILL.md',
-        ...['出稿规范', '设计法则', '提示词模板', '质检清单'].map(n => 'manju-character-design/references/' + n + '.md')]],
-    ['GPT 3D 人物', 'character', cartoon, gpt, 4912, ['gpt-3d-drama-assets/SKILL.md', 'gpt-3d-drama-assets/references/character.md']],
-    ['GPT 3D 场景', 'scene', cartoon, gpt, 1942, ['gpt-3d-drama-assets/SKILL.md', 'gpt-3d-drama-assets/references/scene.md']],
-    ['仙宫 3D 场景', 'scene', cartoon, { useXianGong3dScene: true }, 39386, ['studio-assets-3d/SKILL.md']],
-    ['3D 物品', 'prop', cartoon, {}, 5350, [plan]],
-];
+const planningFiles = [shared, plan];
+const videoFiles = [shared, drama + 'SKILL.md', drama + 'agent-skill.json',
+    ...['script-asset-workflow', 'prompt-contract', 'approved-format-example', 'single-image-flow']
+        .map(name => drama + 'references/' + name + '.md')];
+const novelFiles = ['novel-to-script/SKILL.md', 'novel-to-script/agent-skill.json', 'novel-to-script/references/hooks.md'];
+const normalizeFiles = ['script-normalize/SKILL.md', 'script-normalize/agent-skill.json'];
+const manjuFiles = ['manju-character-design/SKILL.md', ...['设计法则', '出稿规范', '提示词模板', '质检清单']
+    .map(name => 'manju-character-design/references/' + name + '.md')];
+const sceneFiles = ['gpt-3d-drama-assets/SKILL.md', 'gpt-3d-drama-assets/references/scene.md'];
 
-test('2 / 读取器的文件分配、章节标题与字数下限', async t => {
-    // 长度以 LF、去 YAML 头后的 JS 字符串计，包含读取器的拼接文字。视频按方案和 1e341ae^ 的完整组合。
+// Independent 3.0.9 baseline. KI/Vc read the desktop files verbatim. yWe → cEt → xj,
+// SCe and Zbe/eCe supply the request strings. Only the two brand names are replaced.
+// Fingerprint the entire string, including YAML, separators, CRLF and terminal whitespace.
+const systems = {
+    "分集": [5335, 'z5yxpkFo/jfEhT8hxybF4PGU3o45VU7SIDWAP18F6NQ=', novelFiles],
+    "改编": [14035, 'NumMWFL4fykMbRHKtXZx5iype3bIPPSOqD6iPbb5IQM=', novelFiles],
+    "改编（带大纲）": [14239, 'os+Wvy+tgxzl+lO0GOfVrra3WAWw1XZdMNS6PPhnrrM=', novelFiles],
+    "整理": [6626, '7Oazvo5bOCxcPkkH78scyqK5jaQeHGkp4HKWM4+Ovos=', normalizeFiles],
+    "精修": [10028, 'byOdVkQX7mBzZbSsFYmcVeOxpThbR1odHvEZLLlfknY=', novelFiles],
+    "写实提取": [16659, 'IcspLDJX8KyIeo3xIBnhjOSXSiVNxNOFrz5L+dDRiBk=', [...planningFiles, 'studio-character-assets/SKILL.md']],
+    "GPT 写实提取": [11381, 'pivKgbpo8BdbVpb8RdZuDg2rr2Y/C3sD25j0eFH5d9c=', [...planningFiles, 'gpt-live-action-character-sheet/SKILL.md']],
+    "3D 提取": [55571, 'iQWkiBDUddHUw0UHoaIcuXSOjxyo2KwyzQ++cQ0u8WQ=', [...planningFiles, 'studio-assets-3d/SKILL.md']],
+    "GPT 3D 提取": [18432, '+57QaGq72chGgj1QfVqjvZ1/jniVDjk4dpWlnuopNzE=', [plan, ...manjuFiles, ...sceneFiles]],
+    "正式拆段": [11494, 'l0RlnE/5z0Rzja2x5kg2zFnXUbu3+hZAhrCobBSzOf4=', planningFiles],
+    "绑定": [1725, 'GQi9UKWiPENWTOoPRVxrzaJAJqxUSAVJ/kzsPgatbhU=', []],
+    "视频编排": [23806, '40v3y/CTURAEan5Rx6ejiyod98rHoFJIpMvyXWteBIU=', videoFiles],
+    "写实物品": [13453, '99Ys1LQY5lzwkyg9J0kIIu85BNE/n3hajxe4MsBmLeE=', planningFiles],
+    "3D 物品": [13519, 'Wjtr5YKvcB19CUiocGj0KaVshsuW4i5Q6c6kvs4H3HU=', planningFiles],
+    "镜头规划": [995, 'BcWwWbUvdLOgxGLfDW3hUsa5DnX5TYW/iPV7w1DMMmo=', []],
+};
+
+function verify(issues, name, text, loaded, [count, hash, docs]) {
+    if (text.length !== count || digest(text) !== hash) issues.push(name + ' 正文与 3.0.9 不同，字数 ' + text.length + '/' + count);
+    if (JSON.stringify(loaded) !== JSON.stringify(docs)) issues.push(name + ' 实际加载 ' + loaded.join('、') + '，应为 ' + docs.join('、'));
+}
+
+test('2 / 3.0.9 读取全文、工作台分配、章节标题与字数', async t => {
     const routes = [
-        ['资产总表', s => s.getBibleInstructions(), 11861, [plan, shared]],
-        ['拆段默认', s => s.getPlanInstructions('drama'), 5350, [plan]],
-        ['正式拆段', s => s.getPlanInstructions('drama', { segmentsOnly: true }), 5350, [plan]],
-        ['视频编排', s => s.getVideoPromptInstructions('drama'), 28520, [
-            drama + 'SKILL.md', plan, drama + 'references/prompt-contract.md',
-            drama + 'references/approved-format-example.md', shared]],
-        ...assetRoutes.map(([name, kind, style, options, min, docs]) =>
-            [name, s => s.getAssetPromptInstructions(kind, style, options), min, docs]),
+        ['资产总表', s => s.getBibleInstructions(), 12284, 'MX+IVUEpTQwVWcBea7EuVBGGXs0YshQ4iwrT3wAW41U=', planningFiles],
+        ['省略图片模板', s => s.getBibleInstructions({ omitImagePromptTemplates: true }), 5451, '+nG8U94UiJMN9Z5UNutCjpUY8Qh4pyp5eRkJna8A2l4=', [plan]],
+        ['独立真人定妆', s => s.getBibleInstructions({ dedicatedPortrait: true }), 7566, 'bieJCX8x/uPyvL+vpFLjxxBVDx0mrFUh3xBv+5H/rlE=', planningFiles],
+        ['视频原文', s => s.readVideoReference(), 28251, 'bNA7CXNbymGz9k6ySy6x3m9YI0GqQCMf7y+etjGAK0E=', videoFiles],
+        ['默认拆段', s => s.getPlanInstructions('drama'), 9505, 'Ga0qKn+YhFcXEHpdqi0XaSlxJ924LOC3Cwj64O3u0nI=', planningFiles],
+        ['正式拆段', s => s.getPlanInstructions('drama', { segmentsOnly: true }), 9505, 'Ga0qKn+YhFcXEHpdqi0XaSlxJ924LOC3Cwj64O3u0nI=', planningFiles],
+        ['视频编排', s => s.getVideoPromptInstructions('drama'), 15472, 'j69xR2U0+qKeK07Ovxzf/km9HvO3URaR99iLlJSoyl4=', videoFiles],
+        ['分集', s => s.getPlanEpisodesInstructions(), 3539, 'IQKxHvpMA2Vwhks5j7hpWgpmsqK42P0qkuS6rBpND/E=', novelFiles],
+        ['改编', s => s.getScriptInstructions('小说'), 12506, 'BY1BOF+IcYFGy3zOGEKrlUegmIkZBbjGMaEUkp8jnk0=', novelFiles],
+        ['整理', s => s.getScriptInstructions('剧本'), 4805, 'cZB7stlTKyDs93QH2Xq94XLj83aechn1Bbgi8bi+xik=', normalizeFiles],
+        ['精修', s => s.getTightenInstructions(), 8809, 'o6L0ppDCtJftqKlZ0gp2G3RQPgWBXsrGS4huaT5fPJU=', novelFiles],
+        ['镜头复核', s => s.RUNTIME_RULES.CAMERA_REVIEW, 711, 'DkHFXHAIaHOFGGIHE+hv1aDjf5Yqzm1hBRV62bQLYLI=', []],
     ];
     const issues = [];
-    for (const [name, run, min, docs] of routes) {
+    for (const [name, run, ...expected] of routes) {
         const { engine, loaded } = sandbox();
         try {
-            const text = lf(await run(engine.skills));
-            const headings = docs.flatMap(file => {
-                const body = reference ? brand(read(path.join(reference, file))) : read(path.join(pack, file));
-                return lf(body).match(/^#{1,3} .+$/gm) || [];
-            });
-            const lines = new Set(text.split('\n'));
-            const planOnly = docs.length === 1 && docs[0] === plan;
-            const missing = [...new Set(headings)].filter(h => !lines.has(h) &&
-                !(planOnly && h === '## 2. 人物与场景资产'));
-            const absent = docs.filter(f => !loaded.includes(f));
-            const extra = loaded.filter(f => !docs.includes(f));
-            t.diagnostic(name + ' ' + text.length + '/' + min);
-            if (text.length < min || missing.length || absent.length || extra.length) {
-                issues.push([name + ' ' + text.length + '/' + min, absent.length && '缺文件 ' + absent.join('、'),
-                    extra.length && '多载入 ' + extra.join('、'), missing.length && '缺标题 ' + missing.join(' / ')].filter(Boolean).join('，'));
-            }
+            const text = await run(engine.skills);
+            verify(issues, name, text, loaded, expected);
+            t.diagnostic(name + ' ' + text.length + '/' + expected[0]);
         } catch (err) {
             issues.push(name + ' 读取失败 ' + err.message);
         }
     }
+    // Keep the existing canvas single-image route checks, including local workflow variants.
+    for (const [name, kind, style, options, min, docs] of assetRoutes) {
+        const { engine, loaded } = sandbox();
+        try {
+            const raw = await engine.skills.getAssetPromptInstructions(kind, style, options);
+            const text = lf(raw);
+            const lines = new Set(text.split('\n'));
+            const headings = docs.flatMap(file => lf(brand(read(path.join(reference || pack, file)))).match(/^#{1,3} .+$/gm) || []);
+            const missing = headings.filter(h => !lines.has(h));
+            if (kind === 'prop') {
+                verify(issues, name, raw, loaded, routes[0].slice(2));
+            } else if (text.length < min || docs.some(f => !loaded.includes(f)) || loaded.some(f => !docs.includes(f))) {
+                issues.push(name + ' 字数或加载文件异常 ' + text.length + '/' + min + ' ' + loaded.join('、'));
+            }
+            if (missing.length) issues.push(name + ' 缺标题 ' + missing.join(' / '));
+            t.diagnostic(name + ' ' + (kind === 'prop' ? raw.length : text.length) + '/' + min);
+        } catch (err) {
+            issues.push(name + ' 读取失败 ' + err.message);
+        }
+    }
+    t.diagnostic('核对 ' + (routes.length + assetRoutes.length) + ' 组读取和契约');
     report(t, issues);
 });
-
-// 只拦截引擎真正准备交给 llm 的首包。不给模型回包，也不加载工作台 UI 或用户项目。
-async function capture(name, invoke, style = live, options = {}) {
-    const { engine } = sandbox();
-    const novel = '林青走进客厅，关上窗户。她望向窗外，听着楼下逐渐远去的脚步声。她想，他走了。';
-    const script = '1-1、客厅 日 内\n人物：林青\n△林青走进客厅，关上窗户。\n林青内心声：他走了。';
-    const assets = [{ id: 's', name: '客厅', kind: 'scene' }, { id: 'c', name: '林青', kind: 'character' },
-        { id: 'c2', name: '林青（少年）', characterName: '林青', kind: 'character' },
-        { id: 'p', name: '信封', kind: 'prop' }];
-    const segment = { id: 'seg', title: '关窗', source: script, assets: ['s', 'c'], sceneId: 's',
-        dialogue: [{ speaker: '林青', mode: 'inner', text: '他走了。' }] };
-    const episode = { id: 'ep', title: '第一集', originalSource: novel, adaptedScript: script, segments: [segment] };
-    const project = { title: '离线检查', style, assets, episodes: [episode] };
-    const stop = Object.assign(new Error('已截获'), { name: 'AbortError' });
-    const calls = [];
-    const llm = async (system, user) => {
-        calls.push({ name, system, user });
-        throw stop;
-    };
-    try {
-        await invoke(engine, { llm, episode, project, assets, segment, segments: episode.segments,
-            scriptText: script, novelText: novel, ...options });
-    } catch (err) {
-        if (err !== stop) throw err;
-    }
-    // 旧绑定函数捕获了中止异常，也必须确认确实已抵达调用边界。
-    assert.equal(calls.length, 1, name + ' 未准确截获一次请求');
-    const call = calls[0];
-    assert.ok(call.system?.trim() && call.user?.trim(), name + ' 请求为空');
-    return call;
-}
-
-function episodeCuts(engine, ctx) {
-    // 仅执行分集函数，不运行 drama-studio.js 的页面初始化。
-    const functions = ['novelOutlineVolumes', 'episodeCuts'].map(name => {
-        const found = studio.match(new RegExp('^(?:async )?function ' + name + '\\([^]*?^\\}', 'm'));
-        assert.ok(found, '缺少分集入口 ' + name);
-        return found[0];
-    });
-    return vm.runInNewContext(functions.join('\n') + '\nepisodeCuts(source, title)', {
-        requireCleanEngine: () => engine, llm: ctx.llm, planning: null, source: ctx.novelText, title: ctx.project.title,
-    });
-}
-
-const stages = [
-    ['分集', episodeCuts],
-    ['改编', (e, c) => e.script.adaptEpisodeScript({ ...c, kind: '小说' })],
-    ['整理', (e, c) => e.script.adaptEpisodeScript({ ...c, kind: '剧本', outlineEntry: { originalSource: c.scriptText } })],
-    ['精修', (e, c) => e.script.tightenEpisodeScript({ ...c, script: c.scriptText.repeat(6) })],
-    ['写实提取', (e, c) => e.bible.buildOrMergeProjectBible(c)],
-    ['3D 提取', (e, c) => e.bible.buildOrMergeProjectBible(c), cartoon],
-    ['GPT 3D 提取', (e, c) => e.bible.buildOrMergeProjectBible(c), cartoon, gpt],
-    ['正式拆段', (e, c) => e.plan.planEpisodeAndAssets(c)],
-    ['绑定', (e, c) => e.plan.bindEpisodeSegmentsPass(c)],
-    ['重新识别', (e, c) => e.plan.reextractEpisodeAssets(c)],
-    ['视频编排', (e, c) => e.videoPrompt.composeSegmentVideoPrompt(c)],
-    ...assetRoutes.map(([name, kind, style, options]) => [name, (e, c) =>
-        e.assetPrompt.buildAssetImagePrompt({ ...c, asset: c.assets.find(a => a.kind === kind) }), style, options]),
-];
 
 const requests = await Promise.allSettled(stages.map(args => capture(...args)));
 const calls = requests.filter(r => r.status === 'fulfilled').map(r => r.value);
 const code = [...sources, ['drama-studio.js', studio]];
 const legacyName = /drama-[\w-]+-rules\.md/;
 
-test('3 / 正式拆段独占划分逻辑，旧规则不得进入请求', t => {
+test('3 / 3.0.9 实际首包、章节分配与旧规则隔离', async t => {
     const issues = [];
     requests.forEach((r, i) => {
         if (r.status === 'rejected') issues.push(stages[i][0] + ' 截获失败 ' + r.reason.message);
@@ -285,22 +243,41 @@ test('3 / 正式拆段独占划分逻辑，旧规则不得进入请求', t => {
             if (!line.trim().startsWith('//') && legacyName.test(line)) issues.push(file + ':' + (i+1) + ' 引用了旧规则');
         });
     }
-    // 区分原始读取层和请求层（3.0.9 studioDramaReference）。剥掉标题但留下正文也要报警。
-    const chapter = lf(read(path.join(reference || pack, plan))).match(/^## 3\. [\s\S]*?(?=^## 4\. )/m);
-    assert.ok(chapter?.[0].startsWith(section3), '未找到拆段第 3 节原文');
-    const markers = [section3, '### 装段顺序', '先标记硬边界，遇到就在前一行收段', '### 仪式段例外'];
-    for (const { name, system, user } of calls) {
+    const planText = lf(brand(read(path.join(reference || pack, plan))));
+    const chapters = planText.match(/^## 3\. [\s\S]*?(?=^## 5\. )/m)?.[0];
+    assert.ok(chapters?.startsWith(section3), '未找到第 3、4 节原文');
+    const markers = [section3, '### 装段顺序', '先标记硬边界，遇到就在前一行收段', '### 仪式段例外', '## 4. 台词预算与动作密度'];
+    const remaining = new Set(Object.keys(systems));
+    for (const { name, system, user, loaded } of calls) {
         const both = system + '\n' + user;
-        if (name === '正式拆段') {
-            if (!lf(system).includes(brand(chapter[0].trim()))) issues.push(name + ' 缺少完整第 3 节');
+        if (Object.hasOwn(systems, name)) {
+            verify(issues, name, system, loaded, systems[name]);
+            remaining.delete(name);
+            t.diagnostic(name + ' system ' + system.length + '/' + systems[name][0] + ' 字');
+        }
+        // KI planning → cEt removes sections 3–4 from both stages. WEt for a single
+        // prop receives KI directly. A header-only match must never pass.
+        if (name === '写实物品' || name === '3D 物品') {
+            if (!lf(system).includes(planText)) issues.push(name + ' 未收到完整 plan-reading');
         } else if (markers.some(h => both.includes(h))) {
-            issues.push(name + ' 误收拆段第 3 节');
+            issues.push(name + ' 误收第 3、4 节原文');
+        }
+        if (name === '正式拆段' && (!system.includes('startLine') || !system.includes('制作台按原文表演时长分段。'))) {
+            issues.push('正式拆段缺少 NEt 或 rWe');
         }
         if (legacyName.test(both)) issues.push(name + ' 请求包含旧规则路径');
         for (const { file, title, intro } of legacy) {
             if (both.includes(title) || (intro && both.includes(intro))) issues.push(name + ' 混入 ' + file);
         }
     }
+    for (const name of remaining) issues.push(name + ' 未比对 system');
+    // Also verify the independent system_prompt transport against the same bytes.
+    for (const [name, invoke, style, options] of stages) {
+        if (!Object.hasOwn(systems, name)) continue;
+        const call = await capture(name, invoke, style, options, true);
+        verify(issues, name + ' 独立 system_prompt', call.system, call.loaded, systems[name]);
+    }
+    t.diagnostic('完整 system 比对 ' + Object.keys(systems).length + ' 组 × 两种请求格式');
     t.diagnostic('离线截获 ' + calls.length + '/' + stages.length + ' 个首包，核对旧规则 ' + legacy.length + ' 份');
     report(t, issues);
 });
@@ -346,7 +323,7 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', t => {
             }
         }
         walk(payload);
-        const stage = name.endsWith('提取') ? '提取' : Object.hasOwn(userKeys, name) ? name : '生图词';
+        const stage = name.startsWith('改编') ? '改编' : name.endsWith('提取') ? '提取' : Object.hasOwn(userKeys, name) ? name : '生图词';
         const allowed = userKeys[stage].split(' ');
         for (const key of Object.keys(payload)) {
             if (!allowed.includes(key) && !fields.includes(key)) flag('user 顶层待核 ' + key, name);
