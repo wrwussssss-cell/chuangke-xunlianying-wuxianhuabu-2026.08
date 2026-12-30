@@ -370,6 +370,8 @@
             const versionId = r.version || asset?.adopted;
             const image = asset?.versions?.find(v => v.id === versionId);
             if (!image) continue;
+            // AIFISHER 3.0.9/3.0.10 ensureSegments: AI-generated scenes never inject photoLayout unless manually saved.
+            if ((image.sourceKind === 'generated' || image.source === 'generation') && !image.visualDescriptionManual) continue;
             const local = (!image.photoLayoutUrl || image.photoLayoutUrl === image.url) && image.photoLayout;
             const cached = asset.photoLayoutVersion === versionId &&
                 (!asset.photoLayoutUrl || asset.photoLayoutUrl === image.url) && asset.photoLayout;

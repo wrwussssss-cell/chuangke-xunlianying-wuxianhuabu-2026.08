@@ -77,8 +77,11 @@ class DramaCliRunnerTests(unittest.IsolatedAsyncioTestCase):
                 if editing:
                     self.assertTrue(content[0]["image_url"].startswith("data:image/png;base64,"))
                 self.assertIn("9:16", content[-1]["text"])
+                self.assertNotIn("central 80%", content[-1]["text"])
+                self.assertNotIn("Use size 720x1280", content[-1]["text"])
                 self.assertEqual(tool["size"], "720x1280")
                 self.assertEqual(tool["quality"], "high")
+                self.assertEqual(tool["background"], "opaque")
                 dest = Path(cmd[cmd.index("--out-image")+1])
                 self.assertEqual(dest.parent, self.root)
                 Image.new("RGB", (36, 64), "red").save(dest)
@@ -233,3 +236,37 @@ class DramaCliRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.await_args.args[run.await_args.args.index("--provider")+1], "codex")
         self.assertNotIn("--api-key", run.await_args.args)
         run.assert_awaited_once()
+
+    async def test_native_higher_res_same_ratio_is_preserved_and_rgba_flattened_for_opaque(self):
+        payload_169 = self.app.OnlineImageRequest(
+            codex_only=True, provider_id="codex", model="gpt-image-2", prompt="纯白色背景，3D次世代动漫渲染",
+            size="1280x720", aspect_ratio="16:9", resolution="1k", quality="high")
+
+        async def helper(*cmd, **kwargs):
+            body = json.loads(Path(cmd[cmd.index("--body-file") + 1]).read_text("utf8"))
+            self.assertEqual(body["tools"][0]["background"], "opaque")
+            self.assertNotIn("central 80%", body["input"][0]["content"][-1]["text"])
+            dest = Path(cmd[cmd.index("--out-image") + 1])
+            # Simulate GPT CLI returning native 1672x941 RGBA with transparent corners
+            img = Image.new("RGBA", (1672, 941), (0, 0, 0, 0))
+            img.putpixel((800, 450), (120, 60, 40, 255))
+            img.save(dest)
+            return self.process()
+
+        with patch.object(asyncio, "create_subprocess_exec", side_effect=helper):
+            result = await self.app.build_online_image_result(payload_169)
+
+        self.assertEqual(result["gpt_cli"]["source_size"], "1672x941")
+        self.assertEqual(result["gpt_cli"]["final_size"], "1672x941")
+        saved = self.app.output_file_from_url(result["images"][0])
+        self.assertNotIn("_upscaled_", saved)
+        with Image.open(saved) as pic:
+            self.assertEqual(pic.size, (1672, 941))
+            self.assertEqual(pic.mode, "RGB")
+            self.assertEqual(pic.getpixel((5, 5)), (255, 255, 255))
+            self.assertEqual(pic.getpixel((800, 450)), (120, 60, 40))
+
+    def test_explicit_transparent_prompt_sets_transparent_background(self):
+        body = self.app.codex_image_body("16:9横版透明PNG人物群像设定图，背景完全透明", "1280x720", "gpt-image-2", [])
+        self.assertEqual(body["tools"][0]["background"], "transparent")
+        self.assertIn('background="transparent"', body["instructions"])

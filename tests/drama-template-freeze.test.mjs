@@ -472,3 +472,81 @@ test('5 / 3.0.9 同回包出口逐字一致与零自创后处理强拦截',async
     t.diagnostic('ZQ/ZV/xb '+outlet.segments+' 段 '+outlet.shots+' 镜，逐字差异 0。无图提交同拒 '+outlet.restricted+'，原档 '+outlet.samples.length+' 处');
     t.diagnostic('F-07 证据文字 '+outlet.evidence+' 段，不用图 '+outlet.inline.items+' 项，含 '+outlet.inline.props+' 项道具');
 });
+
+test('6 / F-09 有图态识图边界、场景头与 3D 场景重写冻结', async t => {
+    const { engine } = sandbox();
+    const charAsset = {
+        id: 'c1', kind: 'character', name: '柳翠娘', englishName: 'Liu Cuiniang',
+        voice: '二十岁女性，音色细软', adopted: 'vc1',
+        versions: [{ id: 'vc1', url: '/assets/c1.png', sourceKind: 'generated', visualDescription: '黑发低髻，右颊暗红胎记，灰蓝粗布短袄。' }],
+    };
+    const genScene = {
+        id: 's1', kind: 'scene', name: '青岚村鲁家大门口', description: '暮春细雨农家院门', adopted: 'vs1',
+        versions: [{
+            id: 'vs1', url: '/assets/s1.png', sourceKind: 'generated',
+            visualDescription: '不应该拼进头的242字AI场景描述', photoLayout: '不应该注入站位的图中无窗无桌椅',
+        }],
+    };
+    const uploadedScene = {
+        id: 's2', kind: 'scene', name: '值班室', description: '旧值班室', adopted: 'vs2',
+        versions: [{
+            id: 'vs2', url: '/assets/s2.png', sourceKind: 'upload',
+            visualDescription: '左窗右门，靠墙放旧木桌',
+        }],
+    };
+    const genProp = {
+        id: 'p1', kind: 'prop', name: '铁锤', description: '沉重黑铁锤', adopted: 'vp1',
+        versions: [{ id: 'vp1', url: '/assets/p1.png', sourceKind: 'generated', visualDescription: '不该自动识图的铁锤描述' }],
+    };
+
+    // 1) AI 生成场景与物品绝不往 Subject 头塞「以参考图所示布局为准」，也不往 sceneLayoutsBySegment 塞 photoLayout
+    const segGen = {
+        id: 'seg1', assets: ['c1', 's1', 'p1'], sceneId: 's1', seconds: 10, promptFormat: 'high-drama-v1',
+        storyboardData: {
+            characterIds: ['c1'], voiceOnlyCharacterIds: [], sceneId: 's1', propIds: ['p1'],
+            blocking: '柳翠娘跪在门前青石板上。',
+            shots: [{ visibleCharacterIds: ['c1'], action: '中景，柳翠娘抬头。音效：雨声。', dialogue: [] }],
+        },
+    };
+    const refsGen = [
+        { id: 'c1', asset: 'c1', kind: 'character', mode: 'image', name: '柳翠娘', version: 'vc1', url: '/assets/c1.png' },
+        { id: 's1', asset: 's1', kind: 'scene', mode: 'image', name: '青岚村鲁家大门口', version: 'vs1', url: '/assets/s1.png' },
+        { id: 'p1', asset: 'p1', kind: 'prop', mode: 'image', name: '铁锤', version: 'vp1', url: '/assets/p1.png' },
+    ];
+    const projGen = { style: '3D 漫剧', assets: [charAsset, genScene, genProp] };
+    assert.equal(engine.videoPrompt.collectScenePhotoLayouts(refsGen, projGen), undefined, 'AI 生成场景不得注入 photoLayout');
+    assert.equal(engine.core.pictureAppearance(genScene, refsGen[1]), '', 'AI 生成场景不得回传自动识图外观');
+    assert.equal(engine.core.pictureAppearance(genProp, refsGen[2]), '', '物品不得回传自动识图外观');
+    const compiledGen = engine.videoPrompt.compileSegmentPrompt({
+        segment: segGen, references: refsGen, storyboard: segGen.storyboardData,
+        mappedDialogue: [], projectAssets: projGen.assets, project: projGen,
+    });
+    assert.match(compiledGen.header, /<Subject 2>是青岚村鲁家大门口场景。/u);
+    assert.doesNotMatch(compiledGen.header, /以参考图所示布局为准|不应该拼进头/u);
+
+    // 2) 用户手动上传的实景场景照保留「以参考图所示布局为准」
+    const segUp = {
+        id: 'seg2', assets: ['c1', 's2'], sceneId: 's2', seconds: 8, promptFormat: 'high-drama-v1',
+        storyboardData: {
+            characterIds: ['c1'], voiceOnlyCharacterIds: [], sceneId: 's2', propIds: [],
+            blocking: '柳翠娘站在门边。',
+            shots: [{ visibleCharacterIds: ['c1'], action: '中景，柳翠娘张望。音效：脚步声。', dialogue: [] }],
+        },
+    };
+    const refsUp = [
+        refsGen[0],
+        { id: 's2', asset: 's2', kind: 'scene', mode: 'image', name: '值班室', version: 'vs2', url: '/assets/s2.png' },
+    ];
+    const compiledUp = engine.videoPrompt.compileSegmentPrompt({
+        segment: segUp, references: refsUp, storyboard: segUp.storyboardData,
+        mappedDialogue: [], projectAssets: [charAsset, uploadedScene], project: { style: '真人写实', assets: [charAsset, uploadedScene] },
+    });
+    assert.match(compiledUp.header, /<Subject 2>是值班室场景。以参考图所示布局为准：左窗右门，靠墙放旧木桌。/u);
+
+    // 3) drama-studio.js 源码契约：人物识图限定 80–180 字、AI 场景跳过自动识图与 cacheScenePhotoLayouts、assetPromptNeedsRewrite 覆盖 scene
+    assert.match(studio, /写80至180字中文外观/u, '人物识图必须对齐 3.0.10 的 80–180 字限制');
+    assert.match(studio, /function needsAutoReferenceAppearance[\s\S]*version\.sourceKind !== 'generated'/u, '自动识图必须跳过 AI 生成场景与物品');
+    assert.match(studio, /function cacheScenePhotoLayouts[\s\S]*version\.sourceKind === 'generated'/u, 'cacheScenePhotoLayouts 必须跳过 AI 生成场景');
+    assert.match(studio, /function assetPromptNeedsRewrite[\s\S]*\['character','scene'\]\.includes\(asset\?\.kind\)/u, '切换路线时必须同步检查 character 和 scene 的 promptRule');
+    t.diagnostic('F-09 有图态识图边界、场景头、80–180 字人物识图与 scene 重写 4/4 通过');
+});

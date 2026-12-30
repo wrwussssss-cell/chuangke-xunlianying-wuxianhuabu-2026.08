@@ -86,6 +86,8 @@ const pickedSegments = new Set();
 const videoWorks = new Map();
 const productionSync = new Map();
 const projectSyncErrors = new Map();
+const studioConflicts = new Map();
+const conflictHint = '本机进度和服务器不一致。请回项目库核对并点击「同步本机进度」。';
 const deletedProjects = new Set();
 let studioLibraryRequest = null, studioLibraryError = '';
 let deliveryDownload = null;
@@ -116,7 +118,7 @@ function post(body){ return {method:'POST', headers:{'Content-Type':'application
 async function api(path, options){
     const res = await fetch(path, options);
     const payload = await res.json().catch(() => null);
-    if(!res.ok || !payload) throw Object.assign(new Error(payload?.error?.message || (typeof payload?.detail === 'string' ? payload.detail : '请求失败（' + res.status + '）')),{status:res.status});
+    if(!res.ok || !payload) throw Object.assign(new Error(payload?.error?.message || (typeof payload?.detail === 'string' ? payload.detail : '请求失败（' + res.status + '）')),{status:res.status,code:payload?.error?.code});
     return payload;
 }
 async function retryAutoRequest(request){
@@ -277,7 +279,8 @@ function renderStudioSyncStatus(){
     const unfinished = [...projectSyncErrors.keys()].filter(id=>!deletedProjects.has(id)).length;
     const editor = active || (project?.rev && productionSync.has(project.id) ? '正在同步这个项目…' : '');
     const atRisk = [...memoryOnlyDrafts].some(id=>!deletedProjects.has(id) && projectSyncErrors.has(id));
-    const library = studioLibraryError || (atRisk ? '浏览器空间不足且服务器未同步，部分修改仅在当前页面，请勿关闭或刷新。' : unfinished ? unfinished+' 个项目的浏览器草稿已保留，服务器同步待处理。' : '');
+    const library = studioLibraryError || (atRisk ? '浏览器空间不足且服务器未同步，部分修改仅在当前页面，请勿关闭或刷新。'
+        : studioConflicts.size ? conflictHint : unfinished ? unfinished+' 个项目的浏览器草稿已保留，服务器同步待处理。' : '');
     for(const [id,text] of [['projectSyncStatus',editor],['librarySyncStatus',library]]){
         if($(id).textContent !== text) set(id,text);
         $(id).hidden = !text;
@@ -288,10 +291,14 @@ function refreshStudioLibrary(){
     studioLibraryRequest = loadStudioLibrary().finally(()=>{ studioLibraryRequest = null; });
     return studioLibraryRequest;
 }
+async function fetchStudioLibrary(){
+    const {data} = await api('/api/drama/studio-projects',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+    if(!Array.isArray(data?.projects)) throw new Error('无法读取服务器项目库。');
+    return data;
+}
 async function loadStudioLibrary(){
     try {
-        const {data} = await api('/api/drama/studio-projects',{cache:'no-store',signal:AbortSignal.timeout(6000)});
-        if(!Array.isArray(data?.projects)) throw new Error('无法读取服务器项目库。');
+        const data = await fetchStudioLibrary();
         const blocked = new Set();
         for(const entry of data.projects){
             if(entry.deleted){
@@ -309,9 +316,9 @@ async function loadStudioLibrary(){
             // A quota-reduced cache omits shot data. Only rehydrate an exact,
             // fully synced copy. Never replace an unsynced or divergent draft.
             if(!sameState && local && local.rev === base && base === entry.rev &&
-                hasFailedLookReview(entry.state.autoProduction) &&
                 JSON.stringify(local) === JSON.stringify(slimProjectForLocalCache(entry.state))){
                 projectMemoryCache.set(entry.id,entry.state);
+                studioConflicts.delete(entry.id);
                 projectSyncErrors.delete(entry.id);
                 continue;
             }
@@ -320,10 +327,12 @@ async function loadStudioLibrary(){
                     store(key,entry.state);
                     store(prefix+'synced:'+entry.id,entry.rev);
                 }
+                studioConflicts.delete(entry.id);
                 projectSyncErrors.delete(entry.id);
             } else if(base !== entry.rev || local.rev <= entry.rev){
                 blocked.add(entry.id);
-                projectSyncErrors.set(entry.id,'服务器已有另一份更新，这个浏览器的草稿已保留。');
+                studioConflicts.set(entry.id,entry);
+                projectSyncErrors.set(entry.id,conflictHint);
             }
         }
         studioLibraryError = data.unreadable ? '服务器上有 '+data.unreadable+' 个项目待核对，其余项目已加载。' : '';
@@ -382,6 +391,57 @@ function projectMeta(item){
         episode.segments.filter(segment => segment.outputs?.length).length,0);
     return [item.targetEpisodes ? '计划 ' + item.targetEpisodes + ' 集' : '', item.assets.length + ' 项资产', generated ? '已生成 ' + generated + ' 段' : ''].filter(Boolean).join(' · ');
 }
+function conflictSummary(item){
+    const count = item.episodes.reduce((total,ep)=>total+ep.segments.length,0);
+    const time = new Date(item.updated).toLocaleString('zh-CN');
+    return item.assets.length+' 项资产，'+count+' 段，'+time;
+}
+function hasPendingProduction(item){
+    return item.autoProduction?.status === 'running' || item.assets.some(pendingImage) ||
+        item.episodes.some(ep=>ep.segments.some(s=>s.task || s.requestKey));
+}
+async function reconcileStudioDraft(item){
+    const id = item.id, server = studioConflicts.get(id);
+    if(!server || server.deleted || server.state?.id !== id || server.state.rev !== server.rev ||
+        !Number.isSafeInteger(server.rev) || !Number.isSafeInteger(item.rev) || server.state.source !== item.source){
+        throw new Error('无法核对同一份原稿，请先检查项目库。本机草稿已保留。');
+    }
+    const key = prefix+'project:'+id;
+    const persisted = localStorage.getItem(key), base = studioRevision(id);
+    const unchanged = ()=>!productionSync.has(id) && studioRevision(id) === base &&
+        localStorage.getItem(key) === persisted && JSON.stringify(readProject(id)) === JSON.stringify(item);
+    if(!unchanged()) throw new Error('本机进度已变化，请重新核对。');
+    if(hasPendingProduction(item) || hasPendingProduction(server.state) ||
+        [...videoWorks.values()].some(work=>work.projectId === id)){
+        throw new Error('还有进行中的任务或待核对的回执，请先暂停并取回结果。');
+    }
+    if(!confirm('同步「'+item.title+'」的本机进度？\n本机 '+conflictSummary(item)+
+        '\n服务器 '+conflictSummary(server.state)+'\n\n将用本机内容替换服务器项目，服务器独有的内容不会合并。不会启动生成。')) return;
+    if(!unchanged()) throw new Error('本机进度已变化，请重新核对。');
+    // Only this explicit choice may use the displayed server revision. The
+    // ordinary save queue must never advance its own base after a conflict.
+    const next = {...item,rev:Math.max(item.rev,server.rev)+1,updated:Date.now()};
+    const run = next.autoProduction;
+    if(run?.status === 'failed' && Array.isArray(run.failures) && run.failures.length && run.failures.every(issue=>
+        issue?.phase === 'image' && [conflictHint,'另一窗口已保存更新，请从项目库打开最新版本。'].includes(issue.error))){
+        next.autoProduction = {...run,status:'paused',failures:[],error:'',detail:'项目已同步，可继续生成参考图'};
+    }
+    const payload = window.DramaB.bridge.exportForC({project:next});
+    const {data} = await api('/api/drama/studio-projects/'+encodeURIComponent(id),
+        {...post({...payload,studioState:next,expectedStudioRevision:server.rev}),method:'PUT'});
+    if(!data?.stateStored || data.studioRevision !== next.rev) throw new Error('未收到同步确认，本机草稿已保留。');
+    const saved = (await fetchStudioLibrary()).projects.find(entry=>entry.id===id && !entry.deleted);
+    if(saved?.rev !== next.rev || JSON.stringify(saved.state) !== JSON.stringify(next) || !unchanged()){
+        throw new Error('同步期间项目有变化，请重新核对。本机草稿已保留。');
+    }
+    store(key,next);
+    store(prefix+'synced:'+id,next.rev);
+    studioConflicts.delete(id);
+    projectSyncErrors.delete(id);
+    void syncProjectBibleWorkspace(next);
+    open(next,next.autoProduction?.stage === 'assets' ? 'assets' : 'script');
+    return next;
+}
 function projectCard(item){
     const card = node('button',null,'project-card');
     card.type = 'button';
@@ -411,11 +471,33 @@ function projectCard(item){
     remove.type = 'button';
     remove.setAttribute('aria-label','删除项目「'+item.title+'」');
     remove.addEventListener('click',()=>deleteProject(item));
-    tile.append(card,remove);
+    if(studioConflicts.has(item.id)){
+        const sync = node('button','同步本机进度');
+        sync.type = 'button';
+        sync.setAttribute('aria-label','同步本机进度「'+item.title+'」');
+        sync.addEventListener('click',async()=>{
+            if(busy) return;
+            busy = sync.disabled = true;
+            try {
+                const saved = await reconcileStudioDraft(item);
+                if(saved) message('项目已同步。核对后可继续制作。');
+            } catch(error){
+                set('homeStatus',error.message);
+                if(error.status === 409) void refreshStudioLibrary();
+            } finally {
+                busy = sync.disabled = false;
+                renderProjects();
+                renderStudioSyncStatus();
+                if(!$('projectWorkspace').hidden) refreshActions();
+            }
+        });
+        tile.append(card,sync);
+    } else tile.append(card,remove);
     return tile;
 }
 function forgetDeletedProject(id){
     deletedProjects.add(id);
+    studioConflicts.delete(id);
     projectSyncErrors.delete(id);
     projectMemoryCache.delete(id);
     memoryOnlyDrafts.delete(id);
@@ -515,6 +597,7 @@ function openHome(){
     $('projectHome').hidden = false;
     $('projectWorkspace').hidden = true;
     renderProjects();
+    if(studioConflicts.size) void refreshStudioLibrary();
 }
 function novelSplitMode(item){
     return item.novelSplit || (item.targetEpisodes === 1 ? 'single' : item.targetEpisodes > 1 ? 'even' : 'story');
@@ -1530,8 +1613,9 @@ async function requestLLM(system, input, context, structured, images, planner, o
         throw new Error('模型「'+plannerDisplayLabel(planner)+'」所属平台已关闭或未启用，请在「视频提示词模型」或「文字模型」中切换为其他可用模型（如 DeepSeek）。');
     }
     const isDeepSeek = !viaCli && (provider === 'deepseek' || /^deepseek-(?:flash|v4-pro)$/iu.test(String(model || '')));
+    const isAgyCli = !viaCli && (provider === 'gemini-cli' || providerList.some(p => p.id === provider && p.protocol === 'gemini-cli'));
     // Match AIFISHER 3.0.9 DeepSeekProvider: enable thinking (reasoning_effort: high) across all Drama Studio structured calls unless explicitly disabled
-    const allowThinking = isDeepSeek ? (options?.allowThinking !== false) : Boolean(options?.allowThinking);
+    const allowThinking = (isDeepSeek || isAgyCli) ? (options?.allowThinking !== false) : Boolean(options?.allowThinking);
     const background = context ? '剧本前置资料，仅供了解人物或场景，不属于本次分段正文。\n'+context : '';
     // Build from the original parts for every attempt, including a corrected task.
     const buildRequest = (userMsg) => post({provider,model,
@@ -1543,7 +1627,7 @@ async function requestLLM(system, input, context, structured, images, planner, o
         ...(allowThinking && !viaCli ? {allow_thinking:true} : {}),
         ...(planning || structured ? {structured_plan:true} : {})});
     const parseOptions = { allowPlainPromptFallback: Boolean(options?.allowPlainPromptFallback) };
-    const timeoutMs = viaCli ? 930000 : allowThinking ? Math.max(PLAN_REQUEST_TIMEOUT,310000) : PLAN_REQUEST_TIMEOUT;
+    const timeoutMs = (viaCli || isAgyCli) ? 930000 : allowThinking ? Math.max(PLAN_REQUEST_TIMEOUT,310000) : PLAN_REQUEST_TIMEOUT;
     const runSingleCall = async (userMsg) => {
         const request = buildRequest(userMsg);
         if(!planning){
@@ -2623,7 +2707,7 @@ function assetPromptNeedsRewrite(asset){
     if(!String(asset?.prompt || '').trim()) return true;
     if(asset?.promptStyle && asset.promptStyle !== project.style) return true;
     const expected = expectedAssetPromptRule(asset);
-    if(asset?.kind === 'character' && is3dComicStyle(project?.style) && asset?.promptRule && expected && asset.promptRule !== expected){
+    if(['character','scene'].includes(asset?.kind) && asset?.promptRule && expected && asset.promptRule !== expected){
         return true;
     }
     return false;
@@ -2840,9 +2924,16 @@ function saveReferenceAppearance(asset,version,description){
     renderAssets();
     message('外观描述已保存到这个图片版本。相关段落会按当前引用重新编排。');
 }
-function storedAppearance(version){
+function needsAutoReferenceAppearance(asset,version){
+    if(!asset || !version) return false;
+    if(asset.kind === 'character') return true;
+    if(asset.kind === 'scene') return version.sourceKind !== 'generated' && version.source !== 'generation';
+    return false;
+}
+function storedAppearance(version,asset){
     if(version?.visualDescriptionUrl && version.visualDescriptionUrl !== version.url) return '';
-    return clean(version?.visualDescription,600);
+    if(asset && !version?.visualDescriptionManual && !needsAutoReferenceAppearance(asset,version)) return '';
+    return clean(version?.visualDescription,asset?.kind === 'character' ? 260 : 600);
 }
 function storeReferenceAppearance(assetId,version,description,options = {}){
     const asset = project.assets.find(item=>item.id === assetId);
@@ -2943,10 +3034,10 @@ function fallbackReferenceAppearance(asset,version,replaced = false){
 }
 async function requestReferenceAppearance(asset,version,planner = ''){
     const guidance = asset.kind === 'character'
-        ? '反推这张人物参考图中人物的真实可见外观，用于写入视频提示词的 <Subject> 锚点。写清：性别与大致年龄外观、发型发色与扎法/碎发、肤色与显著面部/妆容特征、上装与内搭（颜色/面料/款式）、下装、鞋履与显著配饰，写成 2–4 句连贯中文描述。严禁描写「画面分为左中右三部分」「三视图」「纯灰棚拍背景」「全身正面背面展示」等排版或背景废话，只写这个人物本身长什么样、穿什么。不可编造看不清的细节。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。'
+        ? '根据实际上传的人物图，写80至180字中文外观，写发型、衣着颜色款式、脸部与可见配饰，仅写画面可见特征。严禁描写「画面分为左中右三部分」「三视图」「纯白/纯灰背景」「全身正面背面展示」等排版或背景废话，不得沿用旧设定或猜测身份。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。'
         : asset.kind === 'scene'
-            ? '反推这张场景参考图中真实可见的空间与环境外观，用于写入视频提示词的 <Subject> 场景锚点。写清：空间类型与布局、时段与主辅光色、前景/中景/远景主要陈设与关键物件（颜色/材质/位置）及背景窗景，写成 2–4 句连贯中文描述。不可编造图中没有的物体或人物。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。'
-            : '反推这张物品参考图中真实可见的单品外观，用于写入视频提示词的 <Subject> 道具锚点。写清：物品本体形态、颜色、材质质感、关键结构及清晰可见的文字内容，写成 2–3 句连贯中文描述。严禁写「纯黑背景/45度悬浮」以外的无中生有场景。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。';
+            ? '看实际照片，用中文描述可见场景，从照片视角写门窗、家具、墙面、地板的左右和前后关系。不要猜测面积、朝向、画外空间，不要描述水印。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。'
+            : '反推这张物品参考图中真实可见的单品外观，用1–2句简洁中文写物品本体形态、颜色、材质质感、关键结构及清晰可见的文字内容。不可编造图中没有的场景。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。';
     const current = value('planner') || '';
     const primaryIsKnownNonVision = !planner && (nonVisionPlanners.has(current) || isKnownNonVisionModel(parsePlannerValue(current).model));
     const candidates = visionPlannerCandidates(planner);
@@ -2961,7 +3052,7 @@ async function requestReferenceAppearance(asset,version,planner = ''){
         try {
             const output = await llm(guidance,
                 '识别并反推随请求附带的'+kindNames[asset.kind]+'「'+asset.name+'」当前参考图的真实可见外观。', '', true, [version.url],candidate,'识图反推外观 · '+asset.name);
-            const description = clean(output?.visible,600);
+            const description = clean(output?.visible,asset.kind === 'character' ? 260 : 600);
             if(description){
                 if(candidate) lastVisionPlanner = candidate;
                 return description;
@@ -2998,7 +3089,7 @@ function openReferenceReview(asset,version,picture){
     set('referenceReviewTitle','核对图 '+picture+' · '+asset.name+' · 版本 '+(asset.versions.indexOf(version)+1));
     $('referenceReviewImage').src = version.url;
     $('referenceReviewImage').alt = asset.name;
-    $('referenceReviewText').value = version?.visualDescriptionFallback ? '' : storedAppearance(version);
+    $('referenceReviewText').value = version?.visualDescriptionFallback ? '' : storedAppearance(version,asset);
     const options = [...$('planner').options].filter(option=>option.value);
     $('referenceReviewModel').replaceChildren(...options.map(option=>choice(option.text,option.value)));
     const preferred = visionPlannerCandidates()[0] || value('planner');
@@ -4833,7 +4924,9 @@ async function cacheScenePhotoLayouts(pictures,vpEng,planner){
         const asset = project.assets.find(a=>a.id === ref.asset);
         const matches = v=>v.id === ref.version && v.url === ref.url;
         const version = asset?.versions?.find(matches);
-        if(!version || (version.photoLayout && (!version.photoLayoutUrl || version.photoLayoutUrl === ref.url)) ||
+        // AIFISHER 3.0.9/3.0.10 ensureSegments: never auto-scan AI-generated scene images.
+        if(!version || version.sourceKind === 'generated' || version.source === 'generation' ||
+            (version.photoLayout && (!version.photoLayoutUrl || version.photoLayoutUrl === ref.url)) ||
             (asset.photoLayout && asset.photoLayoutVersion === ref.version && (!asset.photoLayoutUrl || asset.photoLayoutUrl === ref.url))) continue;
         const layout = await vpEng.analyzeScenePhotoLayout({asset,imageUrl:ref.url,llm,message,planner:visionPlanner});
         if(!layout || project.id !== projectId) continue;
@@ -6366,6 +6459,7 @@ async function publishProduction(snapshot = project){
     const payload = window.DramaB.bridge.exportForC({project:snapshot});
     const request = (previous?.request || Promise.resolve()).catch(()=>{}).then(async()=>{
         try {
+            if(studioConflicts.has(id)) throw Object.assign(new Error(conflictHint),{status:409,code:'REVISION_CONFLICT'});
             const options = {...post({...payload,studioState:snapshot,expectedStudioRevision:studioRevision(id)}),method:'PUT'};
             const {data} = await retryAutoRequest(()=>api('/api/drama/studio-projects/' + encodeURIComponent(id),autoWorking
                 ? {...options,signal:AbortSignal.timeout(20000)} : options));
@@ -6376,6 +6470,10 @@ async function publishProduction(snapshot = project){
             }
             return data;
         } catch(error){
+            if(error.status === 409 && error.code === 'REVISION_CONFLICT'){
+                if(!studioConflicts.has(id)) studioConflicts.set(id,null);
+                error.message = conflictHint;
+            }
             projectSyncErrors.set(id,memoryOnlyDrafts.has(id) ? '空间不足且同步失败，最新修改仅在当前页面，请勿关闭或刷新。'
                 : error.status === 409 ? error.message : '此项目已保存在浏览器，暂时无法同步到服务器。');
             throw error;
@@ -6399,7 +6497,7 @@ function referencesFor(segment, required = true, assets = project.assets){
             return null;
         }
         return {asset:id,version:version.id,url:version.url,role:asset.kind,name:asset.name,
-            versionNumber:asset.versions.indexOf(version)+1,visualDescription:storedAppearance(version)};
+            versionNumber:asset.versions.indexOf(version)+1,visualDescription:storedAppearance(version,asset)};
     }).filter(Boolean);
 }
 function usesChenyuVideo(){
@@ -6465,12 +6563,17 @@ function isReplacedOrExternalRef(segment,ref,previous = lastPromptPictures(segme
     const version = refVersion(segment,asset);
     return ['upload','library','capture'].includes(version?.sourceKind);
 }
+function refNeedsAutoAppearance(segment,ref){
+    const asset = project.assets.find(item=>item.id === ref.asset);
+    const version = refVersion(segment,asset);
+    return needsAutoReferenceAppearance(asset,version);
+}
 function uncheckedReferenceImages(segment,refs = videoReferences(segment,false)){
     const previous = lastPromptPictures(segment);
-    return refs.filter(ref=>!ref.visualDescription && isReplacedOrExternalRef(segment,ref,previous));
+    return refs.filter(ref=>!ref.visualDescription && refNeedsAutoAppearance(segment,ref) && isReplacedOrExternalRef(segment,ref,previous));
 }
 function uncaptionedReferenceImages(segment,refs = videoReferences(segment,false)){
-    return refs.filter(ref=>!ref.visualDescription);
+    return refs.filter(ref=>!ref.visualDescription && refNeedsAutoAppearance(segment,ref));
 }
 function referenceReviewKeyCompatible(savedKey,refs,segment){
     const current = referenceReviewKey(refs);
@@ -6882,6 +6985,7 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
     const update = (type,label)=>setAssetImageState(asset.id,type,label);
     try {
         if(!task){
+            if(studioConflicts.has(project.id)) throw new Error(conflictHint);
             let request = asset.imageRequest;
             if(request?.mapping.providerKind === 'gpt-image'){
                 if(!allowUncertainRetry || !confirm('上次生图提交未返回任务号。确定重新提交这一张参考图？')){
@@ -6934,6 +7038,7 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
             if(!task){
                 update('active','提交中');
                 message(identityRefs.length ? '正在基于「'+identityRef.name+'」图生图锁脸生成「'+asset.name+'」…' : '正在生成「'+asset.name+'」的参考图…');
+                let savingBeforeSubmit = false;
                 try {
                     if(mapping.providerKind === 'comfyui'){
                         const nextWorkflowId = String(mapping.name || mapping.workflowId || '').trim();
@@ -6943,13 +7048,19 @@ async function generateAssetReference(asset,episode,allowUncertainRetry = false,
                         }
                         if(nextWorkflowId) lastComfyImageWorkflowId = nextWorkflowId;
                     }
-                    if(mapping.providerKind === 'gpt-image') await publishProduction();
+                    if(mapping.providerKind === 'gpt-image'){
+                        savingBeforeSubmit = true;
+                        await publishProduction();
+                        savingBeforeSubmit = false;
+                    }
                     task = await submit('image',request.prompt,{mapping,ratio:request.ratio,refs:request.refs || [],seed:request.seed,negativePrompt:request.negativePrompt || '',idempotencyKey:request.key,
                         episodeId:episode.id,target:{kind:'asset',targetId:asset.id,label:request.label}});
                 } catch(error){
-                    if(error.status && error.status < 500 && ![408,429].includes(error.status)){
+                    if(savingBeforeSubmit || error.status && error.status < 500 && ![408,429].includes(error.status)){
                         const fresh = project.assets.find(item=>item.id === asset.id) || asset;
-                        asset = {...fresh,imageRequest:null}; withAsset(asset);
+                        if(fresh.imageRequest?.key === request.key){
+                            asset = {...fresh,imageRequest:null}; withAsset(asset);
+                        }
                     }
                     throw error;
                 }
@@ -7045,6 +7156,11 @@ async function runGenerationBatch(items,limit,start,stopOnError = false){
     return {completed,failures};
 }
 async function dispatchAssetImages(episode,queue,concurrency,onStart,onSettled){
+    // Check a new batch once before any card starts writing prompts. Keep
+    // existing jobs pollable even if this project's next save is blocked.
+    if(queue.length && isGptCliRoute(effectiveConfig('image')) && !queue.some(pendingImage) && project.rev){
+        await publishProduction();
+    }
     const api = queue.some(a=>a.kind==='character' && !pendingImage(a)) && cleanEngine()?.castContinuity;
     if(api){
         const fresh = project.episodes.find(e=>e.id===episode.id) || episode;
@@ -8126,6 +8242,7 @@ async function trackAutoActivity(kind,label,action,summarize){
     }
 }
 function checkFullAutoSetup(episodeIds,options = null){
+    if(studioConflicts.has(project.id) && !project.assets.some(asset=>asset.imageTask)) throw new Error(conflictHint);
     const input = composer();
     if(!input.title || !input.source) throw new Error('请先填写项目名和原稿。');
     if(stage === 'assets' && assetDirty() || stage === 'segments' && segmentDirty()) throw new Error('请先保存或取消当前编辑。');

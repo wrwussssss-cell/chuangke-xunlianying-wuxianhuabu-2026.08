@@ -6316,14 +6316,24 @@ def codex_image_size(size):
     return value
 
 
+def codex_wants_transparent_background(prompt):
+    return bool(re.search(
+        r"透明背景|透明底|背景完全透明|透明\s*png|transparent\s+background|transparent\s+png",
+        str(prompt or ""),
+        re.I,
+    ))
+
+
 def codex_image_body(prompt, size, model, ref_paths):
     sent_size = codex_image_size(size)
     tool_model = str(model or "").strip().lower()
     if not re.fullmatch(r"gpt-image-\d+\.\d+-(?:sunburst|flare)(?:-\d{4}-\d{2}-\d{2})?", tool_model):
         tool_model = CODEX_IMAGE_PREFERRED
+    wants_transparent = codex_wants_transparent_background(prompt)
+    background = "transparent" if wants_transparent else "opaque"
     tool = {"type": "image_generation", "model": tool_model, "size": sent_size,
             "quality": "high", "action": "edit" if ref_paths else "generate",
-            "output_format": "png", "background": "auto"}
+            "output_format": "png", "background": background}
     content = []
     for path in ref_paths:
         try:
@@ -6341,11 +6351,17 @@ def codex_image_body(prompt, size, model, ref_paths):
     if width and height:
         divisor = math.gcd(width, height)
         shape = "portrait" if width < height else ("landscape" if width > height else "square")
-        framing = (f"Use size {sent_size} pixels, {shape} {width // divisor}:{height // divisor}. "
-                   "Preserve this aspect ratio. Keep subjects within the central 80% of the frame.")
-    content.append({"type": "input_text", "text": f"{prompt.strip()}\n{framing}"})
+        framing = f"Aspect ratio: {shape} {width // divisor}:{height // divisor}."
+    clean_prompt = prompt.strip()
+    content.append({"type": "input_text", "text": f"{clean_prompt}\n{framing}" if framing else clean_prompt})
+    instructions = (
+        "Call image_generation exactly once to return a single PNG. "
+        f'Always pass quality="high" and background="{background}"; never downgrade quality to low or medium. '
+        "Preserve the user's prompt faithfully without summarizing, omitting details, or altering the design."
+        + (f" {framing}" if framing else "")
+    )
     return {"model": codex_image_main_model(), "store": False, "stream": True,
-            "instructions": "Use image_generation once to return a single PNG. Set quality high. " + framing,
+            "instructions": instructions,
             "input": [{"role": "user", "content": content}], "tools": [tool],
             "tool_choice": {"type": "image_generation"}}
 
@@ -6406,17 +6422,51 @@ def codex_image_error(stdout, stderr):
     return (stdout or stderr).lower()[:4096]
 
 
-def finish_codex_image(path, size, meta):
+def codex_keep_native_size(src_size, target_size):
+    src_w, src_h = src_size
+    req_w, req_h = target_size
+    if not (src_w and src_h and req_w and req_h):
+        return True
+    if src_w < req_w or src_h < req_h:
+        return False
+    src_ratio = src_w / src_h
+    req_ratio = req_w / req_h
+    return abs(src_ratio - req_ratio) / req_ratio <= 0.03
+
+
+def codex_flatten_transparent_png(path):
+    """If an opaque request still returns transparent RGBA, composite onto white RGB without resizing."""
+    if not path or not os.path.isfile(path):
+        return path
+    with Image.open(path) as img:
+        img.load()
+        if img.mode not in ("RGBA", "LA", "PA"):
+            return path
+        rgba = img.convert("RGBA")
+        alpha_min, _alpha_max = rgba.getchannel("A").getextrema()
+        if alpha_min >= 255:
+            return path
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        bg.save(path, format="PNG")
+    return path
+
+
+def finish_codex_image(path, size, meta, *, opaque=True):
     try:
         with Image.open(path) as pic:
             pic.load()
+            src_size = (pic.width, pic.height)
             meta["source_size"] = f"{pic.width}x{pic.height}"
         target = parse_size_pair(size)
         if max(target) > 8192 or target[0] * target[1] > 33_554_432:
             raise HTTPException(422, "GPT CLI 输出尺寸过大。")
-        final = codex_postprocess_image_to_requested_size(path, size, "codex") or path
+        keep_native = codex_keep_native_size(src_size, target)
+        final = path if keep_native else (codex_postprocess_image_to_requested_size(path, size, "codex") or path)
+        if opaque:
+            final = codex_flatten_transparent_png(final)
         with Image.open(final) as pic:
-            if all(target) and pic.size != target:
+            if all(target) and not keep_native and pic.size != target:
                 raise HTTPException(502, "GPT CLI 成图尺寸处理失败，请检查输出目录。")
             meta.update(requested_size=size, final_size=f"{pic.width}x{pic.height}")
         url = codex_output_url_from_path(final)
@@ -6438,6 +6488,8 @@ def codex_postprocess_image_to_requested_size(path="", requested_size="", provid
         with Image.open(path) as img:
             img.load()
             if img.width == width and img.height == height:
+                return ""
+            if provider_text == "codex" and codex_keep_native_size((img.width, img.height), (width, height)):
                 return ""
             resample = getattr(Image, "Resampling", Image).LANCZOS
             oriented = ImageOps.exif_transpose(img)
@@ -6491,7 +6543,8 @@ async def generate_codex_provider_image_via_gpt_image_2_skill(prompt, size, mode
                 raise HTTPException(504, "GPT CLI 生图超时，未自动重试。") from exc
             if proc.returncode == 0:
                 meta = codex_image_metadata(stderr, body, preferred)
-                return await asyncio.to_thread(finish_codex_image, str(out), size, meta)
+                opaque = tool.get("background") != "transparent"
+                return await asyncio.to_thread(finish_codex_image, str(out), size, meta, opaque=opaque)
             message = codex_image_error(*codex_decode_output(stdout, stderr))
             if re.search(r"\b401\b|unauthori[sz]ed|access[_ -]?token|api[_ -]?key", message):
                 raise HTTPException(401, "GPT CLI 登录已失效，请重新登录 Codex。未切换到 API。")
@@ -7065,9 +7118,8 @@ async def gemini_cli_chat_text(payload, history_messages=None):
             prompt = f"{prompt}\n\n请严格只输出一个完整合法的 JSON 对象，不要使用 Markdown 代码块，不要输出前后解释文字，不要调用工具或修改任何文件。"
         else:
             prompt = f"{prompt}\n\n请直接回答用户，输出纯文本，不要修改项目文件。"
-        effort = ""
-        if wants_json:
-            effort = "medium" if getattr(payload, "allow_thinking", False) else "low"
+        # Antigravity CLI (agy) 统一开启 high 思考强度，对齐 DeepSeek high 思考模式。
+        effort = "high"
         raw = await run_gemini_cli(
             prompt,
             model=getattr(payload, "model", "") or GEMINI_CLI_DEFAULT_CHAT_MODELS[0],

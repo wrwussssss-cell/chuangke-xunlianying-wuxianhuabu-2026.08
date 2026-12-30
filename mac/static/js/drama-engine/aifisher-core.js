@@ -372,6 +372,15 @@
         return !rest.trim() || /^\s*【禁止项】/u.test(rest) ? text.slice(0,start) + rest : text;
     }
 
+    // AIFISHER 3.0.9/3.0.10 ensureSegments: only character images and user-uploaded/non-generated
+    // scene photos carry auto appearance. AI-generated scenes and props never inject auto-scanned prose.
+    function ignoresAutoAppearance(asset,version) {
+        if (!asset || !version || version.visualDescriptionManual) return false;
+        if (asset.kind === 'prop') return true;
+        if (asset.kind === 'scene' && (version.sourceKind === 'generated' || version.source === 'generation')) return true;
+        return false;
+    }
+
     // Resolve exactly the uploaded version, including a pin that differs from
     // the project default. Old asset definitions and sheet prompts cannot prove
     // what is visible on a replacement picture.
@@ -381,6 +390,7 @@
         const versions = asset?.versions ?? asset?.mediaVersions;
         const version = id && versions?.find(v=>v.id===id);
         if (id && versions?.length && !version) return '';
+        if (version && ignoresAutoAppearance(asset,version)) return '';
         if (version && ((ref.url && version.url && ref.url!==version.url) ||
             (version.visualDescriptionUrl && version.visualDescriptionUrl!==version.url))) return '';
         const value = version?.visualDescription || version?.appearance?.description || ref.visualDescription;
@@ -454,6 +464,7 @@
     function studioAppearance(asset,segment,voiceOnly) {
         const selected=studioVersion(asset,segment,voiceOnly);
         if (!selected) return '';
+        if (ignoresAutoAppearance(asset,selected)) return '';
         if (selected.visualDescriptionUrl && selected.visualDescriptionUrl!==selected.url) return '';
         return selected.appearance?.description || selected.visualDescription ||
             (asset.kind==='scene' && (!selected.photoLayoutUrl || selected.photoLayoutUrl===selected.url) && selected.photoLayout) || '';
