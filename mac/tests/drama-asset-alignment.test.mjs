@@ -17,12 +17,6 @@ function load() {
     return {engine,loads};
 }
 const actor = {name:'林澈',kind:'character',gender:'女',id:'c'};
-const face = {
-    gender:'female', faceShape:'EA_CLEAR', contrast:'CLEAR', profile:'COOL', makeup:'GENERAL',
-    irises:'dark brown', casting:'Lin Che, a 26-year-old East Asian woman and lead of a modern drama',
-    styling:'Long straight black hair falls over one shoulder, held behind the ear by a small copper pin with a narrow dark enamel centre. The side part begins over her left eyebrow. A pale cotton blouse is tucked into deep blue straight-leg linen trousers. A short matching jacket hangs open with plain brass buttons. Small flat leather shoes are buckled at the sides.',
-    complexion:'',
-};
 const look = '黑色长发轻拢耳后，脸颊细长，深棕瞳，浅灰棉衬衫，藏青亚麻长裤，黑色皮鞋，左耳铜发卡。'.repeat(5);
 
 test('跨集同名人物换装、同地昼夜共用别名时独立入库和绑定，回读保留各自的卡片与版本',async()=>{
@@ -53,12 +47,13 @@ test('跨集同名人物换装、同地昼夜共用别名时独立入库和绑�
         llm:async(_,text)=>{
             if (!text.startsWith('{')) return {segments:[{startLine:1,endLine:3,assetIds:['A02','A04']}]};
             request=JSON.parse(text);
-            return {bindings:[{segmentId:'s',primarySceneId:'asset4',characterIds:['asset2']}]};
+            return {bindings:[{segmentId:'s',primarySceneId:'asset4',sceneIds:[],characterIds:['asset2'],propIds:[]}]};
         },
     });
     assert.deepEqual(request.segments[0].candidateAssetIds,['asset2','asset4']);
-    assert.deepEqual(request.segments[0].requiredCharacterIds,['asset2']);
-    assert.deepEqual(Array.from(result.segments[0].assets),['asset2','asset4']);
+    // 两套造型同用江雨这一别名，正式绑定前不能凭初选推定是哪一套。
+    assert.deepEqual(request.segments[0].requiredCharacterIds,[]);
+    assert.deepEqual(Array.from(result.segments[0].assets),['asset4','asset2']);
 });
 
 test('同一造型和同一场景可按明确别名合并，不合并共用第三个别名的两人',()=>{
@@ -78,18 +73,18 @@ test('同一造型和同一场景可按明确别名合并，不合并共用第�
     assert.equal(assets.length,4);
 });
 
-test('只有夜景时不按场头造日景，正式绑定缺景后按白天段动作补正',async()=>{
+test('只有夜景时不按场头捏造日景，绑定缺景保留疑问，复提标记对应小段',async()=>{
     const {engine:{bible,plan,script}}=load();
     const scriptText='1-1、图书馆 日 内\n△一束日光照亮门厅。\n1-2、图书馆 夜 内\n△深夜闭馆。';
     const [heading]=script.extractScriptHeadings(scriptText);
-    const scene={name:'图书馆（夜）',aliases:['图书馆']};
+    const scene={kind:'scene',name:'图书馆（夜）',description:'闭馆后的夜间图书馆。'};
     assert.equal(bible.sceneCoversHeading([scene],heading),false);
     const episode={id:'ep',title:'白昼',adaptedScript:scriptText};
     const project={assets:[],style:'真人写实',episodes:[episode]};
     const newAsset=spec=>({...spec,id:spec.name,versions:[]});
     let calls=0;
     const initial=await bible.buildOrMergeProjectBible({project,episode,newAsset,
-        llm:async()=>{calls++;return {scenes:[scene]};}});
+        llm:async()=>{calls++;return {assets:[scene]};}});
     assert.equal(calls,1);
     assert.deepEqual(Array.from(initial.assets,a=>a.name),[scene.name]);
     assert.equal(plan.findSceneForHeading(initial.assets,heading),null);
@@ -101,67 +96,70 @@ test('只有夜景时不按场头造日景，正式绑定缺景后按白天段�
             sent.push(data);
             if (!data.operation) return {segments:[
                 {startLine:1,endLine:2,assetIds:[]},{startLine:3,endLine:4,boundary:'break',assetIds:['A01']}]};
-            if (data.operation==='bind-segment-assets') return {bindings:[
-                {segmentId:'day',primarySceneId:null,sceneMode:'missing'},
-                {segmentId:'night',primarySceneId:scene.name}]};
-            return {segments:[{segmentId:'day',scene:{name:'图书馆（日）',description:'日光照亮门厅。',evidence:'一束日光照亮门厅。'}}]};
+            assert.equal(data.operation,'bind-segment-assets');
+            return {bindings:[
+                {segmentId:'day',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[],missingAssets:[{kind:'scene',name:'图书馆（日）'}]},
+                {segmentId:'night',primarySceneId:scene.name,sceneIds:[],characterIds:[],propIds:[]}],questions:['day 缺图书馆（日）']};
         }});
-    assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets','supplement-visual-bindings']);
-    assert.deepEqual(sent[2].segments.map(s=>[s.segmentId,s.missingScene]),[['day',true]]);
-    assert.doesNotMatch(sent[2].segments[0].source,/深夜闭馆/u);
-    assert.deepEqual(Array.from(result.segments,s=>s.sceneId),['图书馆（日）',scene.name]);
-    assert.equal(result.assets.length,2);
-    assert.equal(bible.sceneCoversHeading(result.bible.scenes,heading),true);
-    assert.equal(plan.findSceneForHeading(result.assets,heading).name,'图书馆（日）');
-    assert.doesNotMatch(plan.findSceneForHeading(result.assets,heading).description,/深夜闭馆/);
+    assert.deepEqual(sent.map(x=>x.operation),[undefined,'bind-segment-assets']);
+    assert.doesNotMatch(sent[1].segments[0].sourceText,/深夜闭馆/u);
+    assert.deepEqual(Array.from(result.segments,s=>s.sceneId || ''),['',scene.name]);
+    assert.equal(result.assets.length,1);
+    assert.ok(result.questions.includes('day 缺图书馆（日）'));
+    assert.equal(result.segments[0].missingAssets[0].name,'图书馆（日）');
+    const payload=bible.extractionPayload({...project,...result},episode,scriptText,result.segments);
+    assert.deepEqual([...payload.missingSceneSegments],['day']);
+    assert.equal(plan.findSceneForHeading(result.assets,heading),null);
 });
 
-test('按物品用途和可读文字判断，普通陈设不建卡，关键线索到项目卡片仍保留',()=>{
+test('不按物件名称过滤提取结果，普通物件与已有线索随目录保留',()=>{
     const {engine:{bible,plan}}=load();
     const data=bible.mergeBibleIncremental(null,{props:[
         {name:'手机',visibleText:['证据已上传']},
         {name:'钥匙',role:'取出后打开证物箱的唯一钥匙'},
         {name:'酒杯',description:'桌上普通酒杯'},
     ]});
-    assert.deepEqual(Array.from(data.props,p=>p.name),['手机','钥匙']);
+    assert.deepEqual(Array.from(data.props,p=>p.name),['手机','钥匙','酒杯']);
     const assets=plan.mergeExtractedAssets([],data,spec=>({...spec,id:spec.name}));
-    assert.deepEqual(assets.map(a=>a.name),['手机','钥匙']);
+    assert.deepEqual(assets.map(a=>a.name),['手机','钥匙','酒杯']);
     assert.deepEqual([...assets[0].visibleText],['证据已上传']);
     assert.equal(assets[1].role,'取出后打开证物箱的唯一钥匙');
 });
 
-test('物品的原稿文字和用途经提取、存档、单卡重写仍完整，不让稿外内容进入逐字字段',async()=>{
+test('物品的原稿文字经提取、存档、单卡重写仍完整，不让稿外内容进入逐字字段',async()=>{
     const {engine}=load();
     const label='附录'.repeat(153)+'陈夕';
     const line='△她把印着“'+label+'”的一页纸交给了老师。';
     const episode={id:'e',title:'证据',adaptedScript:line};
     const project={style:'真人写实',episodes:[episode],assets:[]};
-    const prop={kind:'prop',name:'交接凭证',role:'辨认交接人',description:'折角的白纸',propEvidence:line,
-        visibleText:[label,'分数九十九'],storyEvidence:{kind:'card',text:[label]}};
+    const prop={kind:'prop',name:'交接凭证',description:'折角的白纸，中央黑墨印着“'+label+'”。'};
     const artwork='一页纤薄的白纸，折角压在左下方，侧光显出边角压痕和纸面短纤维。中央黑墨逐字印着“'+label+'”，纸张平铺在浅灰背景上，四周留白，微距镜头俯拍。\n\n负面提示词：人物，多余标记。';
     const state=await engine.bible.buildOrMergeProjectBible({project,episode,
         newAsset:({name,kind,description})=>({name,kind,description,id:'p',versions:[]}),
-        llm:async()=>({assets:[{...prop,prompt:artwork},{kind:'prop',name:'手机',visibleText:['分数九十九']}]})});
+        llm:async()=>({assets:[{...prop,prompt:artwork}]})});
     assert.equal(state.assets.length,1);
     const saved=JSON.parse(JSON.stringify(state));
     const [asset]=saved.assets;
     assert.equal(asset.prompt,artwork);
-    for (const row of [saved.bible.props[0],asset,engine.bible.catalogEntry(asset,episode.id)]) {
-        assert.equal(row.role,prop.role);
-        assert.equal(row.propEvidence,line);
-        assert.deepEqual([...row.visibleText],[label]);
-        assert.deepEqual([...row.storyEvidence.text],[label]);
+    for (const row of [saved.bible.props[0],asset]) {
+        assert.deepEqual(row.visibleText,[label]);
+        assert.deepEqual(row.storyEvidence,{kind:'text',text:[label]});
     }
+    const summary=engine.bible.catalogEntry(asset,episode.id);
+    assert.deepEqual(Object.keys(summary).sort(),['description','id','kind','name']);
+    assert.ok(summary.description.includes(label));
+    const unchecked={kind:'prop',name:'手机',description:'手机上显示“分数九十九”。'};
+    const {props}=engine.bible.extractionGroups({assets:[unchecked]},project,episode,line,[]);
+    assert.equal(props[0].visibleText,undefined);
+    assert.equal(props[0].storyEvidence,undefined);
     const restored={id:'e',title:'证据',segments:[{assets:['p'],source:line},{archived:true,source:'删除的旧稿'}]};
     let calls=0;
     const output=await engine.assetPrompt.buildAssetImagePrompt({asset,episode:restored,project:{...project,...saved,episodes:[restored]},
         llm:async(_,user)=>{
             calls++;
             const {target,episodes}=JSON.parse(user.slice(user.indexOf('{')));
-            assert.equal(target.role,prop.role);
-            assert.equal(target.propEvidence,line);
             assert.deepEqual(target.visibleText,[label]);
-            assert.deepEqual(target.storyEvidence,prop.storyEvidence);
+            assert.deepEqual(target.storyEvidence,asset.storyEvidence);
             assert.equal(episodes[0].script,line);
             assert.doesNotMatch(user,/分数九十九/);
             return {prompt:artwork};
@@ -174,7 +172,7 @@ test('物品的原稿文字和用途经提取、存档、单卡重写仍完整�
             visibleText:['另一页纸'],storyEvidence:{kind:'card',text:['另一页纸']}}]},()=>assert.fail('应沿用已有卡片'));
         assert.deepEqual([...retained.visibleText],[label]);
         assert.deepEqual(retained.storyEvidence,asset.storyEvidence);
-        assert.equal(retained.role,prop.role);
+        assert.equal(retained.description,asset.description);
     }
 });
 
@@ -188,10 +186,9 @@ test('行号划段不接收目录外新建卡，普通物品在动作行出现�
         newAsset:()=>assert.fail('行号模式只允许引用已提供的卡片'),
         llm:async(_,user)=>{
             calls++;
-            if(!user.startsWith('{')) return {assets:[{kind:'prop',name:'墙上的挂钩'}],
-                segments:[{startLine:1,endLine:2,assetIds:['A01','A03']}]};
+            if(!user.startsWith('{')) return {segments:[{startLine:1,endLine:2,assetIds:['A01','A03']}]};
             assert.deepEqual(JSON.parse(user).segments[0].candidateAssetIds,['room','key']);
-            return {bindings:[{segmentId:'s',primarySceneId:'room',propIds:['key']}]};
+            return {bindings:[{segmentId:'s',primarySceneId:'room',sceneIds:[],characterIds:[],propIds:['key']}]};
         }});
     assert.equal(calls,2);
     assert.deepEqual([...result.segments[0].assets],['room','key']);
@@ -223,16 +220,17 @@ test('assets 按当前集、已整理的相邻剧本和可见资产发包，排�
         newAsset:spec=>({...spec,id:'new'}),llm:async (sys,user,context)=>{
             assert.equal(context,'');
             assert.ok(sys.includes(engine.skills.RUNTIME_RULES.CHAR_WRITING_LIVE));
-            assert.ok(sys.includes(engine.skills.RUNTIME_RULES.SCENE_SKILL_WRAP));
+            assert.ok(sys.includes(engine.skills.RUNTIME_RULES.SCENE_WRITING));
+            assert.ok(!sys.includes(engine.skills.RUNTIME_RULES.SCENE_SKILL_WRAP));
             for (const rule of ['SINGLE_CHARACTER_LOCK','FLASHBACK_AND_SCREEN_SCENES']) {
                 assert.equal(sys.split(engine.skills.RUNTIME_RULES[rule]).length,2);
             }
-            assert.match(sys,/baseCharacter 填原名/);
-            assert.doesNotMatch(sys,/同一人物只建一个人物资产/);
+            assert.match(sys,/同一人物只建一个人物资产/);
+            assert.doesNotMatch(sys,/baseCharacter 填原名|assetLinks/);
             assert.match(user,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/);
             const obj = JSON.parse(user.slice(user.indexOf('{')));
             assert.deepEqual(obj, {title:'剧',videoRatio:'9:16',episode:{title:'正篇',script:episode.adaptedScript},
-                otherEpisodes:[{title:'前',script:'前文'},{title:'后',script:'后文'}],
+                requiredCast:[],otherEpisodes:[{title:'前',script:'前文'},{title:'后',script:'后文'}],
                 existingAssets:[{id:'c',kind:'character',name:'林澈',description:'人物'}]});
             return {assets:[],questions:[]};
         }});
@@ -249,74 +247,90 @@ test('跨集剧本只取整集，按距离优先并按集序恢复，同距优�
     assert.deepEqual(collect(),['3']);
 });
 
-test('3D 漫剧按实际路线组合，静态外貌独立，合并新增物品的完整提示词',async()=>{
-    for (const imageRoute of ['comfyui','gpt-image']) {
+test('3D 各线路用同一规则选择器，人物版式只由 GPT-3D 添加，不给道具拼英文尾',async()=>{
+    for (const imageRoute of ['comfyui','gpt-image','rh-cn','chenyu']) {
         const {engine,loads} = load();
         const episode = {id:'a',title:'正篇',adaptedScript:'△林澈手里拿着铜刻印章。'};
         const project = {title:'剧',style:'3D 漫剧',episodes:[episode],assets:[]};
+        const gpt=['comfyui','gpt-image'].includes(imageRoute);
+        const body=gpt ? look : '单人胸像竖幅，'+look;
         const output = await engine.bible.buildOrMergeProjectBible({project,episode,imageRoute,newAsset:spec=>({...spec,id:spec.name}),
             llm:async sys=>{
                 const rules = engine.skills.RUNTIME_RULES;
                 assert.ok(sys.includes(rules.PROP_3D_PREFIX));
-                assert.ok(sys.includes(rules.GPT_3D_CY.scene));
-                assert.equal(sys.includes(rules.GPT_3D_CY.character),imageRoute === 'gpt-image');
-                assert.equal(sys.includes(rules.GPT_3D_ASSET_NOTE),imageRoute === 'gpt-image');
-                assert.equal(sys.includes(rules.GPT_3D_VMT.scene),imageRoute !== 'gpt-image');
-                assert.doesNotMatch(sys,/【胶片型号】|统一角色与场景资产模板/u);
-                return {assets:[{...actor,appearance:'黑发，窄脸，铜发卡，浅灰衬衫。',prompt:look,named:true,topFace:face},
+                assert.equal(sys.includes(rules.GPT_3D_CY.scene),gpt);
+                assert.equal(sys.includes(rules.GPT_3D_CY.character),gpt);
+                assert.equal(sys.includes(rules.GPT_3D_SHORT_LOOK_NOTE),gpt);
+                assert.equal(sys.includes(rules.SCENE_SKILL_WRAP),!gpt);
+                assert.equal(sys.includes('统一角色与场景资产模板'),!gpt);
+                return {assets:[{kind:'character',name:'林澈',description:'黑发，窄脸，铜发卡，浅灰衬衫。',prompt:body},
                     {kind:'prop',name:'铜刻印章',prompt:'铜制印章，方底圆钮。'}],questions:[]};
             }});
-        assert.equal(loads.includes('shared-assets/SKILL.md'),false);
+        assert.equal(loads.includes('shared-assets/SKILL.md'),!gpt);
+        assert.equal(loads.includes('studio-assets-3d/SKILL.md'),!gpt);
+        assert.equal(loads.includes('manju-character-design/SKILL.md'),gpt);
         const who = output.assets.find(a=>a.kind==='character');
-        assert.equal(who.appearance,'黑发，窄脸，铜发卡，浅灰衬衫。');
+        assert.equal(who.description,'黑发，窄脸，铜发卡，浅灰衬衫。');
+        assert.equal(who.promptRule,gpt?'gpt-3d':'3d');
         assert.doesNotMatch(who.prompt,/梦幻，$/);
-        if (imageRoute==='comfyui') {
+        if (gpt) {
             assert.match(who.prompt,/45°侧面全身/);
             assert.match(who.prompt,/负面提示词/);
-        } else {
-            assert.match(who.prompt,/严格 90 度侧面/);
-            assert.equal(who.imagePrompt.split('\n\n').length,18);
-        }
-        assert.match(output.assets.find(a=>a.kind==='prop').prompt,/physically based materials/);
+            assert.doesNotMatch(who.prompt,/竖幅/u);
+            assert.equal(engine.assetPrompt.withoutGpt3dSheet(who.prompt),body);
+        } else assert.equal(who.prompt,body);
+        assert.equal(output.assets.find(a=>a.kind==='prop').prompt,'铜制印章，方底圆钮。');
     }
 });
 
-test('GPT 人物九项校验、18 段输出及一次定点返修，不串用前次无效英文或人物外貌',async()=>{
-    const {engine} = load();
-    const service = engine.assetPrompt;
-    const char = {...actor};
-    let tries=0;
-    await service.buildAssetImagePrompt({asset:char,project:{style:'3D 漫剧',assets:[char]},imageRoute:'gpt-image',
-        llm:async (_sys,user)=>{
-            tries++;
-            if (tries===1) return {named:true,topFace:{...face,styling:'bad styling'},prompt:look.repeat(2),appearance:'未通过'};
-            assert.match(user,/60–90/);
-            assert.match(user,/bad styling/);
-            return {named:true,topFace:face,prompt:look,appearance:'深棕眼'};
-        }});
-    assert.equal(tries,2);
-    assert.equal(char.appearance,'深棕眼');
-    const parts = char.imagePrompt.split('\n\n');
-    assert.equal(parts.length,18);
-    assert.match(parts[1],/Lin Che/);
-    assert.match(parts[5],/dark brown/);
-    assert.match(parts[8],/^Styling:/);
-    assert.match(parts[15],/16:9/);
-    assert.ok(service.checkTopModelFace({...face,casting:'a 16-year-old boy'}).problems.length>=2);
-    assert.equal(service.assembleTopFaceEnglishPrompt({...face,irises:'red or blue'}),'');
-    assert.equal(service.assembleTopFaceEnglishPrompt({...face,makeup:'EA_MALE'}),'');
-    assert.equal(service.assembleTopFaceEnglishPrompt({...face,faceShape:'none'}),'');
-    assert.equal(service.assembleTopFaceEnglishPrompt({...face,profile:'none'}),'');
-    assert.equal(service.assembleTopFaceEnglishPrompt({...face,contrast:'none'}),'');
-    assert.equal(service.assembleTopFaceEnglishPrompt({...face,complexion:'白色'}),'');
-    assert.throws(()=>service.formatAssetPromptResult({named:true,topFace:face,prompt:look},{...actor,gender:'男'},'gpt-3d'),/性别/);
-    assert.equal(service.formatAssetPromptResult({named:false,prompt:look},char,'gpt-3d').imagePrompt,'');
-    const nonhuman=service.wrapGpt3dCharacterSheet('非人存在，蓝色结晶体。');
-    assert.match(nonhuman,/non-human entity turnaround sheet/);
-    assert.equal(service.wrapGpt3dCharacterSheet(nonhuman),nonhuman);
+test('yWe 同项目按种类分流，混合线路的覆盖说明限新版技能对应的种类',async()=>{
+    for (const kind of ['character','scene']) {
+        const {engine,loads}=load();
+        const other=kind==='character'?'scene':'character';
+        const options={settings:{imageConnection:'rh-cn',imageRoutes:{[kind]:'gpt-image-2.6'}}};
+        const doc=await engine.skills.getAssetPlanningInstructions('3D 漫剧',options);
+        const rules=engine.skills.RUNTIME_RULES;
+        assert.ok(doc.includes(rules.GPT_3D_VMT[kind]));
+        assert.ok(!doc.includes(rules.GPT_3D_VMT[other]));
+        assert.equal(engine.skills.resolveAssetPromptRule(kind,'3D 漫剧',options),'gpt-3d');
+        assert.equal(engine.skills.resolveAssetPromptRule(other,'3D 漫剧',options),'3d');
+        assert.ok(loads.includes('studio-assets-3d/SKILL.md'));
+        assert.equal(loads.includes('manju-character-design/SKILL.md'),kind==='character');
+        assert.equal(loads.includes('gpt-3d-drama-assets/SKILL.md'),kind==='scene');
+    }
 });
 
-test('单卡 Sht 不截掉后集、同类资产，3D 保留质量尾缀与负面词，LoRA 仅给写实 ComfyUI 人物',async()=>{
+test('GPT 人物单卡沿用 WEt 与 jEt，旧英文副本清空，短稿只提示，非人按 nonhuman 选择',async()=>{
+    const {engine}=load(),service=engine.assetPrompt;
+    const char={...actor,imagePrompt:'原英文稿'};
+    let tries=0;
+    const warnings=[];
+    const prompt=await service.buildAssetImagePrompt({asset:char,project:{style:'3D 漫剧',assets:[char]},imageRoute:'gpt-image',warnings,
+        llm:async (sys,user)=>{
+            tries++;
+            assert.match(sys,/"nonhuman":false/u);
+            assert.doesNotMatch(sys,/"appearance"|"topFace"|"named"/u);
+            const input=JSON.parse(user.slice(user.indexOf('{')));
+            assert.equal(input.ratio,'16:9');
+            assert.deepEqual(input.target,{name:actor.name});
+            return {prompt:'深棕眼，短发。',nonhuman:false,questions:['发型待确认','发型待确认']};
+        }});
+    assert.equal(tries,1);
+    assert.equal(warnings.length,2);
+    assert.equal(warnings[0],'发型待确认');
+    assert.match(warnings[1],/的长相只有 5 个汉字/u);
+    assert.equal(char.imagePrompt,'');
+    assert.equal(service.withoutGpt3dSheet(prompt),'深棕眼，短发。');
+    assert.equal(service.wrapGpt3dCharacterSheet(prompt),prompt);
+    assert.equal(service.gpt3dCharacterLook('第一行\r\n  \r\n第二行'),'第一行\n\n第二行');
+    assert.throws(()=>service.formatAssetPromptResult({prompt:''},actor,'gpt-3d'),/没有写长相/);
+    const nonhuman=service.formatAssetPromptResult({prompt:'非人存在，蓝色结晶体。',nonhuman:true},actor,'gpt-3d').prompt;
+    assert.match(nonhuman,/non-human entity turnaround sheet/);
+    assert.equal(service.wrapGpt3dCharacterSheet(nonhuman),nonhuman);
+    assert.equal(service.withoutGpt3dSheet(nonhuman),'非人存在，蓝色结晶体。');
+});
+
+test('单卡 WEt 不截掉后集、同类资产，3D 原稿未写英文则不补词，保留负面词，LoRA 仅给写实 ComfyUI 人物',async()=>{
     const {engine} = load();
     const target = {kind:'scene',id:'s',name:'街口',description:'白墙'};
     const project = {style:'3D 漫剧',episodes:Array.from({length:8},(_,i)=>({title:String(i),adaptedScript:'正文'})),
@@ -329,7 +343,7 @@ test('单卡 Sht 不截掉后集、同类资产，3D 保留质量尾缀与负面
         assert.deepEqual(input.target,{name:'街口',description:'白墙'});
         return {prompt:'街口白墙。'.repeat(15)+'\n负面提示词：杂乱。'};
     }});
-    assert.match(prompt,/polished 3D animated series background\n\n负面提示词：杂乱。$/u);
+    assert.equal(prompt,'街口白墙。'.repeat(15)+'\n负面提示词：杂乱。');
     const raw={prompt:'白衬衫与黑长裤。'};
     for (const route of ['api','comfyui','gpt-image']) {
         const result=engine.assetPrompt.formatAssetPromptResult(raw,actor,'gpt-realistic',{imageRoute:route});
@@ -346,7 +360,7 @@ test('一个场头覆盖多个实际空间时不强补总图，段落也不按�
     const result=await bible.buildOrMergeProjectBible({
         project:{assets:[],style:'真人写实'},scriptText,episode:{title:'首演'},
         newAsset:spec=>({...spec,id:spec.name,versions:[]}),
-        llm:async()=>{calls++;return {scenes};},
+        llm:async()=>{calls++;return {assets:scenes.map(a=>({...a,kind:'scene'})),questions:[]};},
     });
     assert.equal(calls,1);
     assert.equal(result.assets.length,2);

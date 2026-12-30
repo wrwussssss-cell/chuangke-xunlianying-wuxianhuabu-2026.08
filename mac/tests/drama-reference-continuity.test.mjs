@@ -49,7 +49,7 @@ test('固定尾注仅替换历史尾部，不改写台词，显式末帧可读�
     assert.equal(vp.stripEndStateLine(text),editorPrompt);
 });
 
-test('段尾插入另一场时，实际末镜和本场复位分开，预案、主写、审片对照同一图版与本段证据',async()=>{
+test('前段闪回复位只取真实末镜，图版和本段证据按 3.0.9 分发',async()=>{
     const segment={id:'b',title:'复核',sceneId:'r',assets:['a','r','p'],seconds:7,
         source:'△林兰将检测报告翻到“合格”一栏。\n林兰内心声：终于通过了。',
         dialogue:[{speaker:'林兰',text:'终于通过了。',mode:'inner',voiceover:true}]};
@@ -65,11 +65,11 @@ test('段尾插入另一场时，实际末镜和本场复位分开，预案、�
         const data=JSON.parse(user.slice(user.indexOf('{')));
         if (system===engine.skills.RUNTIME_RULES.CAMERA_PLAN) {
             plan=data.segments[0];
-            return {segments:[{id:'b',plan:['转回室内。']}]};
+            return {segments:[{id:'b',shots:[{visible:'林兰',event:'转回室内。',sound:'翻页声'}]}]};
         }
         if (system===engine.skills.RUNTIME_RULES.CAMERA_REVIEW) {
             review=data.segments[0];
-            return {segments:[{id:'b',changes:[]}]};
+            return {segments:[{id:'b',edits:[]}]};
         }
         main=data;
         contract=system;
@@ -78,28 +78,28 @@ test('段尾插入另一场时，实际末镜和本场复位分开，预案、�
                 dialogue:[{characterId:'a',text:'终于通过了。',voiceover:true}]}]}};
     };
     const result=await vp.composeSegmentVideoPrompt({project,episode,segment,references,llm,cameraDirection:true});
-    assert.equal(main.sourceScript.text,'本集原稿');
+    assert.equal(main.sourceScript.text,project.sourceScript.text);
     assert.equal(main.episodes[0].script,episode.source);
-    assert.doesNotMatch(JSON.stringify(main),/旧站位信息|全剧其他集内容|长发白衫/u);
+    assert.doesNotMatch(JSON.stringify(main),/长发白衫/u);
     assert.ok(!contract.includes(core.legacyVideoProhibitions));
-    assert.equal(main.assets[0].appearance,'短发， 黑色夹克。');
-    const n=main.neighbours.b;
-    assert.equal(n.previous.sceneId,'outside');
-    assert.equal(n.previous.endState,'海边定格。');
-    assert.equal(n.lastInScene.lastShot,'林兰收好笔。');
-    assert.equal(n.lastInScene.endState,undefined);
+    assert.equal(main.characterLooksBySegment.b.a,'短发， 黑色夹克。');
+    assert.deepEqual(main.neighbours.b,{previous:{sourceTail:prev.source,lastShot:'闪回，海边远景。'},next:null});
+    assert.deepEqual(main.segments.map(s=>s.id),['prev','b']);
+    assert.equal(main.segments[0].storyboard.endState,undefined);
     for (const row of [plan,review]) {
-        assert.deepEqual(row.neighbours,n);
-        assert.deepEqual(row.readableText,{p:['合格']});
-        assert.deepEqual(row.lineTiming,main.performance.b.lineTiming);
-        assert.equal(row.pictureAppearance.a,main.assets[0].appearance);
+        assert.equal(row.precedingSceneText,prev.source);
+        assert.equal(row.sourceText,segment.source);
+        assert.equal(row.dialogue[0].speakerName,'林兰');
+        for (const key of ['neighbours','readableText','lineTiming','pictureAppearance','pictureAssetIds'])
+            assert.equal(Object.hasOwn(row,key),false,key);
     }
-    assert.deepEqual(main.performance.b.readableText,{p:['合格']});
+    assert.equal(main.performance,undefined);
+    assert.deepEqual(review.plan,main.cameraPlan[0].shots);
     assert.ok(result.prompt.endsWith(core.videoPromptTail));
     assert.doesNotMatch(result.prompt,/末帧状态|lineTiming|次日复检/u);
 });
 
-test('本人内心声跟随唯一出镜造型，旧模板分句和审片输入都沿用该人物',async()=>{
+test('同名造型保留明确指定的画外声源，只有工作服可用时兼容旧模板分句',async()=>{
     const uniform={...lead,id:'u',name:'林兰（工作服）',characterName:'林兰',aliases:['林兰'],voice:'平稳女声'};
     const character={...lead,characterName:'林兰'};
     for (const both of [false,true]) {
@@ -115,11 +115,11 @@ test('本人内心声跟随唯一出镜造型，旧模板分句和审片输入�
             const data=JSON.parse(input.slice(input.indexOf('{')));
             if (system===engine.skills.RUNTIME_RULES.CAMERA_PLAN) {
                 plan=data.segments[0].dialogue[0].characterId;
-                return {segments:[{id:'b',plan:['近景。']}]};
+                return {segments:[{id:'b',shots:[{visible:'林兰',event:'抬头',sound:'内心声'}]}]};
             }
             if (system===engine.skills.RUNTIME_RULES.CAMERA_REVIEW) {
                 review=data.segments[0].dialogue[0].characterId;
-                return {segments:[{id:'b',changes:[]}]};
+                return {segments:[{id:'b',edits:[]}]};
             }
             write=data.requiredDialogue.b[0].characterId;
             return {storyboard:{sceneId:'r',characterIds:['u','a'],voiceOnlyCharacterIds:['a'],
@@ -129,12 +129,20 @@ test('本人内心声跟随唯一出镜造型，旧模板分句和审片输入�
                 }))}};
         };
         const result=await vp.composeSegmentVideoPrompt({episode,segment,references,project,llm,cameraDirection:true});
-        if (!both) assert.deepEqual([plan,write],['u','u']);
-        assert.equal(review,'u');
-        assert.deepEqual(Array.from(result.compiledRefs,a=>a.id),['u','r']);
-        assert.equal(result.prompt.match(/<Subject 1> \(S1\) says in an off-screen voiceover/g)?.length,2);
-        assert.match(result.prompt,/平稳女声/u);
-        assert.doesNotMatch(result.prompt,/画外声音来源|清晰女声/u);
+        const speaker=both?'a':'u';
+        assert.deepEqual([plan,write,review],[speaker,speaker,speaker]);
+        assert.deepEqual(Array.from(result.storyboard.shots,s=>s.dialogue[0].characterId),[speaker,speaker]);
+        assert.equal(result.prompt.split('时间').length,2);
+        assert.equal(result.prompt.split('不多了。').length,2);
+        if(both){
+            assert.ok(result.compiledRefs.some(r=>r.id==='a' && r.voiceOnlyInSegment));
+            assert.match(result.prompt,/清晰女声/u);
+        }else{
+            assert.deepEqual(Array.from(result.compiledRefs,a=>a.id),['u','r']);
+            assert.equal(result.prompt.match(/<Subject 1> \(S1\) says in an off-screen voiceover/g)?.length,2);
+            assert.match(result.prompt,/平稳女声/u);
+            assert.doesNotMatch(result.prompt,/画外声音来源|清晰女声/u);
+        }
     }
 });
 

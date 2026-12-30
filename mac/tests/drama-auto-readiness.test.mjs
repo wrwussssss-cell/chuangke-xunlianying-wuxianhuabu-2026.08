@@ -237,7 +237,7 @@ test('全部图已就绪时仍按同场先后完成过期回执补做',async()=>
 test('仅提示词明确区分生成数、待复核段、精修结果与跨集备注，项目问题不算本次失败',async()=>{
     const segments=[part('1','a',{prompt:'首稿',cameraReviewStatus:'retained'}),
         part('2','a',{prompt:'通过',cameraReviewStatus:'reviewed'}),
-        part('3','a',{prompt:'补充',visualPlan:{missingLook:true},needsReview:true})];
+        part('3','a',{prompt:'补充',needsReview:true})];
     const h=fixture(segments,[asset('a')]);
     const {episodes}=h.state();
     episodes[0].paceStatus='interrupted';

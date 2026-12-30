@@ -12,7 +12,7 @@ const call={id:'caller',kind:'character',name:'余飞'};
 const assets=[actor,stage,room,call];
 const setup=()=>{
     const env=vm.createContext({});
-    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-cast-continuity','engine-video-prompt']) {
+    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-asset-prompt','engine-cast-continuity','engine-video-prompt']) {
         vm.runInContext(read('drama-engine/'+name),env,{filename:name});
     }
     const e=env.DramaEngine;
@@ -24,160 +24,174 @@ const setup=()=>{
         '\nseparateLookBeats',env);
     return {...e,valid};
 };
-async function prepare(source,binding,answer,extra={}) {
+async function prepare(source,binding,{questions=[],proposals,...extra}={}) {
     const engine=setup();
     const episode={id:'e',adaptedScript:source};
     const project={assets,episodes:[episode]};
-    let calls=0;
     const sent=[];
-    const result=await engine.plan.planEpisodeAndAssets({project,episode,uid:()=> 'seg',
-        newAsset:a=>({...a,id:'added'+a.name}),llm:async(_,input)=>{
+    let index=0;
+    const result=await engine.plan.planEpisodeAndAssets({project,episode,uid:()=> 'seg'+(++index),
+        llm:async(_,input)=>{
             const body=JSON.parse(input.slice(input.indexOf('{')));
             sent.push(body);
-            if (++calls===1) return {segments:[{startLine:1,endLine:body.lines.length,assetIds:['dock','pilot']}]};
-            if (calls===2) return {bindings:[{segmentId:'seg',characterIds:['pilot'],...binding}]};
-            if (answer instanceof Error) throw answer;
-            return {segments:[{segmentId:'seg',...answer}]};
+            if (sent.length===1) return {segments:proposals || [{title:'出发',boundaryBefore:'neutral',reason:'开场',
+                startLine:1,endLine:body.lines.length,duration:6,assetIds:['A03','A01']}],questions:[]};
+            assert.equal(sent.length,2,'绑定后不得要求额外的专用补正回包');
+            assert.equal(body.operation,'bind-segment-assets');
+            if (binding instanceof Error) throw binding;
+            const rows=Array.isArray(binding) ? binding : [binding];
+            assert.equal(body.segments.length,rows.length);
+            return {bindings:rows.map((row,i)=>({segmentId:body.segments[i].id,sceneIds:[],characterIds:['pilot'],propIds:[],...row})),questions};
         },...extra});
     Object.assign(episode,{segments:result.segments});
     Object.assign(project,{bible:result.bible,questions:result.questions,assets:result.assets});
     return {project,episode,segment:result.segments[0],sent,...engine};
 }
 
-test('后一次绑定用独立动作纠正初始候选，换装后按正确阶段发声，不把电话声带入画面',async()=>{
+test('两拍分别绑定后合段，保留各自造型和电话声源，段末在场不新增电话人',async()=>{
     const source='△她把制服挂到墙上。\n△她穿着便装走向出口。\n苏欣：我到了。\n余飞（电话）：好。';
-    const changed={primarySceneId:'dock',characterIds:['pilot','casual'],
-        looks:[{assetId:'pilot',evidence:'把制服挂到墙上'},{assetId:'casual',evidence:'穿着便装走向出口'}]};
-    const {segment,valid,sent}=await prepare(source,changed);
-    assert.ok(!sent[1].segments[0].candidateAssetIds.includes('casual'));
+    const proposals=[
+        {title:'挂起制服',boundaryBefore:'neutral',reason:'开场',startLine:1,endLine:1,duration:5,assetIds:['A03','A01']},
+        {title:'接听电话',boundaryBefore:'continue',reason:'同场接续',startLine:2,endLine:4,duration:6,assetIds:['A03']},
+    ];
+    const {episode,segment,valid,sent}=await prepare(source,[
+        {primarySceneId:'dock',characterIds:['pilot']},
+        {primarySceneId:'dock',characterIds:['casual'],presence:{presentCharacterIds:['casual'],departedCharacterIds:[],
+            presentPropIds:[],removedPropIds:[],reason:'换好便装，仍在码头。'}},
+    ],{proposals});
     assert.equal(sent.length,2);
-    assert.deepEqual(plain(segment.assets),['pilot','casual','dock']);
-    assert.equal(segment.dialogue[0].characterId,'casual');
+    assert.deepEqual(sent[1].segments.map(s=>s.candidateAssetIds),[['dock','pilot'],['dock']]);
+    assert.equal(episode.segments.length,1);
+    assert.deepEqual(plain(segment.assets),['dock','pilot','caller','casual']);
+    assert.deepEqual(plain(segment.plannedBeats.map(b=>b.assetIds)),[['dock','pilot'],['dock','caller','casual']]);
+    assert.deepEqual(plain(segment.presence.presentCharacterIds),['casual']);
+    assert.equal(segment.dialogue[0].speaker,'苏欣');
+    assert.deepEqual(sent[1].segments[1].requiredCharacterIds,['caller']);
+    assert.equal(segment.dialogue[1].speaker,'余飞');
     assert.ok(valid([actor,stage],segment));
     assert.equal(valid([actor,stage],{...segment,source:'△她停下。'}),false);
-    assert.equal(valid([actor,stage],{...segment,storyboardData:{shots:[{visibleCharacterIds:['pilot','casual']}]}}),false);
-    const wrong=await prepare(source,{...changed,looks:[changed.looks[0],{assetId:'casual',evidence:'我到了。'}]});
-    assert.ok(!wrong.segment.assets.includes('casual'));
 });
 
-test('首稿漏拍已核实造型，导演重排可在独立镜头中恢复，禁止随意补入未绑定的人物',async()=>{
+test('同一拍同时返回两套造型不能证明各自独立出镜，已有分镜时按实际镜头核对',async()=>{
     const source='△她穿制服停下。\n△她换好便装走向出口。';
-    const changed={primarySceneId:'dock',characterIds:['pilot','casual'],
-        looks:[{assetId:'pilot',evidence:'穿制服停下'},{assetId:'casual',evidence:'换好便装走向出口'}]};
-    const {segment,project,episode,videoPrompt,skills}=await prepare(source,changed);
-    segment.seconds=11;
-    const refs=segment.assets.map((id,i)=>({...assets.find(a=>a.id===id),subject:i+1}));
-    const shot=(id,action)=>({action,sceneId:'dock',visibleCharacterIds:[id],dialogue:[]});
-    const first=shot('pilot','她穿制服停下。');
-    const draft={blocking:'苏欣站在码头。',sceneId:'dock',characterIds:['pilot'],
-        shots:[first,shot('pilot','她整理衣袖。')],endState:'她低头。'};
-    const run=id=>videoPrompt.composeSegmentVideoPrompt({project,episode,segment,references:refs,cameraDirection:true,
-        llm:async(system,text)=>{
-            if(system===skills.RUNTIME_RULES.CAMERA_PLAN)return {segments:[{id:'seg',plan:['她停下','她离开']}]};
-            if(system===skills.RUNTIME_RULES.CAMERA_REVIEW){
-                const row=JSON.parse(text.slice(text.indexOf('{'))).segments[0];
-                assert.ok(row.characters.casual);
-                assert.ok(row.checks.some(s=>s.includes('casual')));
-                return {segments:[{id:'seg',endState:'她走向出口。',recut:[first,shot(id,'她换好便装走向出口。')]}]};
-            }
-            return {storyboard:draft};
-        }});
-    const result=await run('casual');
-    assert.ok(result.compiledRefs.some(a=>a.id==='casual'),JSON.stringify(result.questions));
-    assert.equal(result.checks.some(q=>q.includes('casual')),false);
-    const wrong=await run('caller');
-    assert.ok(!wrong.compiledRefs.some(a=>a.id==='caller'));
+    const {segment,valid}=await prepare(source,{primarySceneId:'dock',characterIds:['pilot','casual']});
+    assert.deepEqual(plain(segment.assets),['dock','pilot','casual']);
+    assert.equal(valid([actor,stage],segment),false);
+    const saved=(...shots)=>({...segment,storyboardData:{shots:shots.map(visibleCharacterIds=>({visibleCharacterIds}))}});
+    assert.equal(valid([actor,stage],saved(['pilot'],['casual'])),true);
+    assert.equal(valid([actor,stage],saved(['pilot','casual'])),false);
+    assert.equal(valid([actor,stage],saved(['pilot'],['caller'])),false);
 });
 
-test('增量补正只接收当前段的动作证据，保留已用卡，禁用无关人物及错误段落',async()=>{
+test('绑定回报缺资产只登记缺口，下一次提取按缺景段号处理，保留已有采用图',async()=>{
     const source='△她穿制服检查仪表，之后换上礼服进入宴会厅。\n余飞（电话）：到了。';
-    const fix={scene:{name:'宴会厅',description:'吊灯下铺着地毯。',evidence:'进入宴会厅'},
-        looks:[{baseId:'pilot',assetId:'pilot',evidence:'穿制服检查仪表'},
-            {baseId:'pilot',name:'苏欣（礼服）',description:'深蓝礼服',evidence:'换上礼服'},
-            {baseId:'caller',assetId:'caller',evidence:'进入宴会厅'}]};
-    const binding={primarySceneId:null,missingLook:true,questions:['确认灯光']};
-    const {project,segment,sent,bible,episode}=await prepare(source,binding,fix);
-    assert.equal(sent.length,3);
-    assert.deepEqual(sent[2].segments[0].reviewIds,['pilot']);
-    assert.ok(!sent[2].assets.some(a=>a.id==='caller'));
-    assert.equal(segment.sceneId,'added宴会厅');
-    assert.deepEqual(plain(segment.assets),['pilot','added苏欣（礼服）','added宴会厅']);
+    const missingAssets=[{kind:'scene',name:'宴会厅'},{kind:'character',name:'苏欣（礼服）'}];
+    const {project,segment,sent,bible,episode}=await prepare(source,{primarySceneId:null,missingAssets},
+        {questions:['确认灯光']});
+    assert.equal(sent.length,2);
+    assert.equal(segment.sceneId,'');
+    assert.deepEqual(plain(segment.assets),['caller','pilot']);
+    assert.deepEqual(plain(segment.missingAssets),missingAssets);
     assert.deepEqual(plain(project.assets.find(a=>a.id==='dock')),room);
-    assert.equal(project.assets.length,assets.length+2);
-    assert.equal(project.assets.at(-1).gender,'女');
-    assert.equal(project.bible.scenes[0].name,'宴会厅');
-    assert.deepEqual(plain(bible.segmentAssetQuestions(project,episode,segment)),['确认灯光']);
-    for(const invalid of [{...fix,segmentId:'other'},{scene:{...fix.scene,evidence:'到了。'}},
-        {looks:[{...fix.looks[1],name:'余飞（礼服）'}]}]){
-        const rejected=await prepare(source,binding,invalid);
-        assert.equal(rejected.segment.sceneId,'');
-        assert.equal(rejected.project.assets.length,assets.length);
-    }
+    assert.equal(project.assets.length,assets.length);
+    const payload=bible.extractionPayload(project,episode);
+    assert.deepEqual(plain(payload.missingSceneSegments),[segment.id]);
+    assert.deepEqual(plain(payload.segments[0].assetIds),['caller','pilot']);
+    assert.ok(project.questions.includes('确认灯光'));
+    assert.ok(project.questions.some(q=>q.includes('没有绑定主场景')));
 });
 
-test('补正失败仍可用文字场景编排，旧地点不从站位或镜头自动回填，段号疑问只进入相应段落',async()=>{
-    const binding={primarySceneId:null,questions:['落地地点待补']};
+test('缺少主场景时不能把未绑定的旧场景从分镜补回，原版校验退回一次后保留原稿',async()=>{
     const source='△她走进月光照亮的展馆。';
-    const {segment,episode,project,videoPrompt,sent,bible}=await prepare(source,binding,new Error('断开'));
-    assert.equal(sent.length,3);
+    const {segment,episode,project,videoPrompt,sent}=await prepare(source,{primarySceneId:null});
+    assert.equal(sent.length,2);
+    assert.equal(segment.sceneId,'');
+    assert.deepEqual(plain(segment.assets),['pilot']);
+    assert.ok(project.questions.some(q=>q.includes('没有绑定主场景')));
     const refs=[{...actor,subject:1}];
+    const before=plain(segment);
     let attempts=0;
-    const result=await videoPrompt.composeSegmentVideoPrompt({project,episode,segment,references:refs,llm:async(_,text)=>{
-        const body=JSON.parse(text.slice(text.indexOf('{')));
-        assert.equal(body.assets.some(a=>a.kind==='scene'),false);
-        assert.equal(body.direction.seg.sceneMode,'missing');
-        assert.ok(body.direction.seg.assetQuestions.includes('落地地点待补'));
+    await assert.rejects(videoPrompt.composeSegmentVideoPrompt({project,episode,segment,references:refs,llm:async(_,text)=>{
+        if (attempts===0) {
+            const body=JSON.parse(text.slice(text.indexOf('{')));
+            assert.equal(body.assets.some(a=>a.kind==='scene'),false);
+        } else assert.match(text,/每段需要引用一项已选场景资产/u);
         attempts++;
-        return {storyboard:{blocking:'苏欣站在码头另一侧。',sceneId:'dock',characterIds:['pilot'],
-            shots:[{sceneId:'dock',action:'苏欣缓步向前。',visibleCharacterIds:['pilot'],dialogue:[]}],endState:'停步。'}};
-    }});
-    assert.equal(attempts,1);
-    assert.deepEqual(plain(result.compiledRefs.map(r=>r.id)),['pilot']);
-    assert.equal(result.syncedSceneId,'');
-    assert.equal(result.storyboard.shots[0].sceneId,'');
-    const other={id:'other',source,assets:['pilot']};
-    episode.segments.push(other);
-    assert.deepEqual(plain(bible.segmentAssetQuestions(project,episode,other)),[]);
-    const none=await prepare(source,{...binding,sceneMode:'none'});
-    assert.equal(none.sent.length,2);
+        return {characters:[],questions:[],segments:[{id:segment.id,storyboard:{
+            blocking:'苏欣站在码头另一侧。',sceneId:'dock',characterIds:['pilot'],propIds:[],voiceOnlyCharacterIds:[],
+            shots:[{sceneId:'dock',action:'苏欣缓步向前。',visibleCharacterIds:['pilot'],dialogue:[]}]}}]};
+    }}),/每段需要引用一项已选场景资产/u);
+    assert.equal(attempts,2);
+    assert.deepEqual(plain(segment),before);
     const abort=Object.assign(new Error('停止'),{name:'AbortError'});
-    await assert.rejects(prepare(source,binding,abort),{name:'AbortError'});
+    await assert.rejects(prepare(source,abort),{name:'AbortError'});
 });
 
-test('明确只在画外发声的角色等到正式绑定再判定，保留原句、以往人物和实际露脸的无声角色',async()=>{
+test('画外声源与原句保留，已建卡的发声人不会变成临时角色',async()=>{
     const source='△广播中传来余飞的声音。\n余飞（画外音）：准备出发。\n苏欣：收到。';
     const prior=[room,actor,stage];
     const params={assetsBeforeReading:prior};
-    const {project,segment,plan,script,videoPrompt}=await prepare(source,{primarySceneId:'dock'},null,params);
+    const {project,segment,plan,script,videoPrompt}=await prepare(source,{primarySceneId:'dock'},params);
     const parsed=script.parseScriptLines(source);
     assert.deepEqual([...plan.offscreenSpeakerIds(assets,parsed)],['caller']);
     assert.equal(plan.offscreenSpeakerIds(assets,[...parsed,{speaker:'余飞',mode:'spoken'}]).size,0);
     assert.equal(plan.offscreenSpeakerIds(assets,[{speaker:'余飞',mode:'message',remoteCutaway:true}]).size,0);
-    assert.equal(project.assets.some(a=>a.id==='caller'),false);
+    assert.ok(project.assets.some(a=>a.id==='caller'));
+    assert.ok(segment.assets.includes('caller'));
     const cue=videoPrompt.mapDialogueToSubjects(segment.dialogue,[actor],project.assets)[0];
-    assert.equal(cue.inlineExtra,true);
+    assert.equal(cue.inlineExtra,false);
+    assert.equal(cue.characterId,'caller');
     assert.equal(cue.voiceover,true);
     assert.equal(cue.text,'准备出发。');
     const priorUse=await prepare(source,{primarySceneId:'dock'});
     assert.ok(priorUse.project.assets.some(a=>a.id==='caller'));
     const seen=await prepare(source+'\n△余飞放下话筒，默默走进屋里。',{
-        primarySceneId:'dock',characterIds:['pilot','caller']},null,params);
+        primarySceneId:'dock',characterIds:['pilot','caller']},params);
     assert.ok(seen.project.assets.some(a=>a.id==='caller'));
     assert.ok(seen.segment.assets.includes('caller'));
 });
 
-test('重识别明确缺场景不继承旧图，有历史成片的段落与用户已选版本不动',async()=>{
+test('重识别缺景不继承旧图，跨集引用、历史成片和用户已选版本不动',async()=>{
     const {plan}=setup();
+    const shared={id:'hall',kind:'scene',name:'大厅',versions:[]};
+    const prior={id:'first',segments:[{id:'past',source:'△穿过大厅。',assets:['hall'],sceneId:'hall'}]};
+    const saved=plain(prior);
     const s={id:'s',source:'△她向远处走去。',assets:['pilot','dock'],sceneId:'dock'};
-    const locked={...s,id:'locked',outputs:[{id:'movie'}],visualPlan:{questions:['旧问题']}};
+    const locked={...s,id:'locked',assets:['pilot'],sceneId:'',outputs:[{id:'movie'}],visualPlan:{questions:['旧问题']}};
     const episode={id:'e',segments:[s,locked]};
-    const result=await plan.reextractEpisodeAssets({episode,project:{assets,episodes:[episode]},
-        llm:async()=>({bindings:episode.segments.map(row=>({segmentId:row.id,scene:null,characters:['苏欣（制服）']}))})});
+    const result=await plan.reextractEpisodeAssets({episode,project:{assets:[...assets,shared],episodes:[prior,episode]},
+        llm:async()=>({assets:{characters:[],scenes:[],props:[]},drop:['hall','dock'],questions:[],
+            bindings:episode.segments.map(row=>({segmentId:row.id,scene:null,scenes:[],characters:['苏欣（制服）'],props:[]}))})});
+    assert.deepEqual(plain(result.droppedAssetIds),[]);
+    assert.deepEqual(prior,saved);
+    assert.deepEqual(plain(result.assets.find(a=>a.id==='hall')),shared);
     assert.equal(result.segments[0].sceneId,'');
     assert.equal(result.segments[0].visualPlan.sceneMode,'missing');
     assert.deepEqual(plain(result.segments[0].assets),['pilot']);
     assert.deepEqual(plain(result.segments[1]),locked);
     assert.deepEqual(plain(result.assets.find(a=>a.id==='dock')),room);
+});
+
+test('F-07 重识别数组回包先保护跨集、采用图和锁定段，再按原版引用落盘',async()=>{
+    const {plan}=setup();
+    const shared={id:'shared',name:'外景',kind:'scene'};
+    const unused={id:'unused',name:'废稿',kind:'prop'};
+    const locked={id:'done',source:'△她检查仪表。',assets:['pilot'],outputs:[{id:'video'}]};
+    const open={id:'open',source:'△她拿出收据。',assets:['unused']};
+    const prior={id:'first',segments:[{id:'past',source:'△远处山林。',assets:['shared'],sceneId:'shared'}]};
+    const episode={id:'second',segments:[open,locked]};
+    const project={episodes:[prior,episode],assets:[...assets,shared,unused]};
+    const before=plain(project);
+    const out=await plan.reextractEpisodeAssets({episode,project,newAsset:row=>({...row,id:'receipt'}),
+        llm:async()=>({assets:[{kind:'prop',name:'收据',segmentIds:['open']}],
+            existingSceneBindings:[{segmentId:'open',assetId:'shared'}],drop:['pilot','dock','shared','unused']})});
+    assert.deepEqual(plain(out.droppedAssetIds),['unused']);
+    assert.deepEqual(plain(out.segments[0].assets),['shared','receipt']);
+    assert.deepEqual(plain(out.segments[1]),locked);
+    assert.deepEqual(plain(out.assets.find(a=>a.id==='dock')),room);
+    assert.deepEqual(plain(out.assets.find(a=>a.id==='shared')),shared);
+    assert.equal(out.assets.find(a=>a.id==='receipt').name,'收据');
+    assert.deepEqual(project,before);
 });
 
 // Check the actual candidate list before a second model reply can hide a lost reference.
@@ -190,8 +204,9 @@ async function sceneProposal(source,names,assetIds,expected,binding,final=expect
         llm:async(_,input)=>{
             const body=JSON.parse(input.slice(input.indexOf('{')));
             sent.push(body);
-            if (body.lines) return {segments:[{startLine:1,endLine:body.lines.length,assetIds}]};
-            return {bindings:binding ? [{segmentId:'part',...binding}] : []};
+            if (body.lines) return {segments:[{title:'进入展馆',boundaryBefore:'neutral',reason:'开场',
+                startLine:1,endLine:body.lines.length,duration:5,assetIds}],questions:[]};
+            return {bindings:[{segmentId:'part',sceneIds:[],characterIds:[],propIds:[],...binding}],questions:[]};
         }});
     assert.deepEqual(sent[0].assets.map(a=>a.id),['A01','A02']);
     assert.deepEqual(sent[1].segments[0].candidateAssetIds,expected);
@@ -202,23 +217,30 @@ async function sceneProposal(source,names,assetIds,expected,binding,final=expect
 
 test('宽泛场头只与第二张图部分重名时，保留主场景及切镜顺序',async()=>{
     await sceneProposal('1-1、展馆外 日 外\n△她沿门廊走下坡道，踏上石桥。',
-        ['展馆入口与坡道（日）','展馆外石桥（日）'],['A01','A02'],['room0','room1']);
+        ['展馆入口与坡道（日）','展馆外石桥（日）'],['A01','A02'],['room0','room1'],
+        {primarySceneId:'room0',sceneIds:['room1']});
 });
 
 test('宽泛场头不替换已选的同阶段单图，也不追加未出镜的相邻地点',async()=>{
     await sceneProposal('1-1、展馆外 日 外\n△她在门廊尽头的坡道上停下脚步。',
-        ['展馆入口与坡道（日）','展馆外石桥（日）'],['A01'],['room0']);
+        ['展馆入口与坡道（日）','展馆外石桥（日）'],['A01'],['room0'],{primarySceneId:'room0'});
 });
 
-test('复绑只回人物、道具或次景时，不把宽泛场头或次景提升为主景',async()=>{
-    const source='1-1、展馆外 日 外\n△她沿门廊走下坡道，踏上石桥。';
-    const names=['展馆入口与坡道（日）','展馆外石桥（日）'];
-    for (const binding of [{characterIds:[],propIds:[]},{sceneIds:['room1']},{sceneIds:[]},
-        {primarySceneId:'removed',sceneIds:['room1']}]) {
-        const result=await sceneProposal(source,names,['A01','A02'],['room0','room1'],binding);
-        assert.ok(result.questions.some(q=>q.includes('主场景')));
+test('正式绑定漏回或误填主场景需修复，不能把候选或次景直接提升为主景',async()=>{
+    const {plan}=setup();
+    const cards=['展馆入口与坡道（日）','展馆外石桥（日）'].map((name,i)=>({id:'room'+i,name,kind:'scene'}));
+    const segment={id:'part',source:'1-1、展馆外 日 外\n△她沿门廊走下坡道，踏上石桥。',sceneId:'room0',assets:['room0','room1']};
+    const before=plain(segment);
+    for (const invalid of [{},{primarySceneId:'removed'},{primarySceneId:null}]) {
+        let calls=0;
+        await assert.rejects(plan.bindEpisodeSegmentsPass({assets:cards,segments:[segment],requireBindings:true,
+            llm:async()=>{
+                calls++;
+                return {bindings:[{segmentId:'part',sceneIds:['room1'],characterIds:[],propIds:[],...invalid}],questions:[]};
+            }}),/主场景必须|每段绑定须写 segmentId 和 primarySceneId/u);
+        assert.equal(calls,2);
+        assert.deepEqual(segment,before);
     }
-    await sceneProposal(source,names,['A01'],['room0'],{characterIds:[]});
 });
 
 test('复绑缺主景时保留已纠正的昼夜版本和旧集原有图版',async()=>{
@@ -245,15 +267,15 @@ test('复绑有明确主景时按本次选择替换，明确无需场景时不�
         [{primarySceneId:'room1',sceneIds:['room0']},['room1','room0']],
         [{primarySceneId:'room1',sceneIds:[]},['room1']],
         [{primarySceneId:'room0'},['room0']],
-        [{primarySceneId:null,sceneMode:'none',sceneIds:[]},[]],
+        [{primarySceneId:null,sceneIds:[]},[]],
     ]) {
         await sceneProposal(source,names,['A01','A02'],['room0','room1'],binding,expected);
     }
 });
 
-test('明确场头仍排除同地错时图，并纠正同一建筑中选错的独立房间',async()=>{
+test('场头同地错时或同楼不同房间的错误候选，交给正式绑定纠正',async()=>{
     const source='1-1、展馆展厅 日 内\n△灯光照亮展台。';
     for (const wrong of ['展馆展厅（夜）','展馆仓库（日）']) {
-        await sceneProposal(source,[wrong,'展馆展厅（日）'],['A01'],['room1']);
+        await sceneProposal(source,[wrong,'展馆展厅（日）'],['A01'],['room0'],{primarySceneId:'room1'},['room1']);
     }
 });

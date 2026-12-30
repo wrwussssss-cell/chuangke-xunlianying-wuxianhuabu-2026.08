@@ -86,13 +86,13 @@ test('长章不换行仍保留相邻短对白和动作，避免整章复制',()=
     assert.equal(trace({originalSource},{source},'anchored'),prose);
 });
 
-test('预案与复核共用实际原稿区间，不能在复核时回填改编稿',async()=>{
+test('仅画外音进预案，复核 originalSourceText 取已采用的段落原文，小说追溯留在本地',async()=>{
     const window = {};
     for (const file of ['engine-skills','engine-script','engine-plan','engine-video-prompt']) {
         runInNewContext(readFileSync(new URL('../static/js/drama-engine/'+file+'.js',import.meta.url),'utf8'),{window});
     }
     const original = '“快走！”她推开沉重的铁门，领着孩子们冲向出口。';
-    const segments = ['△她推开沉重的铁门，领着孩子们冲向出口。\n队长：快走！','△江面浮起一层白雾。']
+    const segments = ['△她推开沉重的铁门，领着孩子们冲向出口。\n队长（画外音）：快走！','△江面浮起一层白雾。']
         .map((source,i)=>({source,id:'s'+i,assets:[],seconds:8,dialogue:[]}));
     const episode = {id:'e',originalSource:'午后。\n'+original,adaptedScript:segments.map(s=>s.source).join('\n'),segments};
     const project = {episodes:[episode],assets:[]};
@@ -100,33 +100,34 @@ test('预案与复核共用实际原稿区间，不能在复核时回填改编�
     const llm = async (_,input)=>{
         const data = JSON.parse(input.slice(input.indexOf('{')));
         requests.push(data.segments);
-        return {segments:data.segments.map(({id})=>({id,plan:['按原稿检查动作先后。'],changes:[]}))};
+        return {segments:data.segments.map(({id})=>({id,shots:[{event:'推门'}],edits:[]}))};
     };
     const batch = window.DramaEngine.videoPrompt.createCameraBatch({project,episode,segments,llm});
     for (const segment of segments) {
         const proposal = await batch.plan({project,episode,segment,references:[]});
-        assert.equal(proposal.warning,undefined);
-        const storyboard = {shots:[{action:segment.source}]};
+        if (segment===segments[1]) { assert.equal(proposal,null); continue; }
+        assert.deepEqual(proposal.plan.shots,[{event:'推门'}]);
+        const storyboard = {characterIds:[],shots:[{action:segment.source}]};
         batch.record(segment.id,{cameraPending:true,storyboard,compiledRefs:[]},()=>{});
     }
     await batch.flush();
     assert.equal(requests.length,2);
-    for (const [found,unknown] of requests) {
-        assert.equal(found.sourceText,'队长：快走！\n△她推开沉重的铁门，领着孩子们冲向出口。');
-        assert.ok(segments[0].source.startsWith('△'));
-        assert.equal(found.originalSourceText,original);
-        assert.equal(found.originalSourceTrace.status,'anchored');
-        assert.equal(unknown.sourceText,segments[1].source);
-        assert.equal(unknown.originalSourceText,'');
-        assert.equal(unknown.originalSourceTrace.status,'unmatched');
+    for (const rows of requests) {
+        assert.equal(rows.length,1);
+        assert.equal(rows[0].sourceText,segments[0].source);
+        assert.equal(rows[0].originalSourceTrace,undefined);
     }
+    assert.equal(requests[0][0].originalSourceText,undefined);
+    assert.equal(requests[1][0].originalSourceText,segments[0].source);
+    assert.equal(requests[1][0].plan[0].event,'推门');
+    assert.ok(segments[0].source.startsWith('△'));
 });
 
-test('明确事件顺序只影响拍摄输入，同句重复、叙述跨场、含角色内心声时保持已采用稿',()=>{
-    const {performanceOrder}=world.DramaEngine.script;
+test('3.0.9 表演行沿用已确认剧本，原文顺序不同、同句重复、内心声均不倒排',()=>{
+    const performanceOrder=text=>world.DramaEngine.script.performanceLines(text).join('\n');
     const source='△船长解开系在岸上的缆绳。\n船长：启航！';
     const original='“启航！”船长解开系在岸上的缆绳。';
-    assert.equal(performanceOrder(source,original),'船长：启航！\n△船长解开系在岸上的缆绳。');
+    assert.equal(performanceOrder(source,original),source);
     for(const text of [original+'“启航！”',original.replace('船长','“等等！”船长'),'']){
         assert.equal(performanceOrder(source,text),source);
     }

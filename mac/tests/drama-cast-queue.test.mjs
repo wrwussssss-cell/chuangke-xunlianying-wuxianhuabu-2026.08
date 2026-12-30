@@ -11,7 +11,7 @@ assert.match(script,entry);
 // Execute the real cast review dialog, state transition and queue filter. No media provider is called.
 function session({source='少女真名是林夏。',decision='pause',saved}={}){
     const initial = saved || {id:'sample',title:'测试',planner:'offline',style:'真人写实',assets:[
-        {id:'prior',kind:'character',name:'少女',gender:'女',voice:'柔和、语速偏慢',voiceAudio:{url:'/assets/input/a.wav'},
+        {id:'prior',kind:'character',name:'少女',description:'身份未明，站在大厅入口。',gender:'女',voice:'柔和、语速偏慢',voiceAudio:{url:'/assets/input/a.wav'},
             versions:[{id:'adopted',url:'/assets/output/a.png',sourceKind:'generated',style:'真人写实'}],adopted:'adopted'},
         {id:'new',kind:'character',name:'林夏',gender:'女',description:'穿深色短外套的年轻女子',voice:'待核对',versions:[]},
         {id:'scene',kind:'scene',name:'大厅',versions:[]},
@@ -127,6 +127,16 @@ test('身份不明时中止批量派发，保留未采用的人物资产并允�
     assert.equal(h.reviews.length,2);
 });
 
+test('没有待核身份线索时，仅凭旧称呼和相邻集出场不能强行认人',async()=>{
+    const saved=JSON.parse(JSON.stringify(session({source:'林夏站在门口。'}).state()));
+    delete saved.assets[0].description;
+    const h=session({saved});
+    await h.batch();
+    assert.deepEqual(h.reviews,[]);
+    assert.deepEqual(h.batches,['new,scene']);
+    assert.equal(h.state().assets[1].castLink,undefined);
+});
+
 test('人工确认同一人或不同人后，下一次核对均沿用用户决定',async()=>{
     for(const decision of ['same','different']){
         const h=session({source:'林夏站在门口。',decision});
@@ -228,7 +238,8 @@ test('本集重新识别保留明确选文字的角色，仅清掉未使用的�
         {id:'old',name:'误拆物件',kind:'prop',versions:[]},
     ]};
     const result=await plan.reextractEpisodeAssets({project,episode,llm:async()=>({
-        assets:[],drop:['guard','old'],bindings:[{segmentId:'s1',characters:['门卫']}],
+        assets:{characters:[],scenes:[],props:[]},drop:['guard','old'],questions:[],
+        bindings:[{segmentId:'s1',scene:null,scenes:[],characters:['门卫'],props:[]}],
     })});
     assert.deepEqual([...result.droppedAssetIds],['old']);
     assert.equal(result.assets.find(a=>a.id==='guard').referenceMode,'text');
@@ -248,7 +259,7 @@ test('文字人物及道具不挤占 6/8 张图位，缺图和固定版本仍计
             const [bound]=await plan.bindEpisodeSegmentsPass({assets,referenceLimit:limit,
                 segments:[{id:'s',assets:[],versions,source:'△警卫看向大厅的证物。'}],
                 onQuestions:rows=>warnings.push(...rows),llm:async()=>({bindings:[{
-                    segmentId:'s',primarySceneId:'h',characterIds:['g'],propIds:[...props.map(a=>a.id),'cup'],
+                    segmentId:'s',primarySceneId:'h',sceneIds:[],characterIds:['g'],propIds:[...props.map(a=>a.id),'cup'],
                 }]})});
             return {warnings,ids:[...bound.assets]};
         };
@@ -262,18 +273,21 @@ test('文字人物及道具不挤占 6/8 张图位，缺图和固定版本仍计
     const warnings=[];
     await plan.bindEpisodeSegmentsPass({assets:actors,segments:[{id:'s',assets:[],source:'△全员进场。'}],
         onQuestions:rows=>warnings.push(...rows),llm:async()=>({bindings:[{
-            segmentId:'s',primarySceneId:null,sceneMode:'none',characterIds:actors.map(a=>a.id),
+            segmentId:'s',primarySceneId:null,sceneIds:[],characterIds:actors.map(a=>a.id),propIds:[],
         }]})});
     assert.ok(warnings.some(text=>text.includes('人物超过 5 个')));
 });
 
-test('同场合段和动作补查按实际图片数判断，文字道具不因图位满而丢失',()=>{
+test('同场合段按 6 项实际引用判断，旧稿动作补查仍允许额外文字道具',()=>{
     const {plan,script}=loadPlan();
     const assets=[{id:'h',name:'展厅',kind:'scene'},...Array.from({length:5},(_,i)=>({id:'p'+i,name:'画作'+i,kind:'prop'}))];
     const ids=assets.map(a=>a.id);
     assets.push({id:'c',name:'门票',kind:'prop',referenceMode:'text'});
     const segments=[{lines:script.parseScriptLines('△灯亮。'),assetIds:ids},{lines:script.parseScriptLines('△门票落地。'),assetIds:['h','c']}];
-    assert.equal(plan.planStudioBeatGroups(segments,assets).length,1);
+    const groups=plan.planStudioBeatGroups(segments,assets);
+    assert.equal(groups.length,2);
+    assert.match(groups[1].reason,/最多 6 张/u);
+    assert.equal(plan.planStudioBeatGroups([{...segments[0],assetIds:ids.slice(0,-1)},segments[1]],assets).length,1);
     // 旧稿没有提供绑定清单，动作行补查六张图后仍可登记文字描述。
     const action='△画作0、画作1、画作2、画作3、画作4旁，门票落地。';
     const bind=()=>[...plan.bindSegmentAssets({scene:'展厅'},[],assets,action).assets];

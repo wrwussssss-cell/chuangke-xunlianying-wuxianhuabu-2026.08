@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -22,8 +23,8 @@ function compose({shots,dialogue=[],prior=[],earlier=[],endState='明禾看向�
         references:cast.map((ref,i)=>({...ref,subject:i+1})),
         cameraDirection,llm:async(system,user)=>{
             readInput?.(JSON.parse(user.slice(user.indexOf('{'))));
-            if (system===engine.skills.RUNTIME_RULES.CAMERA_PLAN) return {segments:[{id:'s',plan:['两人转头。','两人对视。']}]};
-            if (system===engine.skills.RUNTIME_RULES.CAMERA_REVIEW) return {segments:[{id:'s',changes:[]}]};
+            if (system===engine.skills.RUNTIME_RULES.CAMERA_PLAN) return {segments:[{id:'s',shots:[{visible:'两人',event:'两人转头',sound:'风声'}]}]};
+            if (system===engine.skills.RUNTIME_RULES.CAMERA_REVIEW) return {segments:[{id:'s',edits:[]}]};
             return {storyboard:{sceneId:'r',characterIds:['l','x'],blocking:'两人站在台上。',endState,shots}};
         }});
 }
@@ -91,7 +92,7 @@ test('旧稿说话人连带表演，独立画面证据和两镜原句共同确�
     const dialogue=[{speaker:'明禾轻轻颔首',text:'灯已经亮了，我们上台。'}];
     const r=await compose({cast,dialogue,shots:shots(dialogue[0].speaker)});
     assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].characterId),['other','other']);
-    assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].text),['灯已经亮了','我们上台。']);
+    assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].text),['灯已经亮了，','我们上台。']);
     assert.match(r.prompt,/她轻轻颔首。开口回答。/u);
     assert.doesNotMatch(r.prompt,/明禾轻轻颔首（声源/u);
     for(const label of ['明禾的同学','明禾轻轻颔首']){
@@ -126,13 +127,16 @@ test('跨镜分句的表演在两处视觉描述分别得到支持时，仍绑�
         shot('双人中景，明禾依旧保持着眉梢轻颤。'+label+'（声源在画面中）：“等我一下。”'),
     ]});
     assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].characterId),['l','l']);
-    assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].text),['我回来了','等我一下。']);
+    assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].text),['我回来了，','等我一下。']);
 });
 
-test('剧本整理保留同句括注，电话署名不作指示，地点和情绪不改变发声模式',()=>{
+test('剧本整理按 scenes 提交的括注落盘，电话署名不作指示，地点和情绪不改变发声模式',()=>{
     const source='1-1、剧场 日 内\n人物：明禾、小星\n△小星看向舞台，明禾走到台上。\n明禾（台侧，急促）：大家好。\n小星：你好。';
     const script=source.replace('（台侧，急促）','');
-    assert.match(engine.script.checkNormalizedEpisode({source,script}).script,/明禾（台侧，急促）：大家好。/u);
+    const reply=sceneReply(script);
+    const result=engine.script.convertEpisodeReply(reply,source,1,'script');
+    assert.equal(result.script,printed(script));
+    assert.throws(()=>engine.script.convertEpisodeReply(sceneReply(script.replace('明禾：','小星：')),source,1,'script'),/说话人/u);
     const parsed=engine.script.parseScriptLines([
         '电话里（小星）：到了。','明禾（紧张）：你好。','明禾(车库外)：马上。','小星（内心声）：好险。','小星（画外，急促）：出发。',
     ].join('\n'));
@@ -142,43 +146,47 @@ test('剧本整理保留同句括注，电话署名不作指示，地点和情�
     ]);
 });
 
-test('旧稿按本段复原声源括注，规划、编排与复核均保留，声源位置不强制决定出镜',async()=>{
-    const dialogue=[{speaker:'报幕员',text:'请就位。'},{speaker:'明禾',text:'好。'}];
+test('画外声触发三阶段，括注留在原文，不向台词和声音行注入 speakerNote',async()=>{
+    const dialogue=[{speaker:'报幕员',text:'请就位。'},{speaker:'明禾',text:'好。',voiceover:true}];
     const inputs=[];
     const result=await compose({dialogue,cameraDirection:true,readInput:data=>inputs.push(data),
-        source:'△明禾与小星站在台上。\n报幕员（楼梯转角处）：请就位。\n明禾（紧张）：好。',
+        source:'△明禾与小星站在台上。\n报幕员（楼梯转角处）：请就位。\n明禾（画外，紧张）：好。',
         shots:[shot('中景，两人回头。报幕员（画外，沉稳男声）：“请就位。”'),
-            {...shot('近景，明禾点头。'),dialogue:[{characterId:'l',text:'好。',voiceover:false}]}]});
+            {...shot('近景，明禾点头。'),dialogue:[{characterId:'l',text:'好。',voiceover:true}]}]});
     assert.equal(inputs.length,3);
     for(const data of inputs){
         const sound=(data.requiredSoundLines?.s || data.segments[0].soundLines)[0];
         const spoken=(data.requiredDialogue?.s || data.segments[0].dialogue)[0];
-        assert.equal(sound.speakerNote,'楼梯转角处');
+        assert.match(data.segments.at(-1).sourceText,/楼梯转角处[\s\S]*紧张/);
+        assert.deepEqual(Object.keys(sound).sort(),['text','voice']);
         assert.match(sound.voice,/声源在画面中或画外/u);
-        assert.equal(spoken.speakerNote,'紧张');
-        assert.equal(spoken.voiceover,false);
+        assert.equal(Object.hasOwn(spoken,'speakerNote'),false);
+        assert.equal(spoken.voiceover,true);
     }
     assert.match(result.prompt,/报幕员（画外，沉稳男声）：“请就位。”/u);
     assert.ok(dialogue.every(d=>!d.speakerNote));
 });
 
-test('只有同人同句的完整顺序才能承接括注，旧段标注、不同角色和歧义重复句均不借用',async()=>{
+test('重复同句和不同角色不向声音资料附加本段或旧段括注，原文完整保留',async()=>{
     const cue={speaker:'报幕员',text:'好了！'};
     const first='报幕员（远处）：好了！',second='报幕员（台前）：好了！';
-    for(const [source,count,expected] of [
-        [first+'\n'+second,2,['远处','台前']],[first+'\n'+second,1,[undefined]],
-        ['观众（看台上）：好了！',1,[undefined]],['报幕员（远处）：好了？',1,[undefined]],
-        ['报幕员（画外）：好了！',1,[undefined]],['△大家鼓掌。',1,[undefined]],
+    for(const [source,count] of [
+        [first+'\n'+second,2],[first+'\n'+second,1],
+        ['观众（看台上）：好了！',1],['报幕员（远处）：好了？',1],
+        ['报幕员（画外）：好了！',1],['△大家鼓掌。',1],
     ]){
         let notes;
         await compose({source,dialogue:Array(count).fill(cue),prior:[{id:'earlier',source:first}],
             shots:Array.from({length:count},()=>shot('中景，报幕员（画面中）：“好了！”')),
-            readInput:data=>{ notes=data.requiredSoundLines.s.map(l=>l.speakerNote); }});
-        assert.deepEqual(notes,expected);
+            readInput:data=>{
+                assert.equal(data.segments.at(-1).sourceText,source);
+                notes=data.requiredSoundLines.s.map(l=>l.speakerNote);
+            }});
+        assert.deepEqual(notes,Array(count).fill(undefined));
     }
 });
 
-test('跨集只取实际相邻成稿的动作序列、末态、交接。旧编号、声源台词不得跨段',async()=>{
+test('FEt 只取同集邻段，上一集的末态、旧编号和声源不跨集',async()=>{
     const scene={id:'old',sceneId:'r',prompt:'已成稿',storyboardData:{sceneId:'r',shots:[
         shot('远景，<Subject 5>明禾登台。'),shot('中景，明禾右手贴在幕布边。报幕员（画外）：“掌声。”'),
         shot('近景，小星看向她。')],endState:'末态'.repeat(340)+'图4 明禾面向台下。',handoff:{positions:'(S7)明禾在台上。'}}};
@@ -186,23 +194,21 @@ test('跨集只取实际相邻成稿的动作序列、末态、交接。旧编�
     for (const gap of [false,true]) await compose({earlier:[previous,...(gap?[{id:'empty',segments:[]}]:[])],
         shots:[shot('明禾看向小星。')],readInput:data=>{
             const prev=data.neighbours.s.previous;
-            if (gap) return assert.equal(prev,null);
-            assert.equal(prev.fromEpisodeId,'before');
-            assert.equal(prev.visualSequence[1],'中景，明禾右手贴在幕布边。');
-            assert.match(prev.endState,/明禾面向台下/u);
-            assert.doesNotMatch(JSON.stringify(prev),/S7|Subject|图4|掌声|音效/u);
+            assert.equal(prev,null);
+            assert.deepEqual(data.segments.map(s=>s.id),['s']);
+            assert.doesNotMatch(JSON.stringify(data.segments),/S7|Subject|图4|掌声|音效/u);
         }});
 });
 
-test('精简缓存从已交付文本恢复中间镜头，不把旧声音或待审核结尾当成交接',async()=>{
+test('缓存仅有旧提示词或待审核结尾时，不能从旧文字伪造邻段末镜',async()=>{
     const cached={id:'old',sceneId:'r',cameraHandoff:{sceneId:'r',shots:[shot('近景，明禾低头。')]},
         prompt:'<Subject 9>明禾。\n[Shot 1]\n远景，明禾经过舞台。\n<Subject 9> (S9) says:\n<d>[Chinese]再出发。</d>\n[Shot 2]\n近景，明禾低头。'};
     for(const pending of [false,true]){
-        await compose({earlier:[{id:'prior',segments:[{...cached,cameraReviewPending:pending ? {} : undefined}]}],
+        await compose({prior:[{...cached,source:'△明禾低头。',cameraReviewPending:pending ? {} : undefined}],
             shots:[shot('明禾看向小星。')],readInput:data=>{
                 const prev=data.neighbours.s.previous;
-                if (pending) return assert.equal(prev,null);
-                assert.deepEqual(prev.visualSequence,['远景，明禾经过舞台。','近景，明禾低头。']);
+                assert.deepEqual(prev,{sourceTail:'△明禾低头。',lastShot:''});
+                if(pending)assert.equal(data.segments[0].prompt,undefined);
             }});
     }
 });

@@ -1,8 +1,10 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { assetRoutes, capture, sandbox, stages } from './drama-system-capture.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const SKILLS_DIR = path.join(ROOT, 'static', 'drama-skills');
@@ -57,43 +59,46 @@ test('3.0.9 Skill pack completeness and 训练营 rebranding', async () => {
     }
 });
 
-test('engine-script routes 小说 to novel-to-script and 剧本 to script-normalize', async () => {
-    const eng = createEngineSandbox();
-    const seenSystems = [];
-    const mockLlm = async (sys) => {
-        seenSystems.push(sys);
-        return {
-            script: '1-1、饭店包间 夜 内\n\n人物：颜枫、顾倾\n\n△顾倾端起酒杯。\n\n顾倾：还忘不了她？',
-            summary: '包间试探',
-            droppedText: [],
-            adaptedVoiceovers: [],
-        };
-    };
+function outputSchema(contract) {
+    const match = contract.match(/^本次只输出一个完整 JSON 对象，不要解释或 Markdown：(\{.*\})/mu);
+    assert.ok(match, '未读到原版输出示例');
+    return JSON.parse(match[1]);
+}
 
-    await eng.script.adaptEpisodeScript({
-        episode: { id: 'e1', title: '第1集' },
-        outlineEntry: { originalSource: '小说原文：包间里灯火通明，顾倾端着酒杯问他还忘不了她吗。' },
-        kind: '小说',
-        project: { episodes: [], assets: [] },
-        llm: mockLlm,
-    });
-    assert.match(seenSystems[0], /小说转剧本 Skill/);
-
-    await eng.script.adaptEpisodeScript({
-        episode: { id: 'e2', title: '第2集' },
-        outlineEntry: { originalSource: '### 第一场 内景·包间·夜\n人物：颜枫、顾倾\n△顾倾端起酒杯。\n**顾倾**：还忘不了她？' },
-        kind: '剧本',
-        project: { episodes: [], assets: [] },
-        llm: mockLlm,
-    });
-    assert.match(seenSystems[1], /剧本整理 Skill/);
+test('3.0.9 分集、改编、整理和精修的首包分别使用原有章节和结构化输出', async () => {
+    const calls = {};
+    for (const name of ['分集', '改编', '改编（带大纲）', '整理', '精修']) {
+        const {system} = await capture(...stages.find(row => row[0] === name));
+        calls[name] = system;
+        if (name === '分集') {
+            assert.deepEqual(Object.keys(outputSchema(system).episodes[0]),
+                ['title', 'startLine', 'endLine', 'hookLine', 'summary', 'payoff', 'hookType', 'hook', 'skippable']);
+            continue;
+        }
+        const schema = outputSchema(system);
+        assert.deepEqual(Object.keys(schema), name === '精修' ? ['scenes', 'questions'] : ['scenes', 'removed', 'questions']);
+        const scene = schema.scenes[0];
+        assert.deepEqual(Object.keys(scene), ['place', 'time', 'side', 'cast', 'lines']);
+        assert.deepEqual(scene.lines.map(line => line.type), ['action', 'dialogue', 'inner', 'narration', 'sound']);
+        assert.deepEqual(scene.lines.filter(line => 'source' in line).map(line => line.type),
+            name === '整理' ? ['dialogue', 'inner', 'narration'] : []);
+    }
+    assert.match(calls.分集, /# 二十一、单集四拍/);
+    assert.doesNotMatch(calls.分集, /# 〇、完整改编/);
+    assert.match(calls.改编, /# 〇、完整改编/);
+    assert.match(calls.改编, /### 参考文件：references\/hooks\.md/);
+    assert.doesNotMatch(calls.改编, /reference 是分集时定下的参考/);
+    assert.match(calls['改编（带大纲）'], /reference 是分集时定下的参考/);
+    assert.match(calls.整理, /# 剧本整理 Skill/);
+    assert.match(calls.精修, /# 二十四之二、加快节奏/);
+    assert.doesNotMatch(calls.精修, /### 参考文件：references\/hooks\.md/);
 });
 
-test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (manju-3d vs gpt-3d topFace)', async () => {
+test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (WEt / GV)', async () => {
     const eng = createEngineSandbox();
     const seen = [];
 
-    // 1) 3D 漫剧 + 常规生图（ComfyUI/晨羽） -> manju-character-design（《药泥藏玉面》四视图+三锚点+负面词）
+    // 1) 3D 漫剧 + 本地 ComfyUI -> manju-character-design（《药泥藏玉面》四视图+三锚点+负面词）
     const charManju = { id: 'c_manju', kind: 'character', name: '柳翠娘', gender: '女', description: '右颊暗红胎记的农家少妇' };
     const pManju = await eng.assetPrompt.buildAssetImagePrompt({
         asset: charManju,
@@ -108,13 +113,13 @@ test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (ma
         },
     });
     assert.match(seen[0], /漫剧人物设计/);
-    assert.equal(charManju.promptRule, 'manju-3d');
+    assert.equal(charManju.promptRule, 'gpt-3d');
     assert.match(pManju, /画面左侧是超大人物脸部胸像正面特写正视镜头/);
     assert.match(pManju, /45°侧面全身/);
     assert.match(pManju, /负面提示词：/);
     assert.equal(/梦幻/.test(pManju), false, '3D manju character prompt should not inject live-action 梦幻 tail');
 
-    // 2) 3D 漫剧 + GPT 生图 -> gpt-3d-drama-assets（中文 prompt + 英文 topFace imagePrompt）
+    // 2) 3D 漫剧 + GPT 生图 -> 与归档项目同一四视图规则
     const charGpt3d = { id: 'c1', kind: 'character', name: '陈惜玉', gender: '女', description: '武侠女主' };
     const pGpt3d = await eng.assetPrompt.buildAssetImagePrompt({
         asset: charGpt3d,
@@ -125,28 +130,20 @@ test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (ma
             seen.push(sys);
             return {
                 prompt: '陈惜玉是一位美丽清冷的年轻女性，二十二岁上下，身高约一米六八，身形修长挺拔，面容精致，肤色白皙透亮，眉形平直利落，杏眼深棕瞳仁清亮有神，乌黑长发半束高马尾，穿深青色立领长袍外搭暗银单肩轻甲，腰系赤红丝带，下着同色长裤与黑色短靴，整体线条利落，充满古典武侠气质。'.repeat(5),
-                named: true,
-                topFace: {
-                    gender: 'FEMALE',
-                    faceShape: 'EA_CLEAR',
-                    irises: 'deep brown',
-                    contrast: 'CLEAR',
-                    profile: 'COOL',
-                    makeup: 'GENERAL',
-                    casting: 'She is Chen Xiyu, a 22-year-old East Asian woman, lead of a martial arts drama.',
-                    styling: 'Styling: long jet-black hair in a high half-ponytail, slender 168 cm build, deep teal mandarin-collar robe with dark silver single shoulder armor, dark trousers and black boots. The front overlaps neatly at her collarbone and the narrow silk belt cinches her waist. The robe falls just below her knees and reveals the tucked trousers, the clean boot shafts and the single silver clasp keeping her long hair in place.',
-                    complexion: '',
-                },
+                nonhuman: false,
             };
         },
     });
-    assert.match(seen[1], /GPT 3D 漫剧资产生成/);
+    assert.equal(seen[1], seen[0]);
+    assert.match(seen[1], /"nonhuman":false/);
     assert.equal(charGpt3d.promptRule, 'gpt-3d');
-    assert.match(pGpt3d, /16:9 横版高精度 3D CG 漫剧角色设定图/);
-    assert.ok(charGpt3d.topFace, 'topFace should be attached on GPT 3D character asset');
-    assert.match(charGpt3d.imagePrompt, /One landscape 16:9 character sheet/);
+    assert.match(pGpt3d, /45°侧面全身/);
+    assert.equal(eng.assetPrompt.wrapGpt3dCharacterSheet(pGpt3d), pGpt3d);
+    assert.match(eng.assetPrompt.withoutGpt3dSheet(pGpt3d), /^陈惜玉是一位美丽清冷的年轻女性/);
+    assert.equal(charGpt3d.topFace, undefined);
+    assert.equal(charGpt3d.imagePrompt, undefined);
 
-    // 3) 真人写实人物 -> gpt-live-action-character-sheet + ComfyUI LoRA 梦幻尾缀
+    // 3) 真人写实人物 -> studio-character-assets + ComfyUI LoRA 梦幻尾缀
     const charLive = { id: 'c2', kind: 'character', name: '颜枫', gender: '男', description: '男主' };
     const pLive = await eng.assetPrompt.buildAssetImagePrompt({
         asset: charLive,
@@ -158,7 +155,7 @@ test('engine-asset-prompt routes 3.0.9 skills by kind × style × imageRoute (ma
             return { prompt: '开机前的定妆照，二十八岁中国男演员。'.repeat(40) };
         },
     });
-    assert.match(seen[2], /真人电影角色定妆图/);
+    assert.match(seen[2], /# 人物生图提示词/);
     assert.match(pLive, /梦幻，$/);
 
     // 4) 真人写实场景 -> studio-scene-assets（不含梦幻）
@@ -358,19 +355,26 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
         project: { style: '真人写实', genreMode: 'drama', assets: [aYf, aCx, aMg, aZl, aBj] },
         uid: () => 'id_' + Math.random().toString(36).slice(2, 8),
         newAsset: (s) => ({ id: 'a_' + Math.random().toString(36).slice(2, 8), versions: [], ...s }),
-        llm: async () => ({
-            synopsis: '面馆试探与走廊嘱托',
-            segments: [
-                // Deliberately misbind scene to A05 (饭店包间) — heading-scene binding must correct it to 老面馆（夜）!
-                { title: '面馆自称女友', startLine: 1, endLine: 5, duration: 13, assetIds: ['A01', 'A02', 'A05'] },
-                // Deliberately omit sceneId — heading-scene binding must attach 学校教学楼走廊（日）!
-                { title: '走廊嘱托', startLine: 6, endLine: 8, duration: 10, assetIds: ['A01'] },
-            ],
-        }),
+        llm: async (_,input) => {
+            const data=JSON.parse(input.slice(input.indexOf('{')));
+            if (data.lines) return {
+                synopsis:'面馆试探与走廊嘱托',
+                segments:[
+                    {title:'面馆自称女友',startLine:1,endLine:5,duration:13,assetIds:['A01','A02','A05']},
+                    {title:'走廊嘱托',startLine:6,endLine:8,duration:10,boundaryBefore:'break',assetIds:['A01']},
+                ],
+            };
+            assert.equal(data.operation,'bind-segment-assets');
+            assert.equal(data.segments.length,2);
+            return {bindings:[
+                {segmentId:data.segments[0].id,primarySceneId:'a_mg',sceneIds:[],characterIds:['a_yf','a_cx'],propIds:[]},
+                {segmentId:data.segments[1].id,primarySceneId:'a_zl',sceneIds:[],characterIds:['a_yf'],propIds:[]},
+            ]};
+        },
     });
     assert.equal(planned.segments.length, 2);
-    assert.equal(planned.segments[0].sceneId, 'a_mg', 'Heading 2-1 老面馆 must override wrong 饭店包间 binding');
-    assert.equal(planned.segments[1].sceneId, 'a_zl', 'Heading 2-2 走廊 must prevent empty scene');
+    assert.equal(planned.segments[0].sceneId,'a_mg');
+    assert.equal(planned.segments[1].sceneId,'a_zl');
     assert.equal(planned.segments[0].dialogue[0].voiceover, false);
     assert.equal(planned.segments[0].dialogue[1].voiceover, true);
 
@@ -396,7 +400,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     assert.match(backfillCompiled.prompt, /Chen Xi是陈夕/, 'On-screen 陈夕 missing from initial refs must auto-backfill from projectAssets');
     assert.ok(Array.from(backfillCompiled.syncedAssetIds || []).includes('a_cx'));
 
-    // 5) Normalize headings, then resolve a missing scene only after binding actual segments.
+    // 5) A missing scene remains a question until an asset actually exists.
     const normScript = eng.script.normalizeEpisodeHeadingNumbers('1-1、老面馆 夜 内\n人物：颜枫\n△吃面。\n1-2、颜枫家客厅 夜 内\n△开门。', 3);
     assert.match(normScript, /^3-1、老面馆 夜 内/mu);
     assert.match(normScript, /^3-2、颜枫家客厅 夜 内/mu);
@@ -409,7 +413,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
         const newAsset=s=>({...s,id:'x_'+s.name,versions:[]});
         const sent=[];
         const initial=await eng.bible.buildOrMergeProjectBible({project,episode,newAsset,
-            llm:async()=>{sent.push('assets');return {characters:[],scenes:[],props:[]};}});
+            llm:async()=>{sent.push('assets');return {assets:[]};}});
         assert.deepEqual(sent,['assets']);
         assert.deepEqual(Array.from(initial.bible.scenes,s=>s.name),[old.name]);
         const result=await eng.plan.planEpisodeAndAssets({project:{...project,...initial},episode,newAsset,uid:()=>'current',
@@ -417,21 +421,21 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
                 const data=JSON.parse(input.slice(input.indexOf('{')));
                 sent.push(data.operation || 'segments');
                 if (!data.operation) return {segments:[{startLine:1,endLine:3,assetIds:[]}]};
-                if (data.operation==='bind-segment-assets') return {bindings:[{
-                    segmentId:'current',primarySceneId:null,sceneMode:'missing'}]};
-                return {segments:scene ? [{segmentId:'current',scene}] : []};
+                assert.equal(data.operation,'bind-segment-assets');
+                return {bindings:[{segmentId:'current',primarySceneId:null,sceneIds:[],characterIds:[],propIds:[],
+                    ...(scene && {missingAssets:[scene]})}],questions:['缺少主场景。']};
             }});
-        assert.deepEqual(sent,['assets','segments','bind-segment-assets','supplement-visual-bindings']);
+        assert.deepEqual(sent,['assets','segments','bind-segment-assets']);
         assert.equal(result.assets.find(a=>a.id===old.id).adopted,'still');
-        return result;
+        return {...initial,...result};
     }
-    const noodleScene={name:'老面馆（夜）',description:'老式面馆',evidence:'吃面。'};
-    const restoredRoom=await sceneAfterBinding(2,'2-1、老面馆 夜 内\n人物：颜枫、陈夕\n△吃面。',noodleScene);
-    assert.ok(restoredRoom.bible.scenes.some(s=>s.name===noodleScene.name));
-    assert.equal(restoredRoom.segments[0].sceneId,'x_'+noodleScene.name);
-    assert.deepEqual(Array.from(restoredRoom.segments[0].assets),['x_'+noodleScene.name]);
+    const noodleScene={kind:'scene',name:'老面馆（夜）'};
+    const pendingRoom=await sceneAfterBinding(2,'2-1、老面馆 夜 内\n人物：颜枫、陈夕\n△吃面。',noodleScene);
+    assert.ok(!pendingRoom.bible.scenes.some(s=>s.name===noodleScene.name));
+    assert.equal(pendingRoom.segments[0].missingAssets[0].name,noodleScene.name);
+    assert.deepEqual(Array.from(pendingRoom.segments[0].assets),[]);
 
-    // 6) Runtime extra exclusion (AIFISHER Ibe): bare generic extras & numbered extras must NEVER be registered!
+    // 6) Keep every explicitly extracted role regardless of occupation or numbering.
     const bExtra = eng.bible.mergeBibleIncremental(null, {
         characters: [
             { name: '柳翠娘', gender: '女', description: '右半边脸暗红胎记' },
@@ -443,18 +447,18 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
             { name: '围观群众', gender: '无', description: '人群' },
         ],
     }, '第1集');
-    assert.deepEqual(Array.from(bExtra.characters, c => c.name), ['柳翠娘']);
+    assert.deepEqual(Array.from(bExtra.characters, c => c.name), ['柳翠娘','同事','路人','村民甲','村民乙','婆子甲','围观群众']);
     assert.equal(eng.skills.isExcludedGenericExtra('张叔'), false);
     assert.equal(eng.skills.isExcludedGenericExtra('男保安'), false);
 
-    // 7) A missing reply and evidence from a different episode both leave a visible gap.
+    // 7) A question alone or an explicit missing asset both leave a visible gap.
     const homeScript='3-2、颜枫家客厅 夜 内\n人物：颜枫、陈夕\n△颜枫推开门打开顶灯，客厅沙发上搭着外套，阳台立着一盆高大的仙人掌。';
-    for (const reply of [null,{name:'颜枫家客厅（夜）',description:'客厅里有沙发。',evidence:noodleScene.evidence}]) {
+    for (const reply of [null,{kind:'scene',name:'颜枫家客厅（夜）'}]) {
         const unresolved=await sceneAfterBinding(3,homeScript,reply);
         assert.deepEqual(Array.from(unresolved.assets.filter(a=>a.kind==='scene'),a=>a.id),['old']);
         assert.deepEqual(Array.from(unresolved.bible.scenes,s=>s.name),['饭店包间（夜）']);
         assert.ok(!unresolved.segments[0].sceneId);
-        assert.equal(unresolved.segments[0].visualPlan.sceneMode,'missing');
+        assert.equal(unresolved.segments[0].missingAssets?.[0]?.name,reply?.name);
         assert.ok(unresolved.questions.some(q=>q.includes('主场景')));
     }
 
@@ -464,7 +468,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
         '一盆仙人掌，产品展示图，浅灰纯色背景'
     );
 
-    // 9) Q-05 everyday prop ban: 手机/新棉被/燕麦片 blocked while 仙人掌/铁锤/休书 kept
+    // 9) All explicitly extracted items survive the local merge.
     const bProps = eng.bible.mergeBibleIncremental(null, {
         props: [
             { name: '仙人掌', description: '高大仙人掌' },
@@ -473,9 +477,9 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
             { name: '燕麦片', description: '袋装燕麦片' },
         ],
     }, '第3集');
-    assert.deepEqual(Array.from(bProps.props, p => p.name), ['仙人掌']);
+    assert.deepEqual(Array.from(bProps.props, p => p.name), ['仙人掌','手机','新棉被','燕麦片']);
 
-    // 10) Q-07 blocking on-screen character backfill + Q-08 phone caller resolution & off-screen sound-source Subject
+    // 10) Q-07 blocking on-screen character backfill + Q-08 preserve phone speaker labels & off-screen sound-source Subject
     const phoneParsed = eng.script.parseScriptLines(
         '3-4、颜枫家客厅 深夜 内\n' +
         '电话里（中年女声）：喂？是小枫吗？\n' +
@@ -484,7 +488,7 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     );
     const phoneLines = phoneParsed.filter(l => l.mode === 'phone');
     assert.equal(phoneLines.length, 3);
-    assert.deepEqual(Array.from(phoneLines, l => l.speaker), ['表姨妈', '表姨妈', '表姨妈']);
+    assert.deepEqual(Array.from(phoneLines, l => l.speaker), ['中年女声', '中年女声', '表姨妈']);
 
     const q78ProjAssets = [
         { id: 'c_yf', kind: 'character', name: '颜枫', englishName: 'Yan Feng', description: '深灰西装', voice: '男中低音' },
@@ -539,7 +543,8 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     });
     assert.match(q8Compiled.prompt, /<Subject2>表姨妈是画外声音来源。本段仅闻其声，该人物始终不出镜。/);
     assert.match(q8Compiled.prompt, /<Subject 2> \(S2\) says in an off-screen voiceover: <d>\[Chinese\]喂，是小枫吗？<\/d>/);
-    assert.equal(q8Compiled.syncedAssetIds?.includes('c_by'), false, 'Q-08: phone-only caller must NOT be attached as a visual portrait ref');
+    assert.equal(q8Compiled.syncedAssetIds, null, '电话声源仍在原绑定内');
+    assert.ok(q8Compiled.compiledRefs.some(r=>r.id==='c_by' && r.voiceOnlyInSegment));
 
     // 11) Real-world P10/P11 wording ("表姨妈只以电话听筒里的声音出现" + "陈夕仍留在卧室内") must keep 表姨妈 voiceOnly & exclude closed-door 陈夕
     const q8RealCompiled = eng.videoPrompt.compileSegmentPrompt({
@@ -721,29 +726,36 @@ test('regression guards: stripSheetBoilerplate cleans manju 4-view/negative/50mm
     assert.equal(fiveSecCheck.ok, true, JSON.stringify(fiveSecCheck.errors));
 });
 
-test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childhood dedupe, 2-step D0e/B0e, rescan+drop, cameraPlan, scenePhotoLayouts, revise', async () => {
-    const eng = createEngineSandbox();
+test('16 个 Skill 目录的 Markdown 能从对应读取入口加载，按相对路径区分同名文件', async () => {
+    const { engine: { skills }, loaded } = sandbox();
+    const docs = fs.readdirSync(SKILLS_DIR, {recursive: true})
+        .map(file => file.split(path.sep).join('/')).filter(file => file.endsWith('.md') && file !== 'README.md');
+    assert.equal(docs.filter(file => file.endsWith('/SKILL.md')).length, 16);
+    await skills.getScriptInstructions('小说');
+    await skills.getScriptInstructions('剧本');
+    await skills.getPlanInstructions('drama');
+    await skills.getVideoPromptInstructions('drama');
+    await skills.getVideoPromptInstructions('drama-30s');
+    await skills.getVideoPromptInstructions('fight-stable');
+    for (const sourceText of ['剑客', '纸伞', '凤凰', '雷龙']) {
+        await skills.getVideoPromptInstructions('fight-wild', {sourceText});
+    }
+    await skills.getAssetPromptInstructions('character', '3D 漫剧', {genreMode: 'fight-wild'});
+    for (const [, kind, style, options] of assetRoutes) {
+        await skills.getAssetPromptInstructions(kind, style, options);
+    }
+    await skills.getMidjourneyAssetInstructions();
+    await skills.getManjuDesignExtras();
+    await skills.getIpScoutInstructions();
+    const read = new Set(loaded.filter(file => file.endsWith('.md')));
+    const obsolete = 'gpt-3d-drama-assets/references/character.md';
+    assert.ok(docs.includes(obsolete));
+    assert.ok(!read.has(obsolete), '3.0.9 R5e 的人物走 manju-character-design');
+    assert.deepEqual(read, new Set(docs.filter(file => file !== obsolete)));
+});
 
-    // 1) Audit ALL 16 Skill directories & ALL .md files are referenced by engine-skills.js (zero unwired files)
-    const engineCode = fs.readdirSync(ENGINE_DIR)
-        .filter(f => f.endsWith('.js'))
-        .map(f => fs.readFileSync(path.join(ENGINE_DIR, f), 'utf8'))
-        .join('\n');
-    const skillDirs = fs.readdirSync(SKILLS_DIR).filter(d => fs.statSync(path.join(SKILLS_DIR, d)).isDirectory()).sort();
-    assert.equal(skillDirs.length, 16, 'Expected all 16 Skill directories');
-    const unwired = [];
-    const walk = (dir) => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-            const full = path.join(dir, entry.name);
-            if (entry.isDirectory()) walk(full);
-            else if (entry.name.endsWith('.md')) {
-                const rel = path.relative(SKILLS_DIR, full).replace(/\\/g, '/');
-                if (!engineCode.includes(rel) && !engineCode.includes(entry.name)) unwired.push(rel);
-            }
-        }
-    };
-    for (const d of skillDirs) walk(path.join(SKILLS_DIR, d));
-    assert.deepEqual(unwired, [], 'All .md files across all 16 Skills must be wired into engine-skills.js');
+test('3.0.9 辅助读取器与既有精修、上下文、绑定、重识别和编排模拟回归', async () => {
+    const eng = createEngineSandbox();
 
     // 2) Skill loaders for newly wired skills: closed-drama, minimax-fight-assets, closed-fight-wild cases, closed-mj-assets, drama-ip-scout, tighten
     const tightenInst = await eng.skills.getTightenInstructions();
@@ -779,7 +791,7 @@ test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childh
         episode: { id: 'e1', title: '第1集' },
         llm: async (sys) => {
             assert.match(sys, /加快节奏|第二十四之二/);
-            return { script: baseScript.replace('盯着酒杯里的倒影沉默了两秒，慢慢抬起眼', '指节收紧，抬眼看她') };
+            return sceneReply(baseScript.replace('盯着酒杯里的倒影沉默了两秒，慢慢抬起眼', '指节收紧，抬眼看她'));
         },
     });
     assert.equal(tightenedOk.paced, true);
@@ -788,10 +800,11 @@ test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childh
         script: baseScript,
         epNum: 1,
         episode: { id: 'e1', title: '第1集' },
-        llm: async () => ({ script: '1-1、包间\n顾倾：走吧。' }),
+        llm: async () => sceneReply('1-1、包间 夜 内\n人物：顾倾\n顾倾：走吧。'),
     });
-    assert.equal(tightenedGuard.paced, false);
-    assert.equal(tightenedGuard.script, baseScript, 'tightenEpisodeScript must discard outputs shorter than 50% of original');
+    assert.equal(tightenedGuard.paced,true);
+    assert.match(tightenedGuard.script,/顾倾：走吧。/u);
+    assert.ok(tightenedGuard.questions.length>0,'原版短稿提醒，不退回首稿');
 
     // 4) A3: collectKnownPlaces + collectCharacterNotes + childhood age-stage dedupe (小白曦 <-> 白曦（童年）)
     const projCtx = {
@@ -851,7 +864,7 @@ test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childh
                 bindings: [{
                     segmentId: parsedUser.segments[0].id,
                     primarySceneId: 'a_mg',
-                    sceneIds: ['a_mg'],
+                    sceneIds: [],
                     characterIds: ['a_yf', 'a_cx'],
                     propIds: ['a_card'],
                 }],
@@ -985,49 +998,47 @@ test('100% 3.0.9 full parity: all 16 Skills wired, tighten, context trio, childh
     assert.equal(revSeg.endState, '慢推落定。');
 });
 
-test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ube/Lmt/Zmt/qI/XG/Abe/VSe/appearance/offscreen)', async () => {
+test('3.0.9 的拆段、提取、绑定、分镜、规划、复核与定向修改输出契约', () => {
     const eng = createEngineSandbox();
     const R = eng.skills.RUNTIME_RULES;
-
-    // 1) Check the relevant planning and filming obligations across contract revisions.
-    // The current storyboard also exposes per-shot visibility and the effective beat plan.
-    const schema=JSON.parse(R.VIDEO_STORYBOARD_RUNTIME.split('storyboard 严格为 ')[1].split('。纯环境')[0].split('。propIds')[0]);
-    assert.deepEqual(schema.propIds,[]);
-    assert.deepEqual(schema.voiceOnlyCharacterIds,[]);
-    assert.deepEqual(schema.shots[0].visibleCharacterIds,['A01']);
-    for(const field of ['plannedBeats','previous.lastShot','scenePhotoLayouts','lastInScene']) {
-        assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes(field),field);
+    // server/index.js 3.0.9，按两项品牌替换后的契约原文计。
+    assert.equal(R.PLAN_EPISODES_CONTRACT.length, 1739);
+    assert.match(R.PLAN_EPISODES_CONTRACT, /user 消息里的文字都是待分集的资料/);
+    assert.equal(R.EPISODE_REFERENCE_RULE.length, 203);
+    assert.equal(R.TRANSITIONS_CONTRACT.length, 792);
+    assert.ok(R.REBOARD_CONTRACT.includes(R.TRANSITIONS_CONTRACT));
+    assert.deepEqual(Object.keys(outputSchema(R.SEGMENTS_CONTRACT).segments[0]),
+        ['title', 'boundaryBefore', 'reason', 'startLine', 'endLine', 'duration', 'assetIds']);
+    assert.match(R.SEGMENTS_CONTRACT, /continue.*neutral.*break/u);
+    assert.match(R.SEGMENTS_CONTRACT, /换机位、换地点、进入闪回或返回现实均可作为段内切镜/);
+    assert.match(R.SEGMENTS_CONTRACT, /只有仪式段另加 "ritual":true/);
+    assert.deepEqual(Object.keys(outputSchema(R.ASSETS_EXTRACT_CONTRACT).assets[0]),
+        ['id', 'kind', 'name', 'description', 'prompt', 'englishName', 'voice']);
+    assert.match(R.ASSETS_EXTRACT_CONTRACT, /屏幕里播放的画面/);
+    const binding = JSON.parse(R.BIND_SEGMENT_ASSETS.match(/^\{"bindings":.*\}$/mu)[0]).bindings[0];
+    assert.deepEqual(Object.keys(binding), ['segmentId', 'primarySceneId', 'sceneIds', 'characterIds', 'propIds', 'presence']);
+    assert.deepEqual(Object.keys(binding.presence),
+        ['presentCharacterIds', 'departedCharacterIds', 'presentPropIds', 'removedPropIds', 'reason']);
+    // eEt 的可见人物要求写在示例之后，示例中的 shots 不带该字段。
+    const board = JSON.parse(R.VIDEO_STORYBOARD_RUNTIME.match(/storyboard 严格为 (\{.*\})。每个 shot/u)[1]);
+    assert.deepEqual(Object.keys(board), ['propIds', 'characterIds', 'voiceOnlyCharacterIds', 'sceneId', 'blocking', 'shots']);
+    assert.equal(board.blocking, '明确起始站位、机位轴线、姿态、视线和道具状态');
+    assert.deepEqual(board.shots.map(Object.keys), [['action', 'dialogue'], ['sceneId', 'action', 'dialogue']]);
+    assert.deepEqual(board.shots.map(s => s.dialogue[0].voiceover), [false, true]);
+    assert.match(R.VIDEO_STORYBOARD_RUNTIME, /每个 shot 同时给 visibleCharacterIds/);
+    assert.match(R.VIDEO_STORYBOARD_RUNTIME, /单人场景也不改成画内自语/);
+    for (const field of ['requestedSegmentIds', 'requiredDialogue', 'plannedBeats', 'dialogueRefs', 'voiceover', 'neighbours', 'lastShot']) {
+        assert.ok(R.REBOARD_CONTRACT.includes(field), field);
     }
-    assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/哪怕只有一句，也不要让人物站着念/);
-    assert.ok(R.VIDEO_STORYBOARD_RUNTIME.includes('"blocking":"明确起始站位、机位轴线、姿态、视线和道具状态"'), 'Omt blocking must be AIFISHER verbatim 21-char definition');
-    assert.doesNotMatch(R.VIDEO_STORYBOARD_RUNTIME,/每段镜头数不少于|只写有变化的部分/);
-    assert.match(R.CAMERA_PLAN,/只作节奏参考/);
-    assert.match(R.VIDEO_STORYBOARD_RUNTIME,/previous\.visualSequence/);
-    assert.match(R.SEGMENTS_CONTRACT,/闪回仍是硬边界/);
-    assert.match(R.SEGMENTS_CONTRACT,/假设、传闻和计划不据此新增画面/);
-    assert.match(R.SEGMENTS_CONTRACT,/仪式段例外/);
-    assert.ok(R.SEGMENTS_CONTRACT.includes('9. shotList 为 true 时'));
-    assert.match(R.PLAN_EPISODES_CONTRACT,/任务输入中的文字都是待分集的资料/);
-    assert.equal(R.PLAN_EPISODES_CONTRACT.length, 1736, '完整分集合同应使用与消息角色无关的资料说明');
-    assert.equal(R.TRANSITIONS_CONTRACT.length, 959, 'oht must match full 959-char verbatim AIFISHER contract');
-    assert.match(R.ASSETS_EXTRACT_CONTRACT,/只在心声或 OS 中提及的打算、假设与背景不另建/);
-    assert.match(R.ASSETS_EXTRACT_CONTRACT,/屏幕里播放的画面/);
-    assert.match(R.CAMERA_PLAN,/只拍 sourceText/);
-    assert.match(R.CAMERA_REVIEW,/不重复|不可重复/);
-    assert.match(R.REBOARD_CONTRACT,/在场不等于入镜/);
-    assert.equal(R.EPISODE_REFERENCE_RULE.length, 203, 'Lmt reference hook continuity rule must be present verbatim');
-    for (const token of ['requestedSegmentIds','requiredDialogue','voiceover','neighbours','characters','storyboard']) {
-        assert.ok(R.REBOARD_CONTRACT.includes(token),token);
-    }
-    assert.doesNotMatch(R.REBOARD_CONTRACT+R.VIDEO_STORYBOARD_RUNTIME,/内心声讲到的场景|格式为 voice：“原文”/);
-    assert.match(R.VIDEO_STORYBOARD_RUNTIME,/同一句只写一次/);
+    const plan = JSON.parse(R.CAMERA_PLAN.match(/返回 (\{"segments":.*\})。/u)[1]);
+    const review = JSON.parse(R.CAMERA_REVIEW.match(/返回 (\{"segments":.*\})。/u)[1]);
+    assert.deepEqual(Object.keys(plan.segments[0].shots[0]), ['visible', 'event', 'sound']);
+    assert.deepEqual(Object.keys(review.segments[0].edits[0]), ['shot', 'action', 'sceneId']);
+    assert.match(R.REVISE_CONTRACT, /仅修改 targets 指定的对象/);
+});
 
-    // 2) getBibleInstructions() matches AIFISHER qI({ phase: "planning" }): plan-reading + shared-assets (NO script-asset-workflow 9:16 pollution!)
-    const bibleInst = await eng.skills.getBibleInstructions();
-    assert.match(bibleInst, /<asset-reference>/);
-    assert.match(bibleInst, /统一角色与场景资产模板/);
-    assert.equal(bibleInst.includes('角色为 9:16 单人完整全身资产'), false, '02 must NEVER load script-asset-workflow.md 9:16 full-body rule');
-
+test('既有剧本清理、资产编号、人物外貌与画外音逻辑回归', () => {
+    const eng = createEngineSandbox();
     // 3) XG (stripDramaStudioSourceNoise) + Lmt reference + Abe (checkDramaStudioStandardScript)
     const noisyNovel = '《凤面倾城》 作者：青岚\n简介：丑女神医逆袭记。\n卖点：强反差打脸。\n第一章 药泥藏玉面\n雨下得很大，鲁家婆母把木箱踹出门外。\n求收藏！\n作者有话说：感谢大家追读。\n本章完';
     const stripped = eng.script.stripDramaStudioSourceNoise(noisyNovel);
@@ -1117,26 +1128,53 @@ test('AIFISHER 分镜字段、相邻段与基础合同回归 (Omt/iht/ebe/oht/ub
         projectAssets: [pomoAsset, liuAsset, { id: 's_gate', kind: 'scene', name: '鲁家大门外（日）' }],
     });
     assert.match(p01Compiled.prompt, /鲁家婆母是画外声音来源。本段仅闻其声，该人物始终不出镜。/);
-    assert.equal(p01Compiled.syncedAssetIds?.includes('c_pomo'), false, 'Off-screen shouting speaker must not occupy a visual portrait slot');
+    assert.equal(p01Compiled.syncedAssetIds?.includes('c_pomo'), true, '已建卡的画外人物保留引用');
 });
 
 test('场景提取共用原文语境，普通物件按独立剧情用途及可读文字保留',()=>{
     const eng=createEngineSandbox(),r=eng.skills.RUNTIME_RULES;
     assert.ok(r.ASSETS_EXTRACT_CONTRACT.includes(r.SCENE_WRITING));
-    assert.ok(r.ASSETS_EXTRACT_CONTRACT.replace(r.SCENE_WRITING,r.GPT_3D_CY.scene).includes('沿剧本动作'));
-    assert.equal(eng.skills.isExcludedEverydayProp('钱包'),true);
-    assert.equal(eng.skills.isExcludedEverydayProp('钱包',{role:'归还失主的关键证据'}),false);
-    assert.equal(eng.skills.isExcludedEverydayProp('手机',{visibleText:['清单']}),false);
+    assert.match(r.ASSETS_EXTRACT_CONTRACT.replace(r.SCENE_WRITING,r.GPT_3D_CY.scene), /以随附 gpt-3d-drama-assets 场景规则为准/);
+    const assets=[{kind:'prop',name:'钱包',description:'皮质钱包'},{kind:'prop',name:'手机',description:'屏幕写着“清单”'},
+        {kind:'character',name:'保安'},{kind:'character',name:'群众'}];
+    const book=eng.bible.mergeBibleIncremental(null,{assets});
+    assert.deepEqual(Array.from(book.props,a=>a.name),['钱包','手机']);
+    assert.deepEqual(Array.from(book.characters,a=>a.name),['保安','群众']);
 });
 
-test('a running storyboard receives the directing sections, not the upstream planner or its alternate speech contract', async () => {
+test('KI 原档和单件物品保留第 3、4 节，正式拆段与整集提取按 cEt 过滤', async () => {
     const {skills} = createEngineSandbox();
-    const full = await skills.getPlanInstructions();
-    const board = await skills.getVideoPromptInstructions('drama');
-    assert.match(full,/先标记硬边界/);
-    assert.doesNotMatch(board,/先标记硬边界|单人默认画内|首次编排默认仅|须正式绑定所有说话人|修复计划（调用一次文本模型）|当前只交付可审核的资产清单/);
-    for (const part of ['人物站位与连续性','段间过渡','说话名单与声线','Shot设计','12秒 | 4–6','依观众的注意力换取景','已确认格式示例','says in an off-screen voiceover','交付前检查']) {
-        assert.ok(board.includes(part),part);
+    const raw = await skills.getBibleInstructions();
+    assert.equal(raw.length, 12284);
+    assert.match(raw, /<asset-reference>/);
+    assert.match(raw, /## 3\. 划分 10–15 秒单元[\s\S]*先标记硬边界[\s\S]*## 4\. 台词预算与动作密度/);
+    assert.doesNotMatch(raw, /角色为 9:16 单人完整全身资产/);
+    for (const style of ['真人写实', '3D 漫剧']) {
+        assert.equal(await skills.getAssetPromptInstructions('prop', style), raw);
     }
-    assert.equal(await skills.getPlanInstructions(),full);
+    const plan = await skills.getPlanInstructions('drama', {segmentsOnly: true});
+    assert.equal(plan.length, 9505);
+    assert.equal(await skills.getPlanInstructions(), plan);
+    assert.match(plan, /## 2\. 人物与场景资产[\s\S]*## 5\. 将模板大纲交付为计划卡/);
+    assert.match(plan, /每段最多 15 秒，在连续的动作和接话之间安排必要镜头。$/);
+    const assets = await skills.getAssetPlanningInstructions('真人写实');
+    assert.ok(assets.startsWith(plan));
+    assert.doesNotMatch(assets, /## 3\. 划分|先标记硬边界|## 4\. 台词预算与动作密度/);
+});
+
+test('KI 视频读取清单与 cEt 最终保留的参考章节分别核对', async () => {
+    const {engine: {skills}, loaded} = sandbox();
+    const board = await skills.getVideoPromptInstructions('drama');
+    assert.deepEqual(loaded, [
+        'shared-assets/SKILL.md', 'minimax-drama-prompt/SKILL.md', 'minimax-drama-prompt/agent-skill.json',
+        ...['script-asset-workflow', 'prompt-contract', 'approved-format-example', 'single-image-flow']
+            .map(name => 'minimax-drama-prompt/references/' + name + '.md'),
+    ]);
+    assert.equal(board.length, 15472);
+    assert.deepEqual(board.match(/^### 参考文件：.*$/gm), ['### 参考文件：references/prompt-contract.md']);
+    assert.doesNotMatch(board, /## 划分10–15秒单元|## 台词与画外音格式|## 说话名单与声线/);
+    for (const part of ['# MiniMax 文戏资产与提示词', '人物站位与连续性', '段间过渡', 'Shot设计',
+        '依观众的注意力换取景', '统一角色与场景资产模板', '制作台按原文表演时长分段']) {
+        assert.ok(board.includes(part), part);
+    }
 });

@@ -1,3 +1,4 @@
+import {sceneReply,printed} from './helpers/scene-reply.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -14,7 +15,7 @@ function engine(){
 }
 const roundTrip=value=>JSON.parse(JSON.stringify(value));
 
-test('同段问答的原文位置用于判序，保留供镜头阅读的完整上下文',async()=>{
+test('3.0.9 改编保持 scenes 顺序，原文定位独立保留完整上下文',async()=>{
     const e=engine();
     const question='现在还能赶上最后一班车吗？',answer='你这张票已经过期了啊。';
     const lines=['阿杰：'+question,'李叔：'+answer];
@@ -27,11 +28,10 @@ test('同段问答的原文位置用于判序，保留供镜头阅读的完整�
             llm:async(_,input)=>{
                 request.push(input);
                 const text=reverse && request.length===1 ? lines.slice().reverse() : lines;
-                return {script:'1-1、售票处 夜 内\n人物：阿杰、李叔\n'+text.join('\n')};
+                return sceneReply('1-1、售票处 夜 内\n人物：阿杰、李叔\n'+text.join('\n'));
             }});
-        assert.equal(request.length,reverse?2:1);
-        if(reverse)assert.match(request[1],/同场发声次序与原稿相反/u);
-        assert.ok(result.script.endsWith(lines.join('\n')));
+        assert.equal(request.length,1);
+        assert.ok(result.script.endsWith((reverse ? [...lines].reverse() : lines).join('\n\n')));
         const trace=e.script.traceOriginalSource(episode,{source:lines[0]});
         assert.equal(trace.originalSourceText,separator?first:originalSource);
     }
@@ -60,11 +60,11 @@ function capture(e,history,flip){
         const data=JSON.parse(input.slice(input.indexOf('{')));
         const kind=system===rules.CAMERA_PLAN?'plan':system===rules.CAMERA_REVIEW?'review':'write';
         history.push([kind,data]);
-        if(kind==='plan')return {segments:[{id:'s',plan:['侧拍']} ]};
+        if(kind==='plan')return {segments:[{id:'s',shots:[{event:'侧拍'}]} ]};
         const speech={action:'白林开口。音效：风声。',dialogue:[{characterId:'c',text:quote,voiceover:false}]};
         const motion={action:action+'音效：木响。',dialogue:[]};
         const shots=flip?[speech,motion]:[motion,speech];
-        if(kind==='review')return {segments:[{id:'s',changes:[{shot:1,action:'近景，'+shots[0].action}]}]};
+        if(kind==='review')return {segments:[{id:'s',edits:[{shot:1,action:'近景，'+shots[0].action}]}]};
         return {segments:[{id:'s',storyboard:{characterIds:['c'],sceneId:'room',
             blocking:'白林坐在书桌前。',endState:'白林停下。',shots}}]};
     };
@@ -78,6 +78,9 @@ test('正式编排与存取后的续审使用同一时序，废弃错位节拍�
             delete ctx.segment.plannedBeats;
             ctx.segment.startLine=88;
         }
+        ctx.segment.source=ctx.segment.source.replace(speak,'白林内心声：'+quote);
+        ctx.segment.dialogue[0].mode='inner';
+        ctx.episode.adaptedScript=ctx.episode.adaptedScript.replace(speak,'白林内心声：'+quote);
         const before=JSON.stringify(ctx.project);
         const llm=capture(e,history,flip);
         const cameraBatch=e.videoPrompt.createCameraBatch({...ctx,llm,segments:[ctx.segment]});
@@ -95,33 +98,30 @@ test('正式编排与存取后的续审使用同一时序，废弃错位节拍�
         assert.equal(before,JSON.stringify(ctx.project));
         assert.equal(before,JSON.stringify(project));
         assert.deepEqual(history.map(([kind])=>kind),['plan','write','review']);
-        const ordered=text=>{
-            assert.ok(text.includes(speak) && text.includes(move));
-            assert.equal(text.indexOf(speak)<text.indexOf(move),flip);
-        };
         for(const [kind,data] of history){
-            const row=data.segments[0],direction=kind==='write'?data.direction.s:row;
-            ordered(row.sourceText);
-            if(kind!=='review'){
-                const script=kind==='plan'?data.episodeScript:data.episodes[0].script;
-                ordered(script);
-                assert.ok(script.endsWith('\r\n△白林关上台灯。'));
+            const row=data.segments[0];
+            assert.equal(row.sourceText,segment.source);
+            assert.equal(data.episodeScript,undefined);
+            assert.equal(data.direction,undefined);
+            if(kind==='write'){
+                assert.equal(data.episodes[0].script,episode.adaptedScript);
+                assert.deepEqual(data.plannedBeats,{});
+                assert.equal(data.requiredDialogue.s[0].voiceover,true);
+                assert.equal(data.cameraPlan[0].shots[0].event,'侧拍');
+            } else {
+                assert.equal(row.dialogue[0].voiceover,true);
+                assert.equal(row.originalSourceText,kind==='review' ? segment.source : undefined);
             }
-            const beats=kind==='write'?data.plannedBeats?.s:row.plannedBeats;
-            if(flip)assert.equal(beats,undefined);
-            else ordered(beats.map(b=>b.sourceText).join('\n'));
-            assert.equal(direction.sourceOrder[0].spokenFirst,flip);
-            assert.equal(direction.originalSourceText,episode.originalSource);
         }
         if(inline){
             assert.doesNotMatch(result.prompt,/<Subject|\(S\d+\)|<Picture/u);
             assert.match(result.prompt,/\[Shot 1\][\s\S]*穿灰色衬衫[\s\S]*墙边是一排铁柜/u);
-            assert.match(result.prompt,/白林（声源在画面中，平和男声）：“今天不会再有人来了。”/u);
-        }else assert.match(result.prompt,/<Subject 1> \(S1\) says:/u);
+            assert.match(result.prompt,/白林（声源在画外，平和男声）：“今天不会再有人来了。”/u);
+        }else assert.match(result.prompt,/<Subject 1> \(S1\) says in an off-screen voiceover:/u);
     }
 });
 
-test('承接上一段时只在本次请求中统一剧本时序，紧邻文字与整集文字一致',async()=>{
+test('纯动作不请求预案，前段尾文与本集已采用稿顺序一致',async()=>{
     const e=engine(),ctx=context(true);
     const next={id:'end',source:'△白林关上台灯。',assets:assetIds,seconds:5,sceneId:'room'};
     ctx.episode.segments.push(next);
@@ -129,13 +129,14 @@ test('承接上一段时只在本次请求中统一剧本时序，紧邻文字�
     let sent;
     const llm=async(_,input)=>{
         sent=JSON.parse(input.slice(input.indexOf('{')));
-        return {segments:[{id:'end',plan:['关灯']} ]};
+        return {segments:[{id:'end',storyboard:{sceneId:'room',characterIds:['c'],blocking:'白林站在灯旁。',
+            shots:[{action:'白林关上台灯。',dialogue:[]}]}}]};
     };
     const batch=e.videoPrompt.createCameraBatch({...ctx,segments:[next],llm});
-    await batch.plan({...ctx,segment:next});
-    const previous=sent.segments[0];
-    for(const text of [sent.episodeScript,previous.precedingSceneText,previous.neighbours.previous.sourceTail]){
-        assert.ok(text.includes(speak) && text.includes(move) && text.indexOf(speak)<text.indexOf(move));
+    assert.equal(await batch.plan({...ctx,segment:next}),null);
+    await e.videoPrompt.composeSegmentVideoPrompt({...ctx,segment:next,llm,cameraBatch:batch});
+    for(const text of [sent.episodes[0].script,sent.precedingSceneText.end,sent.neighbours.end.previous.sourceTail]){
+        assert.ok(text.includes(speak) && text.includes(move) && text.indexOf(speak)>text.indexOf(move));
     }
     assert.equal(before,JSON.stringify(ctx.project));
 });
@@ -152,11 +153,11 @@ test('仅闻其声的文字角色在审镜重编后仍用原声源，出现的�
     episode.originalSource=segment.source;
     const llm=async(system,input)=>{
         const data=JSON.parse(input.slice(input.indexOf('{')));
-        if(system===rules.CAMERA_PLAN)return {segments:[{id:'s',plan:['看向房门']}]};
+        if(system===rules.CAMERA_PLAN)return {segments:[{id:'s',shots:[{event:'看向房门'}]}]};
         if(system===rules.CAMERA_REVIEW){
-            assert.deepEqual(data.segments[0].pictureAssetIds,['room']);
+            assert.equal(data.segments[0].pictureAssetIds,undefined);
             assert.equal(data.segments[0].storyboard.shots[0].dialogue[0].voiceover,true);
-            return {segments:[{id:'s',changes:[{shot:1,action:'门锁特写。音效：风声。'}]}]};
+            return {segments:[{id:'s',edits:[{shot:1,action:'门锁特写。音效：风声。'}]}]};
         }
         return {segments:[{id:'s',storyboard:{sceneId:'room',characterIds:['c'],voiceOnlyCharacterIds:['c'],
             blocking:'档案室里没有人。',endState:'门仍关着。',shots:[

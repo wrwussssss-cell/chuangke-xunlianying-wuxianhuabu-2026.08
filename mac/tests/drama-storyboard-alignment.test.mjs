@@ -52,6 +52,8 @@ const line=(characterId,text,voiceover=false)=>({characterId,text,voiceover});
 const board=(...shots)=>({characterIds:['lead','friend'],sceneId:'room',blocking:'小晴站在展厅门口。',endState:'小晴停下。',shots});
 const wrap=storyboard=>({segments:[{id:'now',storyboard}]});
 const userDoc=text=>JSON.parse(text.slice(text.indexOf('{')).split('\n\n你上一版')[0]);
+const planShots=(...events)=>events.map(event=>({visible:'小晴、阿宁',event,sound:'环境音'}));
+const proposal=(...events)=>({segments:[{id:'now',shots:planShots(...events)}]});
 
 const stages=[
     {id:'child',kind:'character',name:'徐川（幼年）',characterName:'徐川',aliases:['小徐川'],englishName:'Xu Chuan',voice:'幼年童声，本集无台词'},
@@ -125,10 +127,9 @@ test('reboard 按段发送声源、前后文和原句，拆句保留内心声且
         assert.match(input,/^请按上述合同处理以下资料/);
         const data=userDoc(input);
         assert.deepEqual(data.requestedSegmentIds,['now']);
-        assert.equal(data.neighbours.now.previous.endState,'两人走进展厅。');
-        assert.equal(data.neighbours.now.next.sourceHead,'她们离开。');
-        assert.equal(data.neighbours.now.previous.boundaryAfter,'time_short');
-        assert.equal(data.neighbours.now.next.boundaryBefore,'parallel');
+        assert.deepEqual(data.neighbours.now,{previous:{sourceTail:'门开了。',lastShot:''},next:{sourceHead:'她们离开。'}});
+        assert.deepEqual(data.segments.map(row=>row.id),['prev','now']);
+        for(const key of ['direction','performance','pictureAssetIds','movementEvidence']) assert.ok(!(key in data));
         assert.equal(data.requiredDialogue.now[0].characterId,'lead');
         assert.equal(data.requiredDialogue.now[0].voiceover,true);
         assert.ok(sys.includes(eng.skills.RUNTIME_RULES.REBOARD_CONTRACT));
@@ -141,7 +142,7 @@ test('reboard 按段发送声源、前后文和原句，拆句保留内心声且
     assert.match(result.prompt,/把信寄走了。/);
     assert.match(result.prompt,/S2\) says:\n<d>\[Chinese\]真的？/);
 });
-test('台词错人、添字、乱序不交付，返修只一次且带原回复，网络错误不重试',async()=>{
+test('fAt 依据已核实的原文和角色还原错人、添字与乱序，不交付错稿，网络错误不重试',async()=>{
     const eng=createEngineSandbox();
     for(const bad of [[line('friend','我昨天把信寄走了。'),line('friend','真的？')],
         [line('lead','我昨天就把信寄走了。'),line('friend','真的？')],
@@ -149,18 +150,20 @@ test('台词错人、添字、乱序不交付，返修只一次且带原回复�
         let calls=0;
         const ctx=setup(async(sys,input,...args)=>{
             assert.equal(args.at(-1).maxRepairs,0);
-            if(++calls===2){assert.match(input,/有效字符/);assert.ok(input.endsWith('ORIGINAL_REPLY'));}
-            args.at(-1).onRaw('ORIGINAL_REPLY');
+            calls++;
             return wrap(board(shot('小晴抬眼',bad)));
         });
-        await assert.rejects(eng.videoPrompt.composeSegmentVideoPrompt(ctx),/仍未通过/);
-        assert.equal(calls,2);
+        const result=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+        assert.equal(calls,1);
+        assert.deepEqual(Array.from(result.storyboard.shots[0].dialogue,d=>[d.characterId,d.text,d.voiceover]),
+            [['lead',dialogue[0].text,true],['friend',dialogue[1].text,false]]);
+        assert.doesNotMatch(result.prompt,/昨天就/);
     }
     let network=0;
     await assert.rejects(eng.videoPrompt.composeSegmentVideoPrompt(setup(async()=>{network++;throw Error('offline');})),/offline/);
     assert.equal(network,1);
 });
-test('路人跨镜说完一句，系统提示只有一份，禁止给画外通话者挂图',async()=>{
+test('路人跨镜说完一句，系统提示只有一份，保留画外通话者的资产绑定',async()=>{
     const eng=createEngineSandbox();
     let calls=0;
     const ctx=setup(async(_,input)=>{
@@ -178,24 +181,27 @@ test('路人跨镜说完一句，系统提示只有一份，禁止给画外通�
     assert.equal(calls,1);
     for(const text of ['先别走','等我','校验完成','真的']) assert.equal(result.prompt.split(text).length,2);
     assert.match(result.prompt,/阿宁是画外声音来源/);
-    assert.equal(result.syncedAssetIds.includes('friend'),false);
+    assert.equal(result.syncedAssetIds,null);
+    assert.ok(result.compiledRefs.some(r=>r.id==='friend' && r.voiceOnlyInSegment));
     assert.equal(result.prompt.match(/<d>/g).length,1);
 });
-test('内心声引入无动作依据的场景先复核，保留原稿明确的切景',async()=>{
+test('内心声引入额外场景只提示核对，保留原稿明确的切景',async()=>{
     const eng=createEngineSandbox();
     const extra={id:'extra',name:'码头',kind:'scene'};
     for(const explicit of [true,false]){
         let calls=0;
-        const ctx=setup(async(_,input)=>{
-            if(++calls===2) assert.match(input,/码头/);
+        const ctx=setup(async()=>{
+            calls++;
             const s=shot('小晴站在门边',[line('lead','我昨天把信寄走了。',true),line('friend','真的？')]);
-            if(calls===1)s.sceneId='extra';
+            s.sceneId='extra';
             return wrap(board(s));
         });
         ctx.project.assets=[...assets,extra];
         if(explicit)ctx.segment.source+='\n△（闪切）码头，小晴抱着信。';
-        await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
-        assert.equal(calls,explicit?1:2);
+        const result=await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
+        assert.equal(calls,1);
+        assert.equal(result.storyboard.shots[0].sceneId,'extra');
+        assert.equal(result.questions.some(q=>q.includes('码头')),!explicit);
     }
 });
 test('未拆集定向修改仅接收目标 id，保留原稿并重排场次',async()=>{
@@ -221,9 +227,9 @@ test('定向修改只参照本集原稿，压缩其他集后仍能核对进出�
     const ctx=setup(async (system,input)=>{
         const data=userDoc(input);
         assert.equal(data.sourceScript.text,source);
-        assert.match(data.movementEvidence.join(''),/跑进展厅/);
+        assert.equal(Object.hasOwn(data,'movementEvidence'),false);
         assert.equal(data.episodes.length,1);
-        assert.match(system,/抵达动作/);
+        assert.doesNotMatch(system,/movementEvidence/);
         return {episodes:[{id:'e',script:'1-1、展厅 日 内\n人物：小晴\n△小晴跑进展厅，收起雨伞。'}]};
     });
     ctx.episode.originalSource=source;
@@ -277,10 +283,10 @@ test('移除画外音人物图再定向修改，旧图号有空位也不和场�
     assert.match(result.prompt,/阿宁是画外声音来源/);
     assert.match(result.prompt,/S2 为画外声/);
     assert.match(result.prompt,/<Subject 3>是展厅场景/);
-    assert.ok(!result.syncedAssetIds?.includes('friend'));
+    assert.ok(result.syncedAssetIds?.includes('friend'));
 });
 
-test('定向改机位时用返回的演员 ID 核对临时加戏，动作里的简称不会绕过检查',async()=>{
+test('定向改机位时按演员 ID 提示临时加戏，不凭简称拒绝合法首稿',async()=>{
     const eng=createEngineSandbox();
     const ctx=setup(null);
     ctx.project.assets=[...assets,{id:'boss',kind:'character',name:'展厅负责人'}];
@@ -288,23 +294,23 @@ test('定向改机位时用返回的演员 ID 核对临时加戏，动作里的�
     ctx.segment.storyboardData=board(speaking);
     let attempts=0;
     const result=await eng.videoPrompt.reviseDramaTarget({...ctx,target:ctx.segment,targetKind:'segment',instruction:'改为近景',
-        llm:async(_,input)=>{
-            if(!attempts++)return wrap({...board(shot('画面切到负责人查信'),speaking),characterIds:['lead','friend','boss']});
-            assert.match(input,/展厅负责人/);
-            return wrap(board(speaking));
+        llm:async()=>{
+            attempts++;
+            return wrap({...board(shot('画面切到负责人查信'),speaking),characterIds:['lead','friend','boss']});
         }});
-    assert.equal(attempts,2);
-    assert.doesNotMatch(result.prompt,/查信/);
+    assert.equal(attempts,1);
+    assert.match(result.review,/展厅负责人/);
+    assert.match(result.prompt,/查信/);
 });
 
-test('跨闪回复位使用本集最近同场和上段真实末镜，前文保留完整行',async()=>{
+test('跨闪回时只取上段真实末镜，前文保留完整行，失效节拍不入包',async()=>{
     const eng=createEngineSandbox();
     const ctx=setup(async(_,input)=>{
         const data=userDoc(input);
         const n=data.neighbours.now;
         assert.equal(n.previous.lastShot,'镜头停在水面。');
-        assert.equal(n.previous.endState,'水面渐暗。');
-        assert.equal(n.lastInScene.endState,'展柜在门旁。');
+        assert.deepEqual(Object.keys(n).sort(),['next','previous']);
+        assert.equal(Object.hasOwn(n.previous,'endState'),false);
         assert.equal(n.previous.sourceTail,'第二行\n第三行\n第四行');
         assert.equal(data.precedingSceneText.now,'第一行\n第二行\n第三行\n第四行');
         assert.deepEqual(data.plannedBeats.now.map(b=>b.assetIds),[['room'],['lead']]);
@@ -324,9 +330,9 @@ test('跨闪回复位使用本集最近同场和上段真实末镜，前文保�
     ctx.segment.assets=['room'];
     ctx.llm=async(_,input)=>{
         const data=userDoc(input);
-        assert.equal(data.neighbours.now.previous.endState,'');
+        assert.equal(data.neighbours.now.previous.lastShot,'');
         assert.equal(data.neighbours.now.previous.sourceTail,'乙'.repeat(520));
-        assert.ok(!data.plannedBeats);
+        assert.deepEqual(data.plannedBeats,{});
         return wrap(board(shot('展厅开门')));
     };
     await eng.videoPrompt.composeSegmentVideoPrompt(ctx);
@@ -336,10 +342,16 @@ test('本段锁定旧图时用该版本的外观与布局，初编及定向修�
     const eng=createEngineSandbox();
     const ctx=setup(async(_,input)=>{
         const data=userDoc(input);
-        assert.deepEqual(data.scenePhotoLayouts,{'展厅':'入口在左'});
         const room=data.assets.find(a=>a.id==='room');
-        assert.equal(room.prompt,'白墙木门');
-        assert.equal(room.description,'白墙木门');
+        if(data.requestedSegmentIds){
+            assert.deepEqual(data.sceneLayoutsBySegment.now,{room:'入口在左'});
+            assert.equal(room.prompt,undefined);
+            assert.equal(room.description,undefined);
+        }else{
+            assert.deepEqual(data.sceneLayoutsBySegment.now,{room:'入口在左'});
+            assert.equal(room.prompt,'白墙木门');
+            assert.equal(room.description,'白墙木门');
+        }
         assert.doesNotMatch(input,/蓝墙旧提示/);
         return wrap(board(shot('小晴打开木门')));
     },[]);
@@ -374,7 +386,7 @@ test('明确的道具清单优先于描述和同名物品，空清单和旧稿�
     assert.deepEqual([...compile({propIds:['key']},'他捡起七号钥匙',['old'])],['room','key']);
 });
 
-test('主场景按本次编排，省略镜头场景时切回，纯画外段可清空图片',()=>{
+test('主场景按本次编排，省略镜头场景时切回，纯画外段不清空已绑定声源',()=>{
     const eng=createEngineSandbox();
     const other={id:'dock',name:'码头',kind:'scene',subject:4};
     const res=eng.videoPrompt.compileSegmentPrompt({
@@ -387,7 +399,8 @@ test('主场景按本次编排，省略镜头场景时切回，纯画外段可�
     const vo=line('lead','下雨了。',true);
     const only=eng.videoPrompt.compileSegmentPrompt({segment:{},references:[references[0]],mappedDialogue:[vo],
         storyboard:{characterIds:['lead'],voiceOnlyCharacterIds:['lead'],shots:[shot('听筒响起',[vo])]}});
-    assert.equal(only.syncedAssetIds.length,0);
+    assert.equal(only.syncedAssetIds,null);
+    assert.equal(only.compiledRefs[0].id,'lead');
     assert.match(only.prompt,/本段仅闻其声/);
 });
 
@@ -431,14 +444,15 @@ test('占位说话人写错或台词虚构不能蒙混过关',async()=>{
     }
 });
 
-test('沿用相同图版的主轴与相对站位，旧图、归档段、校对备注不污染新稿',async()=>{
+test('图版切换不改变上段真实末镜，归档段和校对备注不污染请求',async()=>{
     const eng=createEngineSandbox();
     for(const swap of [true,false]){
         const ctx=setup(async(_,input)=>{
-            const n=userDoc(input).neighbours.now;
-            assert.equal(n.sceneAnchor,swap ? undefined : '机位固定，拱门在左后方');
-            assert.equal(n.previous.lastTogether,'阿宁在小晴右侧。');
-            assert.doesNotMatch(input,/过期问题/);
+            const data=userDoc(input), n=data.neighbours.now;
+            assert.equal(n.sceneAnchor,undefined);
+            assert.equal(n.previous.lastShot,shot('守卫关门').action);
+            assert.equal(data.segments[0].storyboard.shots[0].action,'阿宁在小晴右侧。音效：风声。');
+            assert.doesNotMatch(input,/过期问题|拱门在右边/);
             return wrap(board(shot('小晴打开门')));
         },[]);
         ctx.references=references.map(r=>r.kind==='scene'?{...r,version:swap?'v2':'v1'}:r);
@@ -481,7 +495,7 @@ test('临时人物的行内台词提及异地、人物、物品，不因此挂�
     assert.ok(res.prompt.includes(text));
 });
 
-test('导演方案覆盖有声和无声段，审镜采纳动作但不改对白、引用和末帧',async()=>{
+test('画外声触发预案和审镜，采纳动作时保留对白、引用和末帧',async()=>{
     const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
     const steps=[];
     const ctx=setup(async(system,input)=>{
@@ -489,20 +503,27 @@ test('导演方案覆盖有声和无声段，审镜采纳动作但不改对白�
         if(system===R.CAMERA_PLAN){
             steps.push('规划');
             assert.equal(data.segments.length,1);
-            assert.ok(data.episodeScript.includes('小晴收拾展柜'));
+            assert.deepEqual(Object.keys(data),['segments']);
+            assert.equal(data.segments[0].sourceText,ctx.segment.source);
+            assert.equal(data.segments[0].dialogue[0].speakerName,'小晴');
             assert.doesNotMatch(input,/过期动作|旧提示词/);
-            return {segments:[{id:'now',plan:['隔着展柜观察对方。']}]};
+            return proposal('隔着展柜观察对方。');
         }
         if(system===R.CAMERA_REVIEW){
             steps.push('审镜');
             const row=data.segments[0];
             assert.equal(row.id,'now');
             assert.match(row.storyboard.shots[0].action,/小晴抬眼/);
-            assert.match(row.neighbours.previous.endState,/走进展厅/);
-            return {segments:[{id:'now',changes:[{shot:1,action:'中景，小晴隔着展柜看向阿宁。音效：风声。'}],questions:['请核对展柜的高度。']}]};
+            assert.deepEqual(Object.keys(data).sort(),['scenes','segments']);
+            assert.deepEqual(data.scenes,{room:'展厅'});
+            assert.deepEqual(row.characters,{lead:'小晴',friend:'阿宁'});
+            assert.equal(row.originalSourceText,ctx.segment.source);
+            assert.deepEqual(row.plan,planShots('隔着展柜观察对方。'));
+            return {segments:[{id:'now',edits:[{shot:1,action:'中景，小晴隔着展柜看向阿宁。音效：风声。'}]}]};
         }
         steps.push('编排');
-        assert.deepEqual(data.cameraPlan[0].plan,['隔着展柜观察对方。']);
+        assert.deepEqual(data.cameraPlan,proposal('隔着展柜观察对方。').segments);
+        assert.match(system,/输入中的 cameraPlan 是画面与声轨的草稿/);
         assert.doesNotMatch(input,/过期动作|旧提示词/);
         return wrap(board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('阿宁转头',[line('friend','真的？')])));
     });
@@ -512,45 +533,56 @@ test('导演方案覆盖有声和无声段，审镜采纳动作但不改对白�
     assert.deepEqual(steps,['规划','编排','审镜']);
     assert.match(result.prompt,/隔着展柜看向阿宁/);
     assert.doesNotMatch(result.prompt,/小晴抬眼|核对展柜/);
-    assert.ok(result.questions.includes('请核对展柜的高度。'));
+    assert.equal(result.cameraReviewStatus,'reviewed');
     assert.match(result.prompt,/off-screen voiceover: <d>\[Chinese\]我昨天把信寄走了。/);
-    assert.equal(result.endState,'小晴停下。');
+    assert.equal(result.endState,'阿宁转头。');
     assert.deepEqual(Array.from(result.compiledRefs,a=>a.id),['lead','friend','room']);
-    assert.equal(vp.needsCameraPlan({source:'小晴：我回来了。'}),true);
-    assert.equal(vp.needsCameraPlan({source:'△群聊文字：小晴回来了'}),true);
+    for (const source of ['小晴：我回来了。','△小晴走入展柜。','','小晴：这句提到画外音。'])
+        assert.equal(vp.needsCameraPlan({source}),false,source);
+    for (const source of ['△群聊文字：小晴回来了','小晴（OS）：我回来了。','小晴内心声：我回来了。'])
+        assert.equal(vp.needsCameraPlan({source}),true,source);
 });
-test('错段方案降级并留提示；镜号、声音或字段异常均整段保留首稿',async()=>{
+test('错段、空 shots 不得降级为无预案，错误复核仅返修一次，再失败才保留首稿',async()=>{
     const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
-    const patch={shot:1,action:'近景，朝窗外望去。音效：风声。'};
-    for(const [kind,changes,expected] of [
-        ['wrong-plan',[],/镜头方案未完成/],
-        ['wrong-review',[],/段号/],
-        ['duplicated',[patch,patch],/镜号/],
-        ['range',[{...patch,shot:3}],/镜号/],
-        ['voice',[{...patch,action:'阿宁（画外）：“走吧。”音效：风声。'}],/人声/],
-        ['sound',[{...patch,action:'近景，朝窗外望去。'}],/声音格式/],
-        ['fields',[{...patch,dialogue:[]}],/字段/],
-    ]){
-        let calls=0;
+    const edit={shot:1,action:'近景，朝窗外望去。音效：风声。'};
+    for(const kind of ['wrong-plan','empty-shots','wrong-review','duplicate','range','empty','repaired','network']){
+        let plans=0,reviews=0,writes=0;
         const ctx=setup(async(system)=>{
-            calls++;
-            if(system===R.CAMERA_PLAN)return {segments:[{id:kind==='wrong-plan'?'other':'now',plan:['小晴看着展柜。']}]};
-            if(system===R.CAMERA_REVIEW)return {segments:[{id:kind==='wrong-review'?'other':'now',changes}]};
+            if(system===R.CAMERA_PLAN){
+                plans++;
+                return {segments:[{id:kind==='wrong-plan'?'other':'now',shots:kind==='empty-shots'?[]:planShots('小晴看着展柜。')}]};
+            }
+            if(system===R.CAMERA_REVIEW){
+                reviews++;
+                if(kind==='network')throw Error('offline');
+                const edits=kind==='duplicate'?[edit,edit]:kind==='empty'?[{shot:1,action:'  '}]:
+                    kind==='repaired'&&reviews===2?[edit]:[{...edit,shot:3}];
+                return {segments:[{id:kind==='wrong-review'?'other':'now',edits}]};
+            }
+            writes++;
             return wrap(board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('阿宁转头',[line('friend','真的？')])));
         });
-        const result=await vp.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        assert.equal(calls,3);
-        assert.match(result.prompt,/小晴抬眼/);
-        assert.doesNotMatch(result.prompt,/朝窗外望去|走吧/);
-        assert.match(result.questions.join(''),expected);
-        assert.equal(result.cameraReviewStatus,kind==='wrong-plan'?'unplanned':'retained');
+        const result=vp.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
+        if(kind==='wrong-plan'||kind==='empty-shots'){
+            await assert.rejects(result,/段落|草稿|规划|方案/);
+            assert.deepEqual([plans,writes,reviews],[2,0,0]);
+        }else if(kind==='network'){
+            await assert.rejects(result,/offline/);
+            assert.deepEqual([plans,writes,reviews],[1,1,1]);
+        }else{
+            const r=await result;
+            assert.deepEqual([plans,writes,reviews],[1,1,2],kind);
+            assert.equal(r.cameraReviewStatus,kind==='repaired'?'reviewed':'retained',kind);
+            assert.match(r.prompt,kind==='repaired'?/朝窗外望去/:/小晴抬眼/);
+            assert.equal(r.prompt.split('我昨天把信寄走了。').length,2);
+        }
     }
 });
 
-test('断点恢复仅审同段首稿，无改动也结清待审，末镜改成相反持物手保留原稿',async()=>{
+test('断点恢复仅审同段首稿，无改动也结清待审，持物手不作为程序退稿依据',async()=>{
     const eng=createEngineSandbox(),vp=eng.videoPrompt,R=eng.skills.RUNTIME_RULES;
     const ctx=setup(async(system)=>{
-        if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['钥匙留在右手。']}]};
+        if(system===R.CAMERA_PLAN)return proposal('钥匙留在右手。');
         const draft=board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('特写，阿宁右手握住钥匙',[line('friend','真的？')]));
         draft.endState='阿宁右手仍握钥匙。';
         return wrap(draft);
@@ -558,15 +590,15 @@ test('断点恢复仅审同段首稿，无改动也结清待审，末镜改成�
     const cameraBatch=vp.createCameraBatch({...ctx,segments:[ctx.segment]});
     const draft=await vp.composeSegmentVideoPrompt({...ctx,cameraBatch});
     assert.ok(draft.cameraPending);
-    for(const [changes,rejected] of [
-        [[],false],
-        [[{shot:2,action:'近景，阿宁左手握住钥匙。音效：轻响。'}],true],
-        [[{shot:2,action:'特写，阿宁右手仍握着钥匙。音效：轻响。'}],false],
+    for(const [edits,expected] of [
+        [[],null],
+        [[{shot:2,action:'近景，阿宁左手握住钥匙。音效：轻响。'}],/左手握住钥匙/],
+        [[{shot:2,action:'特写，阿宁右手仍握着钥匙。音效：轻响。'}],/右手仍握着钥匙/],
     ]){
         const steps=[];
         const batch=vp.createCameraBatch({...ctx,segments:[ctx.segment],llm:async(system)=>{
             steps.push(system);
-            return {segments:[{id:'now',changes}]};
+            return {segments:[{id:'now',edits}]};
         }});
         let saved;
         assert.equal(batch.resume(ctx,{...draft.cameraPlan,id:'other'},draft,()=>{}),false);
@@ -574,9 +606,8 @@ test('断点恢复仅审同段首稿，无改动也结清待审，末镜改成�
         await batch.flush();
         assert.deepEqual(steps,[R.CAMERA_REVIEW]);
         assert.equal(saved.cameraPending,false);
-        assert.doesNotMatch(saved.prompt,/左手握住钥匙/);
-        if(rejected) assert.match(saved.questions.join(''),/末镜持物手/);
-        else if(changes.length) assert.match(saved.prompt,/右手仍握着钥匙/);
+        assert.equal(saved.cameraReviewStatus,'reviewed');
+        if(expected) assert.match(saved.prompt,expected);
         else assert.equal(saved.prompt,draft.prompt);
     }
 });
@@ -609,12 +640,12 @@ test('取景、遮挡和表演交给审镜复核，不按动作关键词自动�
     for(const fix of [false,true]){
         let inspected=false;
         const ctx=setup(async(sys,input)=>{
-            if(sys===R.CAMERA_PLAN) return {segments:[{id:'now',plan:['看见展厅来客。']}]};
+            if(sys===R.CAMERA_PLAN) return proposal('看见展厅来客。');
             if(sys===R.CAMERA_REVIEW){
                 inspected=true;
                 const row=userDoc(input).segments[0];
                 assert.equal(row.storyboard.shots.length,3);
-                return {segments:[{id:'now',changes:[],questions:fix?[]:['需核对视线方向。']}]};
+                return {segments:[{id:'now',edits:[]}]};
             }
             return wrap(board(
                 shot('特写，只拍鞋尖。她从后台冲出，'+(fix?'镜头拉远跟拍，':'')+'跑过整个舞台。',[line('lead',dialogue[0].text,true)]),
@@ -625,25 +656,25 @@ test('取景、遮挡和表演交给审镜复核，不按动作关键词自动�
         const r=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
         assert.ok(inspected);
         assert.equal(r.checks.length,0);
-        assert.equal(r.questions.includes('需核对视线方向。'),!fix);
+        assert.equal(r.cameraReviewStatus,'reviewed');
         assert.match(r.prompt,/整个舞台/);
         assert.doesNotMatch(r.prompt,/限定了近景|核对视线|取消额外接触/);
     }
 });
 
-test('定向修改同样经过预案、编排、审镜，站位和末镜同步更新，临时声音保持原镜动作顺序', async()=>{
+test('定向修改的审镜更新站位和末镜动作，原始临时声音保持顺序', async()=>{
     const eng=createEngineSandbox(), R=eng.skills.RUNTIME_RULES;
     const calls=[];
     const ctx=setup(async(system,input)=>{
         const data=userDoc(input);
         if(system===R.CAMERA_PLAN){
             calls.push(data.segments[0]);
-            return {segments:[{id:'now',plan:['等通知后入场。']}]};
+            return proposal('等通知后入场。');
         }
         if(system===R.CAMERA_REVIEW){
             calls.push(data.segments[0]);
-            return {segments:[{id:'now',characterIds:['lead','friend'],blocking:'小晴在入口，阿宁在她身后。',endState:'小晴进入展厅，阿宁跟在身后。',
-                changes:[{shot:2,action:'全景，小晴进入展厅，阿宁跟上。音效：脚步。'}]}]};
+            return {segments:[{id:'now',characterIds:['lead','friend'],blocking:'小晴在入口，阿宁在她身后。',
+                edits:[{shot:2,action:'全景，小晴进入展厅，阿宁跟上。音效：脚步。'}]}]};
         }
         calls.push(data);
         return wrap(board(shot('小晴侧耳。管理员（声源在画外，男声）：“可以入场。”小晴闻声抬眼',[line('lead','到了。',true)]),
@@ -658,28 +689,32 @@ test('定向修改同样经过预案、编排、审镜，站位和末镜同步�
     const [plan,main,review]=calls;
     assert.equal(plan.referencePrompt,'本次参考旧稿');
     assert.equal(plan.instruction,'保持入场顺序');
-    assert.equal(plan.dialogue[0].speakerName,'小晴');
-    assert.equal(plan.dialogue[0].voiceover,true);
+    assert.equal(plan.dialogue,undefined);
+    assert.equal(main.requiredDialogue,undefined);
+    assert.equal(review.storyboard.shots[0].dialogue[0].characterId,'lead');
+    assert.equal(review.storyboard.shots[0].dialogue[0].voiceover,true);
     assert.equal(plan.soundLines[0].text,'可以入场。');
-    assert.match(plan.neighbours.next.firstShot,/并肩/);
-    assert.deepEqual(main.cameraPlan[0].plan,review.plan);
-    assert.equal(review.originalSourceText,'');
-    assert.equal(review.originalSourceTrace.status,'missing');
+    assert.equal(plan.neighbours,undefined);
+    assert.deepEqual(main.cameraPlan[0].shots,review.plan);
+    assert.equal(review.originalSourceText,ctx.segment.source);
+    assert.equal(review.originalSourceTrace,undefined);
     assert.deepEqual(plan.soundLines,review.soundLines);
     assert.equal(result.kind,'segment');
     assert.match(result.prompt,/人物站位：小晴在入口/);
     assert.match(result.prompt,/侧耳。管理员（[^）]+）：“可以入场。”小晴闻声抬眼。音效：风声/);
-    assert.equal(result.endState,'小晴进入展厅，阿宁跟在身后。');
+    assert.equal(result.endState,'全景，小晴进入展厅，阿宁跟上。');
     assert.equal(result.storyboard.endState,result.endState);
     assert.match(result.prompt,/阿宁跟上。音效：脚步/);
 });
 
-test('审镜允许切换已绑定的异地场景，不能越过本段引用或改动声源',async()=>{
+test('复核可切换本段已选场景，项目其他场景或人物 ID 均在一次返修后保留首稿',async()=>{
     for(const sceneId of ['yard','other','lead']){
         const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
+        const calls=[];
         const ctx=setup(async(system,input)=>{
-            if(system===R.CAMERA_PLAN) return {segments:[{id:'now',plan:['切到院中。']} ]};
-            if(system===R.CAMERA_REVIEW) return {segments:[{id:'now',changes:[
+            calls.push(system===R.CAMERA_PLAN?'plan':system===R.CAMERA_REVIEW?'review':'reboard');
+            if(system===R.CAMERA_PLAN) return proposal('切到院中。');
+            if(system===R.CAMERA_REVIEW) return {segments:[{id:'now',edits:[
                 {shot:2,action:'全景，阿宁抬头。音效：风声。',sceneId}]}]};
             return wrap(board(shot('小晴抬眼',[line('lead',dialogue[0].text,true)]),shot('阿宁转头',[line('friend','真的？')])));
         });
@@ -689,52 +724,40 @@ test('审镜允许切换已绑定的异地场景，不能越过本段引用或�
         ctx.segment.assets.push('yard');
         const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
         if(sceneId==='yard'){
+            assert.deepEqual(calls,['plan','reboard','review']);
+            assert.equal(result.cameraReviewStatus,'reviewed');
             assert.match(result.prompt,/画面切到<Subject 4>庭院场景/);
             assert.match(result.prompt,/阿宁抬头/);
-            assert.deepEqual(Array.from(result.syncedAssetIds),['lead','friend','room','yard']);
+            assert.deepEqual(Array.from(result.compiledRefs,r=>r.id),['lead','friend','room',sceneId]);
         } else {
-            assert.match(result.questions.join(''),/资产/);
+            assert.deepEqual(calls,['plan','reboard','review','review']);
+            assert.equal(result.cameraReviewStatus,'retained');
+            assert.match(result.questions.join(''),/资产|场景/);
             assert.match(result.prompt,/阿宁转头/);
+            assert.doesNotMatch(result.prompt,/阿宁抬头|花园/);
         }
     }
 });
 
-test('无对白动作同样核对原稿、容量、资产和真实交接，合法重排只作用于当前段',async()=>{
-    for(const unauthorized of [false,true]){
-        const eng=createEngineSandbox(), R=eng.skills.RUNTIME_RULES, calls=[];
-        eng.bible.segmentAssetQuestions=()=>['核对所用造型'];
+test('无对白动作和普通现场对白各自只请求一次编排，不发自创镜头字段',async()=>{
+    for(const silent of [false,true]){
+        const eng=createEngineSandbox(), calls=[];
         const ctx=setup(async(system,input)=>{
-            const d=userDoc(input);
-            if(system===R.CAMERA_PLAN){
-                calls.push(d.segments[0]);
-                return {segments:[{id:'now',plan:['入场','离开'],beatSeconds:[4,7]}]};
-            }
-            if(system===R.CAMERA_REVIEW){
-                calls.push(d.segments[0]);
-                return {segments:[{id:'now',changes:[],handoff:{inProgress:'仍推门',time:'日落前'},
-                    endState:'小晴推门。',recut:['小晴走近','推开门'].map(action=>({
-                        ...shot(action),visibleCharacterIds:[unauthorized?'foreign':'lead']}))}]};
-            }
-            calls.push({...d.direction.now,proposal:d.cameraPlan[0]});
-            return wrap({...board({...shot('小晴停下'),visibleCharacterIds:['lead']}),characterIds:['lead']});
-        },[]);
-        ctx.segment.source='△小晴走向出口，推门。';
+            const data=userDoc(input);
+            calls.push(data);
+            assert.equal(data.segments.at(-1).sourceText,ctx.segment.source);
+            assert.equal(data.requiredDialogue.now.length,silent?0:1);
+            assert.deepEqual(data.neighbours.now.previous,{sourceTail:'门开了。',lastShot:''});
+            for(const key of ['cameraPlan','performance','direction','pictureAssetIds','capacity','assetQuestions'])
+                assert.equal(Object.hasOwn(data,key),false,key);
+            return wrap(board(shot('小晴推门',silent?[]:[line('lead','来了。')])));
+        },silent?[]:[{speaker:'小晴',text:'来了。'}]);
+        ctx.segment.source='△小晴推开门。'+(silent?'':'\n小晴：来了。');
         ctx.episode.originalSource=ctx.segment.source;
-        ctx.episode.segments[0].storyboardData={handoff:{time:'日落前'},endState:'小晴看向出口。'};
         const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        assert.equal(calls.length,3);
-        for(const d of calls){
-            assert.equal(d.originalSourceText,ctx.segment.source);
-            assert.deepEqual(d.assetQuestions,['核对所用造型']);
-            assert.equal(d.capacity.seconds,8);
-        }
-        assert.equal(calls[1].proposal.overBudget,true);
-        assert.equal(calls[2].proposal.requiredSeconds,11);
-        assert.equal(calls[2].neighbours.previous.handoff.time,'日落前');
-        assert.equal(result.storyboard.shots.length,unauthorized?1:2);
-        assert.equal(result.storyboard.handoff?.inProgress,unauthorized?undefined:'仍推门');
+        assert.equal(calls.length,1);
+        assert.match(result.prompt,/小晴推门/);
         assert.equal(ctx.episode.segments.length,3);
-        assert.doesNotMatch(result.prompt,/核对所用造型|仍推门/);
     }
 });
 
@@ -743,23 +766,28 @@ test('同一个人的不同造型按当句视角发声，旧台词的绑定、�
     const dialogue=[{mode:'inner',voiceover:true,speaker:'徐川',text:'我仍记得那座山。'}];
     const segment={id:'s',assets:['child','camp'],dialogue,source:'△远处，孩子背好行囊。\n徐川内心声：我仍记得那座山。'};
     const cast=[...stages,assets[1]];
+    const [s]=await e.plan.bindEpisodeSegmentsPass({episode:{id:'e'},segments:[segment],assets:cast,requireBindings:true,
+        llm:async(_,msg)=>{
+            const beat=JSON.parse(msg).segments[0];
+            assert.equal(Object.hasOwn(beat,'voiceChoices'),false);
+            assert.equal(beat.sourceText,segment.source);
+            assert.deepEqual(beat.requiredCharacterIds,['adult']);
+            return {bindings:[{segmentId:beat.id,primarySceneId:'camp',sceneIds:[],characterIds:['child'],propIds:[],
+                presence:{presentCharacterIds:['child'],departedCharacterIds:[],presentPropIds:[],removedPropIds:[]}}]};
+        }});
+    assert.deepEqual(Array.from(s.assets),['camp','adult','child']);
+    assert.deepEqual(Array.from(s.presence.presentCharacterIds),['child']);
+    assert.equal(Object.hasOwn(s.presence,'voiceSources'),false);
+    // 旧项目保存在本地的逐句选择只适用于原句。
     for(const voice of ['adult','child','friend',null]){
-        const [s]=await e.plan.bindEpisodeSegmentsPass({episode:{id:'e'},segments:[segment],assets:cast,
-            llm:async(_,msg)=>{
-                const choice=JSON.parse(msg).segments[0].voiceChoices[0];
-                assert.deepEqual(choice.characterIds.sort(),['adult','child']);
-                return {bindings:[{segmentId:'s',primarySceneId:'camp',characterIds:['child'],
-                    voiceSources:voice ? [{cue:1,characterId:voice}] : [],
-                    presence:{presentCharacterIds:['child']}}]};
-            }});
-        const map=lines=>vp.mapDialogueToSubjects(lines,selectedStages(['child','camp']),cast,{presence:s.presence})[0];
+        const presence=voice ? {...s.presence,voiceSources:[{...dialogue[0],cue:1,characterId:voice}]} : s.presence;
+        const map=lines=>vp.mapDialogueToSubjects(lines,selectedStages(['child','camp']),cast,{presence})[0];
         assert.equal(map(dialogue).characterId,voice==='child'?'child':'adult');
         assert.equal(map([{...dialogue[0],text:'新的想法'}]).characterId,'adult');
-        assert.deepEqual(Array.from(s.assets),['child','camp']);
     }
 });
 
-test('独立空镜保留实际前镜，回场取最近人物表演，不跨越已确认离场',async()=>{
+test('交接只取本集相邻段真实末镜，不追溯其他场次补造最近同景镜头',async()=>{
     const e=createEngineSandbox(), R=e.skills.RUNTIME_RULES;
     const edge=(id,visible,sceneId='room')=>({id,sceneId,source:'△室内。',storyboardData:{
         sceneId,endState:id+'末态',shots:[{action:id+'落点',visibleCharacterIds:visible,sceneId}]}});
@@ -767,40 +795,33 @@ test('独立空镜保留实际前镜，回场取最近人物表演，不跨越�
         const rows=[];
         const ctx=setup(async(system,msg)=>{
             const doc=userDoc(msg);
-            rows.push(doc.neighbours?.now || doc.segments[0].neighbours);
-            if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['反应镜头']} ]};
-            if(system===R.CAMERA_REVIEW)return {segments:[{id:'now',changes:[]}]};
+            if(system===R.CAMERA_PLAN)return proposal('反应镜头');
+            if(system===R.CAMERA_REVIEW)return {segments:[{id:'now',edits:[]}]};
+            rows.push(doc.neighbours.now);
             return wrap(board(shot('小晴回头')));
         },[]);
+        ctx.segment.source='△小晴回头。';
         const insert=edge('插入',[]);
         if (withCast) insert.storyboardData.shots.unshift({action:'离开前的坐姿',visibleCharacterIds:['lead']});
         if(departed) insert.presence={departedCharacterIds:['lead']};
         ctx.episode.segments=[edge('双人',['lead','friend']),insert,edge('外景',['lead'],'b'),ctx.segment];
         await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        assert.equal(rows.length,3);
-        for(const row of rows){
-            assert.equal(row.previous.lastShot,'外景落点');
-            assert.equal(row.lastInScene?.lastShot,departed?undefined:withCast?'离开前的坐姿':'双人落点');
-        }
+        assert.deepEqual(rows,[{previous:{sourceTail:'△室内。',lastShot:'外景落点'},next:null}]);
     }
 });
 
-test('重排按首稿实际镜数范围复核一次，更新收尾后不再沿用过期末态',async()=>{
+test('预案多于首稿镜数不退稿，复核修正越界镜号后更新收尾',async()=>{
     const e=createEngineSandbox(),R=e.skills.RUNTIME_RULES;
     let attempts=0;
     const ctx=setup(async(system,msg)=>{
         const data=userDoc(msg);
-        if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['一','二','三','四','五'],beatSeconds:[1,1,1,1,1]}]};
+        if(system===R.CAMERA_PLAN)return proposal('一','二','三','四','五');
         if(system===R.CAMERA_REVIEW){
             const row=data.segments[0];
-            assert.equal(row.capacity.shotRange.max,4);
-            assert.equal(row.proposal.overShotLimit,undefined);
-            assert.equal(row.capacity.shotRange.advisory,true);
-            assert.ok(row.capacity.performanceSeconds>0);
-            if(!attempts++)return {segments:[{id:'now',recut:Array(5).fill(shot('转身'))}]};
+            assert.equal(row.capacity,undefined);
+            assert.equal(row.plan.length,5);
             assert.equal(row.storyboard.shots.length,3);
-            return {segments:[{id:'now',changes:[{shot:3,action:'远景，阿宁离开展馆，沿路走远。音效：脚步。'}],
-                handoff:{positions:'阿宁在门外',objects:'展柜已关',inProgress:'沿路走远'}}]};
+            return {segments:[{id:'now',edits:[{shot:attempts++?3:4,action:'远景，阿宁离开展馆，沿路走远。音效：脚步。'}]}]};
         }
         return wrap(board(shot('小晴回头'),shot('阿宁点头'),shot('小晴停下')));
     },[]);
@@ -824,19 +845,20 @@ test('老项目只有阶段名称也能验证发声候选，过期选择不能�
     assert.equal(bind('adult'),'adult');
 });
 
-test('整段重排与只更新交接时，末帧和物件都经过相同校验',async()=>{
+test('复核仅采纳合同允许的字段，recut 与 handoff 不改写有效动作或末态',async()=>{
     for(const recut of [true,false]){
         const e=createEngineSandbox(),R=e.skills.RUNTIME_RULES;
         const ctx=setup(async system=>{
-            if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['门口近景']}]};
-            if(system===R.CAMERA_REVIEW)return {segments:[{id:'now',changes:[],
+            if(system===R.CAMERA_PLAN)return proposal('门口近景');
+            if(system===R.CAMERA_REVIEW)return {segments:[{id:'now',edits:[],
                 ...(recut ? {recut:[{...shot('小晴右手拿表'),visibleCharacterIds:['lead']}],endState:'小晴左手拿表。'}
                     : {handoff:{objects:'小晴右手拿表。'}})}]};
             return wrap({...board(shot('小晴左手拿表')),endState:'小晴左手拿表。'});
         },[]);
         const r=await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
         assert.match(r.prompt,/左手拿表/u);
-        assert.match(r.questions.join(''),/末镜持物手/u);
+        assert.equal(r.cameraReviewStatus,'reviewed');
+        assert.doesNotMatch(r.prompt,/右手拿表/u);
         assert.equal(r.storyboard.handoff,undefined);
     }
 });
@@ -847,18 +869,18 @@ test('批处理里新增或改过的段落按当前原文和时长单独规划�
         const planned=[],reviewed=[],composed=[];
         const ctx=setup(async(system,input)=>{
             const data=userDoc(input);
-            if (system===R.CAMERA_PLAN) {
+            if (system.startsWith(R.CAMERA_PLAN)) {
                 planned.push(...data.segments);
-                return {segments:[{id:'now',plan:['推门。']}]};
+                return proposal('推门。');
             }
-            if (system===R.CAMERA_REVIEW){
+            if (system.startsWith(R.CAMERA_REVIEW)){
                 reviewed.push(...data.segments);
-                return {segments:[{id:'now',changes:[]}]};
+                return {segments:[{id:'now',edits:[]}]};
             }
             composed.push(...data.cameraPlan);
             return wrap(board(...['钥匙转动','门把压下','小晴推门','阿宁转身','小晴停步'].map(x=>shot(x))));
         },[]);
-        ctx.segment.source='△小晴推门，阿宁转身，小晴停步。';
+        ctx.segment.source='△群聊文字：小晴推门，阿宁转身，小晴停步。';
         ctx.segment.seconds=7;
         const snapshot={...ctx.segment,[mismatch]:mismatch==='seconds'?15:'old'};
         const batch=vp.createCameraBatch({...ctx,segments:[snapshot]});
@@ -869,8 +891,8 @@ test('批处理里新增或改过的段落按当前原文和时长单独规划�
         await batch.flush();
         assert.equal(planned.length,1);
         assert.equal(planned[0].sourceText,ctx.segment.source);
-        assert.equal(planned[0].capacity.seconds,7);
-        assert.equal(planned[0].capacity.shotRange.advisory,true);
+        assert.equal(planned[0].duration,7);
+        assert.equal(planned[0].capacity,undefined);
         assert.equal(composed.length,1);
         assert.equal(composed[0].id,'now');
         assert.equal(reviewed.length,1);
@@ -881,20 +903,21 @@ test('批处理里新增或改过的段落按当前原文和时长单独规划�
     }
 });
 
-test('同景连续段复核沿用实际场头，时段分歧可见，换景与多场不强行套用',async()=>{
+test('相邻场头、闪回及多场只按 _Et 取前文，不通过自创时段字段控制取景',async()=>{
     for (const mode of ['same','different','multiple','synonym','paired','orphan','otherSet','deleted','stillInMemory']){
         const eng=createEngineSandbox(),R=eng.skills.RUNTIME_RULES;
         const seen=[];
         const ctx=setup(async(system,msg)=>{
             const d=userDoc(msg);
             if (system===R.CAMERA_PLAN || system===R.CAMERA_REVIEW){
-                seen.push(d.segments[0].scriptHeading);
-                if (system===R.CAMERA_PLAN) return {segments:[{id:'now',plan:['看画']}]};
-                return {segments:[{id:'now',changes:[],handoff:{time:mode==='synonym'?'午后':'清晨'}}]};
+                seen.push(d.segments[0].precedingSceneText);
+                assert.equal(d.segments[0].scriptHeading,undefined);
+                if (system===R.CAMERA_PLAN) return proposal('看画');
+                return {segments:[{id:'now',edits:[]}]};
             }
-            seen.push(d.direction.now.scriptHeading);
-            return wrap(board(shot('阿宁抬头看画')));
-        },[]);
+            seen.push(d.precedingSceneText.now);
+            return wrap(board(shot('阿宁抬头看画',[line('lead','怎么回事？',true)])));
+        },[{speaker:'小晴',voiceover:true,text:'怎么回事？'}]);
         ctx.episode.segments[0]={id:'prev',sceneId:mode==='different'?'else':'room',source:'1-2、展厅 下午 内\n△两个人走进来。'};
         if (['paired','orphan','otherSet','deleted','stillInMemory'].includes(mode)){
             const origin=ctx.episode.segments[0];
@@ -905,16 +928,16 @@ test('同景连续段复核沿用实际场头，时段分歧可见，换景与�
                 {id:'memory2',sceneId:'else',source:'△窗帘飘动。',boundaryAfter:mode==='stillInMemory'?'continuous':'flashback_out'},
                 {id:'return',sceneId:'room',source:'△她站起身。'});
         }
-        ctx.segment.source=(mode==='multiple'?'1-3、办公室 上午 内\n△她起身。\n1-4、展厅 下午 内\n':'')+'△阿宁抬头看画。';
+        ctx.segment.source=(mode==='multiple'?'1-3、办公室 上午 内\n△她起身。\n1-4、展厅 下午 内\n':'')+'△阿宁抬头看画。\n小晴内心声：怎么回事？';
         const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        const expected=['same','synonym','paired'].includes(mode)?'1-2、展厅 下午 内':undefined;
+        const expected=mode==='multiple'?'':ctx.episode.segments.at(-3).id==='return'?'△她站起身。':'△两个人走进来。';
         assert.deepEqual(seen,[expected,expected,expected]);
-        assert.equal(result.questions.some(q=>q.includes('交接时段')),mode==='same'||mode==='paired');
+        assert.equal(result.questions.some(q=>q.includes('交接时段')),false);
         assert.equal(result.cameraReviewStatus,'reviewed');
     }
 });
 
-test('唯一引语和相邻动作跨镜倒序时请导演核对，同镜、改正、弱证据、回忆不作误判',async()=>{
+test('原版 vCe 不按动作关键词推断跨镜声画顺序，也不重复派发原文核对',async()=>{
     const act='船长解开系在岸上的缆绳',speech='启航！';
     const original='“'+speech+'”'+act+'。';
     for(const mode of ['reverse','same','normal','repeated','flashback','fixed','no-source']){
@@ -923,64 +946,65 @@ test('唯一引语和相邻动作跨镜倒序时请导演核对，同镜、改�
         const history=[],talk={...shot('小晴开口',[line('lead',speech)]),visibleCharacterIds},action={...shot(act),visibleCharacterIds};
         const ctx=setup(async(system,input)=>{
             const data=userDoc(input);
-            if(system===R.CAMERA_PLAN){
-                history.push(data.segments[0]);
-                return {segments:[{id:'now',plan:['回应','动身']}]};
-            }
-            if(system===R.CAMERA_REVIEW){
-                history.push(data.segments[0]);
-                return {segments:[{id:'now',changes:[],...(mode==='fixed' && {recut:[talk,action],endState:'小晴停下。'})}]};
-            }
-            history.push(data.direction.now);
-            return wrap(board(...(mode==='same'?[{...action,dialogue:talk.dialogue}]:mode==='normal'?[talk,action]:[action,talk])));
+            assert.notEqual(system,R.CAMERA_PLAN);
+            assert.notEqual(system,R.CAMERA_REVIEW);
+            history.push(data);
+            return wrap(board(...(mode==='same'?[{...action,dialogue:talk.dialogue}]:['normal','fixed'].includes(mode)?[talk,action]:[action,talk])));
         },[{speaker:'小晴',text:speech}]);
         ctx.segment.source='小晴：'+speech+'\n△'+(mode==='flashback'?'闪回：':'')+act+'。';
         ctx.episode.originalSource=mode==='no-source'?'':original+(mode==='repeated'?'“'+speech+'”':'');
         const result=await eng.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        const applicable=mode==='reverse' || mode==='fixed';
-        assert.equal(history.length,3,mode);
-        assert.equal(history[2].checks.some(s=>s.includes('跨镜声画顺序')),applicable,mode);
-        assert.equal(result.questions.some(s=>s.includes('跨镜声画顺序')),mode==='reverse',mode+JSON.stringify(result.questions));
-        assert.equal(result.cameraReviewStatus,'reviewed',mode);
+        assert.equal(history.length,1,mode);
+        assert.deepEqual(history[0].requiredDialogue.now,[line('lead',speech)]);
+        assert.equal(history[0].direction,undefined);
+        assert.equal(result.questions.some(s=>s.includes('跨镜声画顺序')),false,mode+JSON.stringify(result.questions));
     }
 });
 
-test('整段重排按发声顺序逐字核对，允许同一人的原句换切点，仍拒绝改人、换字和顺序颠倒',async()=>{
+test('原句允许拆镜，复核仅替换动作，不采纳夹带的改人、换字或乱序台词',async()=>{
     for(const mode of ['ok','speaker','word','order','direction']){
         const e=createEngineSandbox(), R=e.skills.RUNTIME_RULES;
         const take=(action,...lines)=>({...shot(action,lines),visibleCharacterIds:['lead','friend']});
         const ctx=setup(async system=>{
-            if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['展厅全景']} ]};
+            if(system===R.CAMERA_PLAN)return proposal('展厅全景');
             if(system===R.CAMERA_REVIEW){
                 const lines=[line('lead','我昨天，',true),line(mode==='speaker'?'friend':'lead',mode==='word'?'把信收好了。':'把信寄走了。',true),
                     line('friend','真的？',mode==='direction')];
                 if(mode==='order')lines.reverse();
-                return {segments:[{id:'now',recut:[take('手指松开',lines[0]),take('小晴停下',lines[1]),take('阿宁抬头',lines[2])],endState:'小晴停下。'}]};
+                return {segments:[{id:'now',edits:[{shot:1,action:'手指松开。音效：风声。',dialogue:lines}]}]};
             }
-            return wrap(board(take('小晴走来',line('lead','我昨天把信寄走了。',true)),take('阿宁开口',line('friend','真的？'))));
+            return wrap(board(take('小晴走来',line('lead','我昨天，',true)),take('小晴停下',line('lead','把信寄走了。',true)),take('阿宁开口',line('friend','真的？'))));
         });
         const r=await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        assert.equal(r.cameraReviewStatus,mode==='ok'?'reviewed':'retained',mode+JSON.stringify(r.questions));
-        assert.equal(r.storyboard.shots.length,mode==='ok'?3:2);
+        assert.equal(r.cameraReviewStatus,'reviewed',mode);
+        assert.equal(r.storyboard.shots.length,3);
+        assert.match(r.prompt,/手指松开/);
+        assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].characterId),['lead','lead','friend']);
+        assert.deepEqual(Array.from(r.storyboard.shots,s=>s.dialogue[0].voiceover),[true,true,false]);
+        assert.equal(r.storyboard.shots.map(s=>s.dialogue[0].text).join('').replace(/，/gu,''),'我昨天把信寄走了。真的？');
     }
 });
 
-test('未挂图人声重排允许接续同一句话，不得借换镜增加、调换或转交台词',async()=>{
+test('复核中未挂图声音被增删、换人或乱序时，保持原声且接受新画面',async()=>{
     for (const mode of ['ok','speaker','duplicate','order']){
         const e=createEngineSandbox(),R=e.skills.RUNTIME_RULES;
         const take=(action)=>({...shot(action),visibleCharacterIds:['lead','friend']});
         const say=(text,role='广播员')=>role+'（声源在画外，清晰男声）：“'+text+'”';
         const ctx=setup(async system=>{
-            if(system===R.CAMERA_PLAN)return {segments:[{id:'now',plan:['展柜近景']}]};
+            if(system===R.CAMERA_PLAN)return proposal('展柜近景');
             if(system===R.CAMERA_REVIEW){
                 const words=mode==='order'?'请离场，闭馆了。':mode==='duplicate'?'闭馆了，请离场，请离场。':'闭馆了，请离场。';
-                return {segments:[{id:'now',recut:[take('展柜熄灯。'+say(words,mode==='speaker'?'导游':'广播员')),take('小晴停下')],endState:'小晴停下。'}]};
+                return {segments:[{id:'now',edits:[{shot:1,action:'展柜熄灯。'+say(words,mode==='speaker'?'导游':'广播员')+'音效：风声。'}]}]};
             }
-            return wrap(board(take('展柜光线变暗。'+say('闭馆了，')),take('门口传来脚步。'+say('请离场。'))));
+            return wrap(board(take('展柜光线变暗。'+say('闭馆了，请离场。')),take('门口传来脚步。')));
         },[{speaker:'广播员',text:'闭馆了，请离场。',voiceover:true}]);
         ctx.segment.source='△展柜熄灯。\n广播员（画外）：闭馆了，请离场。';
         const r=await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
-        assert.equal(r.cameraReviewStatus,mode==='ok'?'reviewed':'retained',mode+JSON.stringify(r.questions));
+        assert.equal(r.cameraReviewStatus,'reviewed',mode+JSON.stringify(r.questions));
+        assert.match(r.prompt,/展柜熄灯/);
+        assert.doesNotMatch(r.prompt,/导游/);
+        assert.equal(r.prompt.split('闭馆了，请离场。').length,2);
+        assert.equal(r.prompt.split('请离场').length,2);
     }
 });
 
@@ -994,14 +1018,18 @@ test('校验动作内引语时不跨分句把后续音效误判为说话内容�
     }
 });
 
-test('规划与复核都能辨认未挂图的在场物件和已离开角色，背景信息不扩充当前引用',async()=>{
+test('未挂图的在场物件和离开角色只存于编排 presence，预案与复核不额外扩充引用',async()=>{
     const e=createEngineSandbox(),R=e.skills.RUNTIME_RULES,seen=[];
     const ctx=setup(async(system,input)=>{
         if (system===R.CAMERA_PLAN || system===R.CAMERA_REVIEW) {
             const info=userDoc(input).segments[0];
             seen.push(info);
-            return {segments:[system===R.CAMERA_PLAN ? {id:'now',plan:['展柜近景']} : {id:'now',changes:[]}]};
+            return system===R.CAMERA_PLAN ? proposal('展柜近景') : {segments:[{id:'now',edits:[]}]};
         }
+        const data=userDoc(input);
+        assert.deepEqual(data.segments.at(-1).presence.presentPropIds,['case']);
+        assert.deepEqual(data.segments.at(-1).presence.departedCharacterIds,['out']);
+        assert.deepEqual(data.assets.map(a=>a.id),['lead','friend','room']);
         return wrap(board(shot('小晴推门'),shot('小晴停下')));
     },[]);
     ctx.project.assets=[...assets,{id:'case',kind:'prop',name:'标本盒'},
@@ -1010,11 +1038,8 @@ test('规划与复核都能辨认未挂图的在场物件和已离开角色，�
     await e.videoPrompt.composeSegmentVideoPrompt({...ctx,cameraDirection:true});
     assert.equal(seen.length,2);
     for(const info of seen){
-        assert.deepEqual(info.contextOnlyNames,{case:'标本盒',out:'助手'});
-        assert.equal(info.assets.case,undefined);
-        assert.equal(info.assets.out,undefined);
-        assert.deepEqual(info.pictureAssetIds,[]);
-        assert.deepEqual(info.presence.presentPropIds,['case']);
+        for(const key of ['contextOnlyNames','assets','pictureAssetIds','presence']) assert.equal(Object.hasOwn(info,key),false);
+        assert.equal(info.sourceText,ctx.segment.source);
     }
 });
 

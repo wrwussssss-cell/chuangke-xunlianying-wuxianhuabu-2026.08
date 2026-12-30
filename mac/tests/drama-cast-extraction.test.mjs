@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
-function load(files = ['engine-skills', 'engine-bible', 'engine-plan']) {
+function load(files = ['engine-skills', 'engine-script', 'engine-bible','engine-asset-prompt', 'engine-plan']) {
     const context = vm.createContext({});
     for (const name of files) {
         vm.runInContext(readFileSync(new URL('../static/js/drama-engine/' + name + '.js', import.meta.url), 'utf8'), context);
@@ -23,11 +23,10 @@ const first = card('prior', '少女', {
 });
 const revealed = {kind:'character', name:'林雪', gender:'女', aliases:['少女', '走廊里的少女'], baseCharacter:'少女'};
 
-test('the ordinary extraction call carries temporary names as evidence without reusing a generic alias globally', async () => {
-    const engine = load();
+test('flat assets do not merge a new character with a prior role without a reveal in the script', async () => {
+    const engine = load(['engine-skills','engine-script','engine-bible','engine-asset-prompt','engine-plan','engine-cast-continuity']);
     engine.skills.getAssetPlanningInstructions = async () => '';
-    engine.skills.resolveAssetPromptRule = () => 'test';
-    const episode = {id:'e2', title:'第二集', adaptedScript:'人物揭名。'};
+    const episode = {id:'e2', title:'第二集', adaptedScript:'△走廊里的少女看向林雪。'};
     const project = {episodes:[episode], assets:[first], bible:{characters:[first]}};
     const prior = plain(project);
     let calls = 0;
@@ -35,8 +34,10 @@ test('the ordinary extraction call carries temporary names as evidence without r
         episode, project, newAsset:create,
         llm:async system => {
             calls++;
-            assert.match(system, /首次揭示人物真名/);
-            return {assets:[revealed]};
+            assert.equal(system, engine.skills.RUNTIME_RULES.ASSETS_EXTRACT_CONTRACT + '\n');
+            assert.match(system, /先对照 otherEpisodes 和 existingAssets 认出是谁/);
+            assert.doesNotMatch(system, /首次揭示人物真名|assetLinks/);
+            return {assets:[{kind:'character',id:'A01',name:'林雪',description:'黑发及肩，穿白色衬衣。'}]};
         },
     });
     assert.equal(calls, 1);
@@ -46,13 +47,13 @@ test('the ordinary extraction call carries temporary names as evidence without r
         assert.equal(list[0].name, '少女');
         assert.equal(list[0].adopted, 'chosen');
         assert.equal(list[0].voice, first.voice);
-        assert.ok(list[0].identityHints.includes('走廊里的少女'));
+        assert.ok(list[0].aliases.includes('走廊里的少女'));
         assert.equal(list[1].name, '林雪');
-        assert.deepEqual(plain(list[1].identityHints), ['少女','走廊里的少女']);
+        assert.ok(!list[1].identityHints?.length);
         assert.deepEqual(plain(list[1].aliases || []), []);
     }
-    assert.equal(result.bible.characters[1].baseCharacter, '');
-    assert.equal(result.assets[1].characterName, '林雪');
+    assert.equal(result.bible.characters[1].baseCharacter, undefined);
+    assert.equal(result.assets[1].description, '黑发及肩，穿白色衬衣。');
     assert.equal(engine.plan.findAssetByName(result.assets,'character','林雪').id, 'new-林雪');
     assert.equal(engine.plan.findAssetByName(result.assets,'character','少女').id, 'prior');
 });
@@ -78,18 +79,18 @@ test('existing name cards keep selected images, voice, decisions and earlier hin
     }
 });
 
-test('temporary cards and names remain distinct in either order, including the standalone planner', () => {
-    for (const files of [['engine-bible','engine-plan'], ['engine-plan']]) {
+test('人物称呼不按职业或年龄名单屏蔽，明确别名按同一规则匹配', () => {
+    for (const files of [['engine-skills','engine-bible','engine-asset-prompt','engine-plan','engine-cast-continuity'], ['engine-plan']]) {
         const {plan} = load(files);
-        for (const name of ['少年','男孩','女孩','小女孩','巷子里的少年','走廊里的少女']) {
-            const source = card('prior', name, {aliases:['林雪'],characterName:'林雪'});
-            const named = card('named', '林雪', {aliases:[name]});
+        for (const name of ['少年','女孩','走廊里的少女','护士','服务员','保安','调度员']) {
+            const source = card('prior',name);
+            const named = card('named','林雪');
             for (const [a,b] of [[source,named],[named,source]]) {
-                const result = plan.mergeExtractedAssets([a], {characters:[{...b, baseCharacter:a.name}]}, create);
-                assert.equal(result.length, 2);
-                assert.equal(result[1].characterName, b.name);
-                assert.ok(result[1].identityHints.includes(a.name));
-                assert.ok(!result[1].aliases?.includes(a.name));
+                const result=plan.mergeExtractedAssets([a],{characters:[b]},create);
+                assert.equal(result.length,2);
+                assert.equal(result[1].characterName,b.name);
+                const linked={...a,aliases:[b.name]};
+                assert.equal(plan.findAssetByName([linked],'character',b.name)?.id,linked.id);
             }
         }
     }
