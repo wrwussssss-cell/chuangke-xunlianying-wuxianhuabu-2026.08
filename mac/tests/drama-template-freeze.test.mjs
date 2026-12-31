@@ -563,3 +563,35 @@ test('7 / F-10 · 换图原地同步、首稿识图边界与云端 10,000 B 出�
         t.diagnostic('片段 ' + index + ' · ' + source + ' · ' + style + ' · ' + local + ' → ' + cloud + ' B');
     }
 });
+
+test('8 / F-11 · 重编站位只交代空间、动作起点与临时状态', async t => {
+    // 复用实际编排请求，验证带旧站位和参考图时发送给模型的指令。
+    const { user } = await capture('F-11 重编', (e, ctx) => {
+        const { episode, segment, assets } = ctx;
+        const actor = assets.find(a => a.id === 'c');
+        const look = '黑发束起，穿灰色外套。';
+        actor.versions = [{ id: 'v', url: '/assets/test.png', visualDescription: look }];
+        actor.adopted = 'v';
+        const board = { blocking: look, characterIds: ['c'], sceneId: 's', shots: [
+            { action: '林青走到窗前。', dialogue: [], visibleCharacterIds: ['c'] },
+        ] };
+        const previous = { ...segment, id: 'prev', storyboardData: board };
+        segment.storyboardData = board;
+        segment.promptEdited = true;
+        episode.segments = [previous, segment];
+        return e.videoPrompt.composeSegmentVideoPrompt({ ...ctx, studioFormat: true,
+            references: [{ ...actor, asset: 'c', mode: 'image', version: 'v', url: '/assets/test.png' }],
+        });
+    });
+    const data = JSON.parse(user.slice(user.indexOf('{')));
+    assert.deepEqual(data.segments.map(s => s.storyboard.blocking), ['黑发束起，穿灰色外套。', '黑发束起，穿灰色外套。']);
+    assert.equal(data.characterLooksBySegment.seg.c, '黑发束起，穿灰色外套。');
+    const rule = data.appearanceInstruction;
+    assert.match(rule, /sceneLayoutsBySegment.*空间布局.*门窗家具位置以此布局为准，保留剧本动作与台词/u);
+    assert.match(rule, /<Subject>.*参考图.*静态外貌.*全套穿搭/u);
+    assert.match(rule, /人物站位（blocking）只写场景光线、机位轴线、人物左右纵深、起始姿态、视线、核心道具归属及本段临时状态变化/u);
+    assert.match(rule, /严禁.*characterLooksBySegment.*发型、发饰、五官、饰品和全套衣裤鞋袜.*复抄/u);
+    assert.match(rule, /不要沿袭旧稿或上一段.*外观清单.*150–350 字/u);
+    assert.match(rule, /上段末帧.*未写明走位或交接.*各镜的左右纵深和道具归属须与起始站位一致/u);
+    t.diagnostic('前段与旧稿站位、选图外观均保留，精简约束随 reboard 实际请求发送。');
+});

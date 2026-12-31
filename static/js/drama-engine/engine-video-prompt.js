@@ -1729,7 +1729,7 @@
         const index=episode?.segments?.findIndex(s=>s.id===id) ?? -1;
         return {
             characterLooksBySegment:{[id]:looks},sceneLayoutsBySegment:{[id]:layouts},
-            appearanceInstruction:'镜头外观按本段选图对应的 characterLooksBySegment 写。场景有 sceneLayoutsBySegment 时，把所选照片的空间布局用于人物站位及每个镜头。发生冲突时，门窗家具位置以此布局为准，保留剧本动作与台词。',
+            appearanceInstruction:'镜头外观按本段选图对应的 characterLooksBySegment 写。场景有 sceneLayoutsBySegment 时，把所选照片的空间布局用于人物站位及每个镜头。发生冲突时，门窗家具位置以此布局为准，保留剧本动作与台词。<Subject> 与参考图已固定角色静态外貌与全套穿搭；人物站位（blocking）只写场景光线、机位轴线、人物左右纵深、起始姿态、视线、核心道具归属及本段临时状态变化（如淋湿、披外衫、沾泥），严禁把 characterLooksBySegment 的发型、发饰、五官、饰品和全套衣裤鞋袜逐项复抄进人物站位，也不要沿袭旧稿或上一段人物站位里的冗余外观清单，站位保持简洁可执行（通常 150–350 字以内）。同场连续动作以承接上段末帧的起始站位为准，未写明走位或交接时，各镜的左右纵深和道具归属须与起始站位一致，勿沿袭旧镜头中的矛盾位置。',
             precedingSceneText:{[id]:extractPrecedingSceneText(episode,index,segment)},
         };
     }
