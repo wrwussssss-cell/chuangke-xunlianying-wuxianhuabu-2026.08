@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { sandbox } from './drama-system-capture.mjs';
 
 const studio = readFileSync(new URL('../static/js/drama-studio.js', import.meta.url), 'utf8');
 const entry = /\binit\(\);\s*\}\)\(\);\s*$/u;
@@ -62,7 +63,7 @@ function makeHarness(initial, apiHandler, storage = {}) {
         document: { getElementById: getEl, createElement: tag => makeNode(tag) },
         Option: function Option(text, value) { return { text, value }; },
         crypto: { randomUUID: () => 'v-' + Math.random().toString(16).slice(2, 10) },
-        window: { DramaB: { bridge: { exportForC: () => ({}) } } },
+        window: { DramaEngine: sandbox().engine, DramaB: { bridge: { exportForC: () => ({}) } } },
         AbortSignal,
         localStorage: Object.assign(Object.create({
             getItem(key){ return this[key] ?? null; },
@@ -79,6 +80,10 @@ function makeHarness(initial, apiHandler, storage = {}) {
         renderAssets = renderAssetImageStates = renderSegments = refreshActions = message = () => {};
         readSegmentDraft = seg => seg;
         uploadReference = async file => ({url:'/assets/uploads/'+file.name});
+        // Library adoption now reads the image against the current project's shots.
+        requestReferenceAppearance = async () => ({
+            description:'二十八岁东亚女性，黑色低马尾，穿深灰西装外套内搭米白针织衫。',edits:[]
+        });
         publishProduction = async () => ({ projectId: project.id, revision: 1 });
         effectiveConfig = () => ({providerKind:'api',providerId:'local',modelId:'test'});
         assetPromptNeedsRewrite = () => false;
@@ -257,7 +262,7 @@ test('可视化素材库挑图器：按类型/性别/收藏筛选，复用角色
 
     // Adopt in 'fill' mode: immediately adopts image, copies visualDescription, fills blank englishName/voice/prompt/voiceAudio, keeps existing description!
     const picked = api.filteredLibraryPickerItems()[0];
-    api.adoptLibraryPickerItem(picked, 'fill');
+    await api.adoptLibraryPickerItem(picked, 'fill');
 
     const updatedAsset = api.getProject().assets[0];
     const adoptedVer = updatedAsset.versions.find(v => v.id === updatedAsset.adopted);
@@ -271,7 +276,7 @@ test('可视化素材库挑图器：按类型/性别/收藏筛选，复用角色
     assert.ok(calls.some(c => c.path === '/api/asset-library/items/lib_char_1/use'), '应上报复用次数');
 
     // Adopt in 'overwrite' mode: overwrites description too
-    api.adoptLibraryPickerItem(picked, 'overwrite');
+    await api.adoptLibraryPickerItem(picked, 'overwrite');
     assert.equal(api.getProject().assets[0].description, '28岁建筑设计师，黑长直低马尾，深色西装外套');
 });
 
@@ -308,7 +313,7 @@ test('段落上传和素材库换图只固定本段，跨集共用卡与全局�
     assert.equal(api.getPickerState().tab,'character');
     const detail = api.el('libraryPickerDetail');
     assert.equal(detail.children.at(-1).textContent,'仅本段使用这张图');
-    detail.children.at(-1).listeners.click[0]();
+    await detail.children.at(-1).listeners.click[0]();
     const local = actor().versions[2];
     assert.equal(local.sourceKind,'library');
     assert.equal(selected().versions.actor,local.id);
@@ -323,7 +328,7 @@ test('段落上传和素材库换图只固定本段，跨集共用卡与全局�
 
     api.showAsset('actor');
     await api.pickImages();
-    api.adoptLibraryPickerItem(api.filteredLibraryPickerItems().find(i=>i.id==='lib_char_2'),'none');
+    await api.adoptLibraryPickerItem(api.filteredLibraryPickerItems().find(i=>i.id==='lib_char_2'),'none');
     assert.equal(actor().adopted,actor().versions[3].id);
     assert.ok(others().every(seg=>api.refs(seg)[0].version===actor().adopted));
     assert.equal(api.refs(selected())[0].version,local.id);

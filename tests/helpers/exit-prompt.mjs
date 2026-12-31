@@ -155,8 +155,17 @@ export function verifyPrompt({base,source,rows}) {
         if (bytes>10000) {
             let reason;
             assert.throws(()=>api.xb(doc,native,[],[],{submission:true}),err=>{reason=err.message;return /10,000/u.test(reason)});
-            assert.throws(()=>engine.core.compileSubmissionPrompt({...input,submission:true}),{message:reason});
-            assert.throws(()=>app.prepare(project,{...saved,prompt:edit.prompt}),{message:reason});
+            // F-10 adds byte accounting only. The unpictured rejection and its
+            // original message must still match xb exactly.
+            const overLimit = error=>{
+                assert.equal(error.message.slice(0,reason.length),reason);
+                const parts=/^。资产头 (\d+) B \/ 人物站位 (\d+) B \/ 分镜正文 (\d+) B \/ 尾与画风 (\d+) B$/u.exec(error.message.slice(reason.length));
+                assert.ok(parts,tag+' 分块字节明细');
+                assert.equal(parts.slice(1).reduce((n,s)=>n+Number(s),0),bytes);
+                return true;
+            };
+            assert.throws(()=>engine.core.compileSubmissionPrompt({...input,submission:true}),overLimit);
+            assert.throws(()=>app.prepare(project,{...saved,prompt:edit.prompt}),overLimit);
             restricted++;
         } else {
             compare(app.prepare(project,{...saved,prompt:edit.prompt}).prompt,submitted,tag+' 工作台提交检查');

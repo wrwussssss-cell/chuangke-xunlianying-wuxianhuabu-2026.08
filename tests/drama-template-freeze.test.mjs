@@ -7,6 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sandbox, assetRoutes, stages, capture } from './drama-system-capture.mjs';
 import { createHash } from 'node:crypto';
+import { verifyF10Appearance } from './helpers/f10-appearance.mjs';
+import { verifyF10Ib } from './helpers/f10-ib.mjs';
+import { verifyF10Bytes } from './helpers/f10-bytes.mjs';
 
 import { verifyAssets } from './helpers/exit-assets.mjs';
 import { verifyPlan } from './helpers/exit-plan.mjs';
@@ -549,4 +552,14 @@ test('6 / F-09 有图态识图边界、场景头与 3D 场景重写冻结', asyn
     assert.match(studio, /function cacheScenePhotoLayouts[\s\S]*version\.sourceKind === 'generated'/u, 'cacheScenePhotoLayouts 必须跳过 AI 生成场景');
     assert.match(studio, /function assetPromptNeedsRewrite[\s\S]*\['character','scene'\]\.includes\(asset\?\.kind\)/u, '切换路线时必须同步检查 character 和 scene 的 promptRule');
     t.diagnostic('F-09 有图态识图边界、场景头、80–180 字人物识图与 scene 重写 4/4 通过');
+});
+
+test('7 / F-10 · 换图原地同步、首稿识图边界与云端 10,000 B 出口', async t => {
+    const ib = await verifyF10Ib();
+    const sync = await verifyF10Appearance();
+    const sizes = verifyF10Bytes();
+    t.diagnostic('Ib/dB/NI ' + JSON.stringify({ ib, sync }));
+    for (const { index, source, style, local, cloud } of sizes) {
+        t.diagnostic('片段 ' + index + ' · ' + source + ' · ' + style + ' · ' + local + ' → ' + cloud + ' B');
+    }
 });

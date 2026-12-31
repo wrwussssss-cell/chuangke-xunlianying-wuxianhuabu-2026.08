@@ -393,7 +393,7 @@
         if (version && ignoresAutoAppearance(asset,version)) return '';
         if (version && ((ref.url && version.url && ref.url!==version.url) ||
             (version.visualDescriptionUrl && version.visualDescriptionUrl!==version.url))) return '';
-        const value = version?.visualDescription || version?.appearance?.description || ref.visualDescription;
+        const value = version?.appearance?.description || version?.visualDescription || ref.visualDescription;
         // A visual note is plain prose, never another picture, audio or dialogue binding.
         if (typeof value!=='string' || /<\s*\/?(?:Subject|Picture|Audio|Video|d)\s*\d*\s*>|\[Shot\s|【(?:禁止项|强制声明)】/iu.test(value)) return '';
         return value.replace(/\s+/gu,' ').trim().slice(0,600);
@@ -461,13 +461,30 @@
         return asset.archived ? null : selected;
     }
 
-    function studioAppearance(asset,segment,voiceOnly) {
+    // SV / s3. An edit identifies the unedited line, not its position in a
+    // previously rendered prompt. Only the model-supplied fragments are prose.
+    function validStudioAppearance(value) {
+        const safeText=(text,limit)=>typeof text==='string' && text.trim() && text.length<=limit &&
+            !/[<>\r\n\u0000-\u001f]/u.test(text) && !/\[Shot |【禁止项】|says:/iu.test(text);
+        return Boolean(value && safeText(value.description,1200) && Array.isArray(value.edits) &&
+            value.edits.every(edit=>edit && typeof edit.segmentId==='string' &&
+                typeof edit.line==='string' && !/[\r\n]/u.test(edit.line) &&
+                safeText(edit.from,100) && safeText(edit.to,100) && edit.line.includes(edit.from)));
+    }
+
+    function studioAppearanceRecord(asset,segment,voiceOnly) {
         const selected=studioVersion(asset,segment,voiceOnly);
-        if (!selected) return '';
-        if (ignoresAutoAppearance(asset,selected)) return '';
-        if (selected.visualDescriptionUrl && selected.visualDescriptionUrl!==selected.url) return '';
-        return selected.appearance?.description || selected.visualDescription ||
+        if (!selected || ignoresAutoAppearance(asset,selected) ||
+            (selected.visualDescriptionUrl && selected.visualDescriptionUrl!==selected.url)) return;
+        const description=selected.appearance?.description || selected.visualDescription ||
             (asset.kind==='scene' && (!selected.photoLayoutUrl || selected.photoLayoutUrl===selected.url) && selected.photoLayout) || '';
+        if (!description) return;
+        const edits=selected.appearance?.edits ?? selected.appearanceEdits ?? [];
+        return {description,edits:Array.isArray(edits)?edits:[]};
+    }
+
+    function studioAppearance(asset,segment,voiceOnly) {
+        return studioAppearanceRecord(asset,segment,voiceOnly)?.description || '';
     }
 
     function studioEnglishName(value) {
@@ -492,6 +509,88 @@
         return at>=0 && /^(?:抬手|抬头|推开|推门|站在|走进|走出|转身|伸手|点头|摇头|蹲下|睁开|捂住)/u.test(action.slice(at+name.length).trimStart());
     }
 
+    // mc includes actors introduced by the board, even without a segment pin.
+    function studioAppearanceAssetIds(project,segment) {
+        const ids=new Set(segment.assets ?? segment.assetIds ?? []);
+        const board=segment.storyboardData ?? segment.storyboard;
+        if (Array.isArray(board?.shots)) {
+            for (const a of project?.assets || []) {
+                if (a.kind==='character' && !a.archived && !ids.has(a.id) &&
+                    (board.characterIds?.includes(a.id) || board.shots.some(shot=>studioVisible(shot,a)))) ids.add(a.id);
+            }
+        }
+        return [...ids];
+    }
+
+    function segmentAppearance(asset,segment) {
+        if (asset.referenceMode==='text' && !segment.versions?.[asset.id] && !segment.pinnedImages?.[asset.id]) return;
+        const board=segment.storyboardData ?? segment.storyboard;
+        const offscreen=asset.kind==='character' && board?.voiceOnlyCharacterIds?.includes(asset.id) &&
+            !board.shots?.some(shot=>studioVisible(shot,asset));
+        return studioAppearanceRecord(asset,segment,offscreen);
+    }
+
+    // VQ / dB. Earlier assets win overlapping ranges. Apply from right to
+    // left so edits with different lengths all address the original line.
+    function studioAppearanceLines(project,segment) {
+        const ranges=new Map();
+        for (const id of studioAppearanceAssetIds(project,segment)) {
+            const asset=project.assets.find(a=>a.id===id && ['scene','character'].includes(a.kind));
+            if (!asset) continue;
+            const appearance=segmentAppearance(asset,segment);
+            if (!validStudioAppearance(appearance)) continue;
+            for (const {segmentId,line,from,to} of appearance.edits) {
+                if (segmentId!==segment.id) continue;
+                const edits=ranges.get(line) ?? [];
+                const start=line.indexOf(from), end=start+from.length;
+                if (start<0 || edits.some(edit=>start<edit.end && edit.start<end)) continue;
+                edits.push({start,end,text:to});
+                ranges.set(line,edits);
+            }
+        }
+        const result=new Map();
+        for (const [line,edits] of ranges) {
+            let text=line;
+            for (const edit of edits.sort((a,b)=>b.start-a.start))
+                text=text.slice(0,edit.start)+edit.text+text.slice(edit.end);
+            result.set(line,text);
+        }
+        return result;
+    }
+
+    // fI / NI. Only touch the new segment, including when it still shares
+    // the board with the previous project snapshot.
+    function syncStudioAppearancePrompt(beforeProject,beforeSeg,afterProject,afterSeg) {
+        const board=afterSeg.storyboardData;
+        if (afterSeg.promptFormat!=='high-drama-v1' || !board || !afterSeg.prompt) return false;
+        const changed=studioAppearanceAssetIds(afterProject,afterSeg).some(id=>{
+            const asset=afterProject.assets.find(a=>a.id===id);
+            const prior=beforeProject.assets.find(a=>a.id===id);
+            if (!asset || !prior || !['scene','character'].includes(asset.kind)) return false;
+            return JSON.stringify(segmentAppearance(prior,beforeSeg))!==JSON.stringify(segmentAppearance(asset,afterSeg));
+        });
+        if (!changed) return false;
+        const prefix='人物站位：', start=afterSeg.prompt.indexOf('\n\n'+prefix);
+        if (start<0) return false;
+        const before=studioAppearanceLines(beforeProject,beforeSeg);
+        const after=studioAppearanceLines(afterProject,afterSeg);
+        const changedLines=new Map();
+        for (const line of new Set([...before.keys(),...after.keys()]))
+            changedLines.set(before.get(line) ?? line,after.get(line) ?? line);
+        const replace=line=>changedLines.get(line) ?? line;
+        const body=afterSeg.prompt.slice(start).split('\n').map(line=>
+            line.startsWith(prefix)?prefix+replace(line.slice(prefix.length)):replace(line));
+        const next={...board,blocking:replace(board.blocking),shots:board.shots.map(shot=>{
+            const action=replace(shot.action);
+            return action===shot.action ? shot : {...shot,action};
+        })};
+        const entries=studioReferences(afterSeg,next,afterProject.assets);
+        const header=studioHeader(entries,{segment:afterSeg,project:afterProject});
+        afterSeg.storyboardData=next;
+        afterSeg.prompt=header+body.join('\n');
+        return true;
+    }
+
     function studioReferences(segment,board,assets) {
         const byId=new Map(assets.map(a=>[a.id,a]));
         const assetIds=segment.assets ?? segment.assetIds ?? [];
@@ -510,14 +609,17 @@
     }
 
     function studioHeader(entries,{segment,project,pictures=new Map(),voices=new Map(),describe=false,
-        messageSenders=new Set(),withSheet=false,legacyCast=false,originalVoiceOnly=false}={}) {
+        messageSenders=new Set(),withSheet=false,legacyCast=false,originalVoiceOnly=false,compactStage=0}={}) {
         const visual=[], remote=[];
         const byId=new Map((project?.assets || []).map(a=>[a.id,a]));
         for (const item of entries) {
             if (item.inlineText) continue;
             const {asset:a,subject:k,id}=item, pic=pictures.get(id), audio=voices.get(id);
             const offscreen=!legacyCast && (originalVoiceOnly ? segment.storyboardData?.voiceOnlyCharacterIds?.includes(id) : item.voiceOnlyInSegment);
-            const look=studioAppearance(a,segment,item.voiceOnlyInSegment);
+            // F-10 reuses the standard no-description rendering for uploaded
+            // pictures only. The caller never changes the version or the board.
+            const omit=pic && (a.kind==='scene' && compactStage>=1 || a.kind==='character' && compactStage>=2);
+            const look=omit?'':studioAppearance(a,segment,item.voiceOnlyInSegment);
             const image=pic?'<Picture '+pic+'>中的':'';
             if (a.kind!=='character') {
                 const desc=describe && a.description?.trim()?'，'+a.description.trim().replace(/\s+/gu,' '):'';
@@ -624,14 +726,28 @@
         }
     }
 
-    function submitStudioPrompt({editorPrompt,assets,refs,audioRefs,segment,project,style,submission,referenceLimit}) {
-        const board=segment.storyboardData;
-        const ids=new Set(segment.assets ?? segment.assetIds ?? []);
-        // pc also accepts a board actor absent from the original selection.
-        for (const card of project?.assets || []) {
-            if (card.kind==='character' && !card.archived && !ids.has(card.id) &&
-                (board.characterIds.includes(card.id) || board.shots.some(s=>studioVisible(s,card)))) ids.add(card.id);
+    // F-10. The editor and unlimited routes never enter the byte budget.
+    // Only rebuild asset headers. Shot text, dialogue and tail are immutable.
+    function fitSubmission(header,body,tail,compactHeader) {
+        // A UTF-16 code unit contributes at most three UTF-8 bytes.
+        if ((header.length+body.length+tail.length)*3<=10000) return header+body+tail;
+        const encode=new TextEncoder(), size=text=>encode.encode(text).length;
+        const rest=body+tail, restSize=size(rest);
+        for (let stage=0;stage<=2;stage++) {
+            if (stage) header=compactHeader(stage,header);
+            if (size(header)+restSize<=10000) return header+rest;
         }
+        const start=body.search(/^\[Shot [1-9]\d*\]$/mu);
+        const position=start<0?body:body.slice(0,start);
+        const shots=body.slice(position.length);
+        const bytes=size(header)+restSize;
+        throw new Error('视频提示词过长，合计 '+bytes+' 个 UTF-8 字节，上限为 10,000 字节（约 3,300 个常用汉字）。请精简分镜描述或引用的资产设定后重新生成'+
+            '。资产头 '+size(header)+' B / 人物站位 '+size(position)+' B / 分镜正文 '+size(shots)+' B / 尾与画风 '+size(tail)+' B');
+    }
+
+    function submitStudioPrompt({editorPrompt,assets,refs,audioRefs,segment,project,style,submission,referenceLimit,enforceByteLimit}) {
+        const board=segment.storyboardData;
+        const ids=new Set(studioAppearanceAssetIds(project,segment));
         const selected=new Map([...assets,...(project?.assets || [])].filter(a=>ids.has(a.id)).map(a=>[a.id,a]));
         if (refs.length>referenceLimit) throw new Error(referenceLimit===6?'出镜人物和已选参考图合计超过6张，请调整本段参考图。':
             '本段最多可提交 '+referenceLimit+' 张参考图。');
@@ -691,21 +807,18 @@
             return audio?'<Subject '+n+'>这句话的声音音色参考<Audio '+audio+'>。\n'+line:line;
         });
         body=body.replace(/^画外音\n(<Subject [1-9]\d*> \(S[1-9]\d*\)) says:\n(<d>\[Chinese\].+<\/d>)$/gmu,'$1 says in an off-screen voiceover: $2');
-        const header=studioHeader(entries,{segment,project,describe:true,pictures,voices,messageSenders});
+        const render=compactStage=>studioHeader(entries,{segment,project,describe:true,pictures,voices,messageSenders,compactStage});
+        const header=render(0);
         const styleBlock=/^(?:3d|3D\s*漫剧)$/iu.test(style)?STYLE_3D+'\n\n':'';
-        const result=header+body+'\n\n'+styleBlock+studioTail(segment,entries);
-        if (submission) {
-            const bytes = new TextEncoder().encode(result).length;
-            if (bytes>10000) throw new Error('视频提示词过长，合计 '+bytes+' 个 UTF-8 字节，上限为 10,000 字节（约 3,300 个常用汉字）。请精简分镜描述或引用的资产设定后重新生成');
-        }
-        return result;
+        const tail='\n\n'+styleBlock+studioTail(segment,entries);
+        return submission && enforceByteLimit ? fitSubmission(header,body,tail,render) : header+body+tail;
     }
 
     // The editor lists subjects in dramatic order (including voices without pictures).
     // A provider receives independently ordered uploads. Never infer one index from the other.
-    function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], segment, project, style = project?.style ?? project?.settings?.artStyle, submission=false, referenceLimit=6}) {
+    function compileSubmissionPrompt({editorPrompt, assets = [], refs = [], audioRefs = [], segment, project, style = project?.style ?? project?.settings?.artStyle, submission=false, referenceLimit=6, enforceByteLimit=true}) {
         if (segment?.promptFormat==='high-drama-v1' && segment.storyboardData) {
-            return submitStudioPrompt({editorPrompt,assets,refs,audioRefs,segment,project,style,submission,referenceLimit});
+            return submitStudioPrompt({editorPrompt,assets,refs,audioRefs,segment,project,style,submission,referenceLimit,enforceByteLimit});
         }
         if (refs.length > 8) throw new Error('本段最多可提交 8 张参考图。');
         const text = stripSubmissionStyle(editorPrompt);
@@ -729,6 +842,7 @@
         let body = text.slice(head.length);
         if (body.trimEnd().endsWith(legacyTail)) body = body.slice(0,body.lastIndexOf(legacyTail)) + videoPromptTail;
         const bound = new Set(), numbers = new Set(), audioSubjects = new Map();
+        const shortScenes = new Map(), shortCast = new Map();
         const header = head.replace(subjectLine, (line, number, description) => {
             const binding = subjectBinding(description,assets);
             if (!binding) return line;
@@ -751,12 +865,17 @@
                 const layout = picture && asset.kind === 'scene' && pictureAppearance(asset,refs[picture-1]);
                 const detail = layout ? '。以参考图所示布局为准：' + layout.replace(/。$/u,'') :
                     readableEvidence(asset,segment) || (!picture && asset.description?.trim() ? '，' + asset.description.trim().replace(/\s+/gu,' ').replace(/。$/u,'') : '');
-                return '<Subject ' + number + '>是' + image + asset.name + (asset.kind === 'scene' ? '场景' : '道具') + detail + '。';
+                const label = '<Subject ' + number + '>是' + image + asset.name + (asset.kind === 'scene' ? '场景' : '道具');
+                const full = label + detail + '。';
+                if (layout) shortScenes.set(full,label+'。');
+                return full;
             }
             const tag = '<Subject' + number + '>';
             const visible = picture && pictureAppearance(asset,refs[picture-1]).replace(/[。，；,;\s]+$/u,'');
-            const appearance = picture ? tag + (asset.englishName || suppliedName || asset.name) + '是' + image + '人物，' +
-                (visible || '保留其面部、发型、服装和关键配饰') + '。' : line;
+            const label = tag + (asset.englishName || suppliedName || asset.name) + '是' + image + '人物，';
+            const short = label + '保留其面部、发型、服装和关键配饰。';
+            const appearance = visible ? label+visible+'。' : picture ? short : line;
+            if (visible) shortCast.set(appearance,short);
             if (audio) audioSubjects.set(number, audio);
             if (!audio && !SYSTEM_SOURCE.test(asset.name)) return appearance;
             const ref = '<Audio ' + audio + '>';
@@ -784,13 +903,21 @@
             const beforeTail = body.search(/^【禁止项】/mu);
             body = beforeTail < 0 ? body + '\n\n' + STYLE_3D : body.slice(0, beforeTail) + STYLE_3D + '\n\n' + body.slice(beforeTail);
         }
-        return rendered + body;
+        if (!submission || !enforceByteLimit) return rendered + body;
+        // Legacy prompts use a different speaker layout. Substitute only the
+        // exact lines we rendered from a matching upload above.
+        const suffix = body.search(/^【(?:画风|禁止项)】/mu);
+        const split = suffix < 0 ? body.length : suffix;
+        return fitSubmission(rendered,body.slice(0,split),body.slice(split),(stage,current)=>{
+            const replacements = stage===1 ? shortScenes : shortCast;
+            return current.split('\n').map(line=>replacements.get(line) ?? line).join('\n');
+        });
     }
 
     engine.core = {
         videoProhibitions,videoDeclaration,legacyVideoProhibitions,legacyVideoDeclaration,videoPromptTail,
         stripSubmissionStyle,editorSubjectNumbers,studioEnglishName,studioReferences,studioHeader,studioVisible,studioTail,
-        pictureAppearance,
+        pictureAppearance,validStudioAppearance,studioAppearanceAssetIds,studioAppearanceLines,syncStudioAppearancePrompt,
         soundSource,
         findInlineSubject,
         compileSubmissionPrompt,
