@@ -741,10 +741,13 @@ function requireCleanEngine(part){
     if(!eng || (part && !eng[part])) throw new Error('短剧核心引擎未加载完成，请按 Ctrl+F5 强刷页面后重试。');
     return eng;
 }
+function missingSegmentSpeakers(segment){
+    if(!segment?.dialogue?.length || cleanEngine()?.bible?.studioSegmentLocked?.(segment)) return [];
+    const missing=cleanEngine()?.plan?.missingStudioSpeakers?.(segment,project.assets) || [];
+    return missing.filter(line=>!isDisembodiedVoiceAsset(null,line.speaker,segment));
+}
 function missingSegmentSpeaker(segment){
-    if(!segment?.dialogue?.length || cleanEngine()?.bible?.studioSegmentLocked?.(segment)) return;
-    const missing = cleanEngine()?.plan?.missingStudioSpeaker?.(segment,project.assets);
-    if(missing && !isDisembodiedVoiceAsset(null,missing.speaker,segment)) return missing;
+    return missingSegmentSpeakers(segment)[0];
 }
 function pendingAssetScan(segment){
     return segment.assetPlanPending && !cleanEngine()?.bible?.studioSegmentLocked?.(segment);
@@ -755,7 +758,7 @@ function missingRepairedScene(segment){
         !project.assets.some(a=>availableAsset(a) && a.kind==='scene' && segment.assets.includes(a.id));
 }
 function segmentAssetRecognitionNeeded(segment){
-    return pendingAssetScan(segment) || missingSegmentSpeaker(segment) || missingRepairedScene(segment);
+    return Boolean(pendingAssetScan(segment) || missingSegmentSpeaker(segment) || missingRepairedScene(segment));
 }
 function checkEpisodeAssetBindings(episode){
     const multipleLooks = [];
@@ -3892,12 +3895,13 @@ function addEpisodeAsset(){
     activeAsset = asset.id; assetKind = 'all'; $('newAssetDialog').close(); renderAssets();
     message('资产已关联到所选段落。');
 }
-async function extractEpisodeAssets(episode,{repairSegmentId,kinds,onProgress,canPause = false} = {}){
+async function extractEpisodeAssets(episode,{repairSegmentId,repairGaps,onProgress,canPause = false} = {}){
     onProgress?.(repairSegmentId || episode.segments[0]?.id || '',repairSegmentId ? '补齐本段缺少的资产' : '重新识别本集资产');
     const eng = requireCleanEngine('plan'), before = project;
     const isCancelled = ()=>Boolean(project.id !== before.id || planning?.cancelled || (canPause && pauseBatch));
     const request = repairSegmentId ? eng.bible.buildOrMergeProjectBible : eng.plan.reextractEpisodeAssets;
-    const res = await request({...studioAssetRouteOptions(),episode,project:before,repairSegmentId,kinds,
+    const kinds=repairGaps && [...new Set(repairGaps.map(gap=>gap.kind))];
+    const res = await request({...studioAssetRouteOptions(),episode,project:before,repairSegmentId,kinds,repairGaps,
         segments:episode.segments,llm,message,newAsset,isCancelled});
     if(isCancelled()) return;
     const live = project.episodes.find(ep=>ep.id === episode.id);
@@ -3937,20 +3941,28 @@ async function extractEpisodeAssets(episode,{repairSegmentId,kinds,onProgress,ca
     void syncProjectBibleWorkspace(project);
     if(res.droppedAssetIds?.length) message('重新识别完成，已归档 '+res.droppedAssetIds.length+' 项多余资产。');
 }
-function segmentRepairKinds(segment,episode){
+function segmentRepairGaps(segment,episode){
     const bible=cleanEngine()?.bible;
     if(!bible?.studioSegmentLocked || bible.studioSegmentLocked(segment) || !segment.source?.trim()) return [];
     const linked=project.assets.filter(a=>availableAsset(a) && segment.assets.includes(a.id));
-    const kinds=new Set();
+    const gaps=[];
+    // Recheck dialogue against the live cast, even if an old binding marked
+    // the speaker missing. Keep independent look and prop requests intact.
+    const speakers=new Set(segment.dialogue?.map(line=>line.speaker));
     for(const gap of segment.missingAssets || []){
-        if(['character','scene','prop'].includes(gap.kind) &&
-            !linked.some(a=>a.kind===gap.kind && (gap.kind==='scene' || a.name===gap.name))) kinds.add(gap.kind);
+        if(gap.kind==='character' && speakers.has(gap.name)) continue;
+        if(['character','prop'].includes(gap.kind) && !linked.some(a=>a.kind===gap.kind && a.name===gap.name)){
+            gaps.push({kind:gap.kind,name:gap.name});
+        }
     }
-    const missingSpeaker=missingSegmentSpeaker(segment);
-    if((episode.division || kinds.size || segment.visualPlan?.sceneMode==='missing' || missingSpeaker) &&
-        segment.visualPlan?.sceneMode!=='none' && !linked.some(a=>a.kind==='scene')) kinds.add('scene');
-    if(missingSpeaker) kinds.add('character');
-    return [...kinds];
+    const missing=new Set(missingSegmentSpeakers(segment).map(line=>line.speaker));
+    const scene=segment.missingAssets?.find(gap=>gap.kind==='scene');
+    if((episode.division || scene || gaps.length || segment.visualPlan?.sceneMode==='missing' || missing.size) &&
+        segment.visualPlan?.sceneMode!=='none' && !linked.some(a=>a.kind==='scene')){
+        gaps.push({kind:'scene',name:scene?.name ?? ''});
+    }
+    for(const name of missing) gaps.push({kind:'character',name});
+    return gaps;
 }
 async function repairEpisodeAssets(episode,{onProgress,canPause=false}={}){
     const owner=project.id, failures=[];
@@ -3959,18 +3971,18 @@ async function repairEpisodeAssets(episode,{onProgress,canPause=false}={}){
         const current=project.episodes.find(e=>e.id===episode.id);
         const item=current?.segments.find(s=>s.id===id);
         if(!item || item.assetRepairAttempted) continue;
-        const kinds=segmentRepairKinds(item,current);
-        if(!kinds.length) continue;
+        const repairGaps=segmentRepairGaps(item,current);
+        if(!repairGaps.length) continue;
         // Persist the mark before dispatch. Resume and parallel queues must
         // not send another request for this segment, even on a failed reply.
         updateEpisode(current,{segments:current.segments.map(s=>s===item ? {...s,assetRepairAttempted:true} : s)});
         const marked=project.episodes.find(e=>e.id===episode.id);
         try {
-            await extractEpisodeAssets(marked,{repairSegmentId:id,kinds,onProgress,canPause});
+            await extractEpisodeAssets(marked,{repairSegmentId:id,repairGaps,onProgress,canPause});
             if(project.id!==owner || (canPause && pauseBatch)) break;
             const latest=project.episodes.find(e=>e.id===episode.id);
             const repaired=latest.segments.find(s=>s.id===id);
-            if(segmentRepairKinds(repaired,latest).length) throw new Error('补识别后仍缺少本段参考资产，请核对本段绑定。');
+            if(segmentRepairGaps(repaired,latest).length) throw new Error('补识别后仍缺少本段参考资产，请核对本段绑定。');
         } catch(error){
             if(project.id!==owner || planning?.cancelled || (canPause && pauseBatch)) throw error;
             failures.push({item,error,step:'补齐「'+(item.title || id)+'」'});

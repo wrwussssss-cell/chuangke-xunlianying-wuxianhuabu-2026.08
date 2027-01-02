@@ -254,16 +254,23 @@
         return matchEntry(list || [], asset.name, asset.aliases || [], {kind:asset.kind, gender:asset.gender, row:asset, assetId:asset.id});
     }
 
-    // rht: nearest complete scripts first (next episode wins a tie), then chronological order.
+    function completedEpisodeScript(ep) {
+        if (ep.pendingPlan) return '';
+        if (ep.adaptedScript || ep.script) return ep.adaptedScript || ep.script;
+        // Older completed episodes can retain only the surviving segment text.
+        if (!ep.segments?.length || !(ep.confirmed || ep.partsDone > 0)) return '';
+        return ep.segments.filter(s=>!s.archived && !s.deletedAt && s.source?.trim())
+            .map(s=>s.source).join('\n');
+    }
+
     // Zwt ranks whole completed episodes by distance, then restores story
     // order. Stop at the first episode that would exceed the budget.
     function otherEpisodeContext(project, episode) {
         const episodes = project?.episodes || [];
         const here = episodes.findIndex(ep => ep === episode || (episode?.id && ep.id === episode.id));
         const candidates = episodes.map((ep, index) => ({
-            index, title: ep.title || '', pending: ep.pendingPlan,
-            script: ep.adaptedScript || ep.script || '',
-        })).filter(ep => ep.index !== here && !ep.pending && ep.script.trim())
+            index, title: ep.title || '', script: completedEpisodeScript(ep),
+        })).filter(ep => ep.index !== here && ep.script.trim())
             .sort((a,b) => Math.abs(a.index - here) - Math.abs(b.index - here) || b.index - a.index);
         let remaining = 30000;
         const kept = [];
@@ -423,7 +430,8 @@
             .map(s=>{
                 const assetIds=s.assets || s.assetIds || [];
                 return {id:s.id,sourceText:s.source || s.sourceText || '',assetIds,
-                    ...(repairSegmentId && {missingAssets:missingSceneAssets(s,assetIds,scenes)}),generating:generating(s)};
+                    ...(repairSegmentId && {missingAssets:options.repairGaps ?? missingSceneAssets(s,assetIds,scenes)}),
+                    generating:generating(s)};
             });
         const groupMessages = scene ? engine.script.performanceLines(source).filter(line=>line.startsWith('△群聊文字：')) : [];
         const missingSceneSegments = rows.filter(s=>!s.generating && !s.assetIds.some(id=>scenes.has(id))).map(s=>s.id);
@@ -758,7 +766,8 @@
         const style = project?.style || '真人写实';
         const options = { imageRoute:ctx.imageRoute || '', imageRoutes:ctx.imageRoutes,
             settings:ctx.settings && typeof ctx.settings==='object' ? ctx.settings : project?.settings,
-            kinds:ctx.kinds,rescan:ctx.rescan,repairSegmentId:ctx.repairSegmentId,missingCastOnly:ctx.missingCastOnly,custom:ctx.custom,
+            kinds:ctx.kinds,rescan:ctx.rescan,repairSegmentId:ctx.repairSegmentId,repairGaps:ctx.repairGaps,
+            missingCastOnly:ctx.missingCastOnly,custom:ctx.custom,
             comfySingleStage:ctx.comfySingleStage, genreMode:project?.genreMode };
         const skillDoc = await engine.skills.getAssetPlanningInstructions(style, options);
         const payload = extractionPayload(project,episode,source,segments,options);

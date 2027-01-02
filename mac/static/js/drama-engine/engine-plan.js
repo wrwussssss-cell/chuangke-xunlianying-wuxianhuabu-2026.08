@@ -501,16 +501,21 @@
 
     // Missing speakers use the same explicit IDs, look names and aliases as binding.
     function missingStudioSpeaker(segment,assets) {
+        return missingStudioSpeakers(segment,assets)[0];
+    }
+
+    function missingStudioSpeakers(segment,assets) {
         const lines = segment.dialogue || [];
-        if (!lines.length) return;
+        if (!lines.length) return [];
         const cast = assets.filter(a=>a.kind==='character' && activeVisualAsset(a));
         const selected = new Set(segment.assets);
-        return lines.find((line,i)=>{
+        return lines.filter((line,i)=>{
             if (!line.speaker || !line.text || onlySound(line) || line.mode==='inner' || line.mode==='message' ||
                 engine.script.isStudioSoundSource(line.speaker)) return false;
             if (segment.presence?.voiceSources?.some(v=>v.cue===i+1 && v.speaker===line.speaker && v.text===line.text)) return false;
             const hits = speakerLooks(cast,line);
-            return !hits.some(a=>selected.has(a.id)) && !assets.some(a=>!a.archived && !a.deletedAt &&
+            // An uncarded speaking extra is carried by requiredSoundLines.
+            return hits.length > 0 && !hits.some(a=>selected.has(a.id)) && !assets.some(a=>!a.archived && !a.deletedAt &&
                 a.entityType==='voice_only' && (line.characterId ? a.id===line.characterId : a.name===line.speaker));
         });
     }
@@ -1854,6 +1859,7 @@
         mergeExtractedAssets,
         normalizeDialogueList,
         missingStudioSpeaker,
+        missingStudioSpeakers,
         offscreenSpeakerIds,
         actionCharacterIds,
         bindSegmentAssets,
