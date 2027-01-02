@@ -226,7 +226,7 @@ test('体检改用文字后不再提示重复项，旧生图请求留待核对�
 function loadPlan(){
     const engine=runInNewContext(['engine-skills','engine-script','engine-plan','engine-bible']
         .map(name=>read('drama-engine/'+name+'.js')).join('\n')+'\nwindow.DramaEngine',{window:{}});
-    engine.skills.getPlanInstructions=async()=>'';
+    engine.skills.getPlanInstructions=engine.skills.getAssetPlanningInstructions=async()=>'';
     return engine;
 }
 
@@ -238,10 +238,10 @@ test('本集重新识别保留明确选文字的角色，仅清掉未使用的�
         {id:'old',name:'误拆物件',kind:'prop',versions:[]},
     ]};
     const result=await plan.reextractEpisodeAssets({project,episode,llm:async()=>({
-        assets:{characters:[],scenes:[],props:[]},drop:['guard','old'],questions:[],
-        bindings:[{segmentId:'s1',scene:null,scenes:[],characters:['门卫'],props:[]}],
+        assets:[],drop:['guard','old'],questions:[],
     })});
     assert.deepEqual([...result.droppedAssetIds],['old']);
+    assert.equal(result.assets.find(a=>a.id==='old').archived,true);
     assert.equal(result.assets.find(a=>a.id==='guard').referenceMode,'text');
     assert.deepEqual([...result.segments[0].assets],['guard']);
 });

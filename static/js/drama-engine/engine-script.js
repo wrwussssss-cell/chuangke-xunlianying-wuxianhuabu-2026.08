@@ -373,13 +373,15 @@
     // use the same scene format without line citations.
     const sceneField = value => typeof value === 'string' ? value.replace(/\s+/gu,' ').trim() : '';
     const soundSource = /^(?:系统|系统音|系统提示|系统提示音|系统播报|电子音|机械音|提示音|AI|人工智能|群聊发言\d+)$|广告|广播|喇叭|播报|电视|新闻|主持|主播|直播|电话|对讲|听筒|语音/iu;
-    // 3.0.9 xj / MU。只给提取阶段提供逐场核对线索，不按姓名筛掉模型返回的资产。
-    function recurringStudioCast(source) {
+    // 3.0.10 ij / tT. This only decides which speakers need a card in
+    // requiredCast. It never filters the model's asset list.
+    const collectiveSource = /(?:们|众人|群众|人群|围观者|全体|众声|齐声|旁白|环境音)$/u;
+    function recurringStudioCast(source, existingCharNames = []) {
         const names = new Set();
         const cast = new Set(), spoken = new Map(), actions = [];
         const finish = () => {
             for (const name of new Set([...cast,...spoken.keys()])) {
-                if (!name || soundSource.test(name) || name.endsWith('们')) continue;
+                if (!name || soundSource.test(name) || collectiveSource.test(name)) continue;
                 const lines = spoken.get(name) || 0;
                 const moves = actions.filter(text=>text.startsWith(name)).length;
                 if (lines>=3 || (lines>=2 && (cast.has(name) || moves>0)) ||
@@ -389,14 +391,16 @@
             spoken.clear();
             actions.length = 0;
         };
-        for (const row of parseScriptLines(source)) {
+        for (const text of performanceLines(source,existingCharNames,true)) {
+            const row = studioLine(text);
             if (row.kind==='heading') finish();
             else if (row.kind==='cast') {
-                for (const name of row.text.slice(3).split(/[、，,；;]/u)) cast.add(name.trim());
+                for (const name of row.content.split(/[、，,；;]/u)) cast.add(name.trim());
             } else if (row.speaker && row.spoken>0) {
-                if (row.mode==='message' && !soundSource.test(row.speaker)) names.add(row.speaker);
+                if (row.kind==='voiceover' && row.label.includes('消息画外音') &&
+                    !collectiveSource.test(row.speaker) && !soundSource.test(row.speaker)) names.add(row.speaker);
                 spoken.set(row.speaker,(spoken.get(row.speaker) || 0)+1);
-            } else if (row.kind==='action') actions.push(row.text.replace(/^[△▲]\s*/u,''));
+            } else if (row.kind==='action') actions.push(row.text.replace(/^△/u,'').trim());
         }
         finish();
         return [...names];
@@ -1219,6 +1223,7 @@
         collectKnownPlaces,
         collectCharacterNotes,
         recurringStudioCast,
+        isStudioSoundSource: name=>soundSource.test(name) || collectiveSource.test(name),
         buildCrossBatchContext,
         tightenEpisodeScript,
         adaptEpisodeScript,

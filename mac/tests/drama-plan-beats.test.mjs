@@ -6,7 +6,7 @@ import vm from 'node:vm';
 function load() {
     const sandbox = vm.createContext({window: {}});
     const read = path => readFileSync(new URL('../static/' + path, import.meta.url), 'utf8');
-    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-video-prompt']) {
+    for (const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-asset-prompt','engine-video-prompt']) {
         vm.runInContext(read('js/drama-engine/' + name + '.js'), sandbox, {filename:name});
     }
     const engine = sandbox.window.DramaEngine;
@@ -226,22 +226,26 @@ test('重切、旧版绑定、错误返回不继承旧在场记录，纯在场�
     assert.equal(segment.presence,stale);
 });
 
-test('重新识别在清理资产后重新核对在场 ID，不把清理项或未返回的旧状态带到下一段', async () => {
+test('rescan 清理 drop 所指的在场、离场和节拍引用，按原段保留其余有效记录', async () => {
     const engine = load();
     const episode = {id:'e',title:'告别',segments:['s1','s2'].map(id=>({
         id,source:'△门关上。',assets:['actor','hall','letter'],sceneId:'hall',
-        presence:{presentCharacterIds:['actor'],presentPropIds:['letter'],reason:'旧记录'},
+        presence:{presentCharacterIds:id==='s1'?[]:['actor'],departedCharacterIds:id==='s1'?['actor']:[],
+            presentPropIds:id==='s1'?['letter']:[],removedPropIds:id==='s1'?[]:['letter'],reason:'旧记录'},
+        plannedBeats:[{assetIds:['actor','letter']}],
     }))};
     let calls = 0;
     const result = await engine.plan.reextractEpisodeAssets({
         episode,project:{assets,episodes:[episode]},llm:async(system,user)=>{
             calls++;
-            assert.match(system,/presentPropIds/);
+            assert.match(system,/本次是重新识别人物、场景、物品/u);
+            assert.doesNotMatch(system,/presentPropIds|【本次任务模式/u);
+            assert.match(user,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/u);
             assert.ok(!user.includes('旧记录'));
-            return {drop:['letter'],bindings:[{
-                segmentId:'s1',scene:'车站',characters:['艾琳'],props:[],
-                presence:{presentCharacterIds:['actor'],departedCharacterIds:['actor'],presentPropIds:['letter']},
-            }]};
+            const payload = JSON.parse(user.slice(user.indexOf('{')));
+            assert.deepEqual(payload.segments.map(s=>s.id),['s1','s2']);
+            assert.ok(payload.segments.every(s=>!Object.hasOwn(s,'presence')));
+            return {assets:[],drop:['letter'],questions:[]};
         },
     });
     assert.equal(calls,1);
@@ -251,7 +255,11 @@ test('重新识别在清理资产后重新核对在场 ID，不把清理项或�
     assert.deepEqual(first.presence.presentCharacterIds,[]);
     assert.deepEqual(first.presence.departedCharacterIds,['actor']);
     assert.deepEqual(last.assets,['actor','hall']);
-    assert.ok(!Object.hasOwn(last,'presence'));
+    assert.deepEqual(last.presence.presentCharacterIds,['actor']);
+    assert.deepEqual(last.presence.removedPropIds,[]);
+    for(const segment of [first,last]) assert.deepEqual(segment.plannedBeats[0].assetIds,['actor']);
+    assert.equal(result.assets.find(a=>a.id==='letter').archived,true);
+    assert.deepEqual(episode.segments[1].presence.removedPropIds,['letter']);
     assert.equal(episode.segments[1].presence.reason,'旧记录');
 });
 

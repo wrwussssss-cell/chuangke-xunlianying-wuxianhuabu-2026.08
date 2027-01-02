@@ -48,6 +48,22 @@ export const assetRoutes = [
     ['3D 物品', 'prop', cartoon, {}, 12284, [shared, plan]],
 ];
 
+// Exercise the live entry points through both transports. Keep the original
+// no-segment first pass and cover the separate xj suffixes after division.
+const assetStyles = [
+    ['写实', live, {}], ['GPT 写实', live, gpt],
+    ['3D ', cartoon, {imageRoute:'rh-cn'}], ['GPT 3D ', cartoon, gpt],
+];
+const firstPass = (e,c) => {
+    c.episode.segments = [];
+    return e.bible.buildOrMergeProjectBible({...c,segments:[]});
+};
+const rescan = (e,c) => e.plan.reextractEpisodeAssets(c);
+function missingScene(c) {
+    c.segment.assets = ['c'];
+    c.segment.sceneId = '';
+    c.segment.missingAssets = [{kind:'scene',name:'客厅'}];
+}
 export const stages = [
     ['分集', (e, c) => c.episodeCuts(c.novelText, c.project.title)],
     ['改编', (e, c) => e.script.adaptEpisodeScript({ ...c, kind: '小说' })],
@@ -56,13 +72,20 @@ export const stages = [
     ['整理', (e, c) => e.script.adaptEpisodeScript({ ...c, kind: '剧本',
         outlineEntry: { originalSource: '客厅 白天\n林青走进客厅，关上窗户。\n林青（内心）：他走了。' } })],
     ['精修', (e, c) => e.script.tightenEpisodeScript({ ...c, script: c.scriptText.repeat(6) })],
-    ['写实提取', (e, c) => e.bible.buildOrMergeProjectBible(c)],
-    ['GPT 写实提取', (e, c) => e.bible.buildOrMergeProjectBible(c), live, gpt],
-    ['3D 提取', (e, c) => e.bible.buildOrMergeProjectBible(c), cartoon, {imageRoute:'rh-cn'}],
-    ['GPT 3D 提取', (e, c) => e.bible.buildOrMergeProjectBible(c), cartoon, gpt],
+    ...assetStyles.map(([name,style,options])=>[name+'提取',firstPass,style,options]),
+    ...assetStyles.map(([name,style,options])=>[name+'带段提取',(e,c)=>e.bible.buildOrMergeProjectBible(c),style,options]),
     ['正式拆段', (e, c) => e.plan.planEpisodeAndAssets(c)],
     ['绑定', (e, c) => e.plan.bindEpisodeSegmentsPass(c)],
-    ['重新识别', (e, c) => e.plan.reextractEpisodeAssets(c)],
+    ...assetStyles.map(([name,style,options])=>[(name==='写实'?'':name)+'重新识别',rescan,style,options]),
+    ['跨集缺场景重新识别', (e,c)=>{
+        missingScene(c);
+        c.project.episodes.push({id:'other',title:'第二集',script:'字'.repeat(30001)});
+        return rescan(e,c);
+    }],
+    ['场景单段补资', (e,c)=>{
+        missingScene(c);
+        return e.bible.buildOrMergeProjectBible({...c,kinds:['scene'],repairSegmentId:c.segment.id});
+    }],
     ['镜头规划', (e, c) => e.videoPrompt.createCameraBatch(c).plan(c)],
     ['视频编排', (e, c) => e.videoPrompt.composeSegmentVideoPrompt(c)],
     ...assetRoutes.map(([name, kind, style, options]) => [name, (e, c) =>

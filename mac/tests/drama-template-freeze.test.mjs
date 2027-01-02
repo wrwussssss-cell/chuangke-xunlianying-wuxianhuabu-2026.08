@@ -10,6 +10,8 @@ import { createHash } from 'node:crypto';
 import { verifyF10Appearance } from './helpers/f10-appearance.mjs';
 import { verifyF10Ib } from './helpers/f10-ib.mjs';
 import { verifyF10Bytes } from './helpers/f10-bytes.mjs';
+import { verifyF12Assets } from './helpers/f12-assets.mjs';
+import { verifyF12Workbench } from './helpers/f12-workbench.mjs';
 
 import { verifyAssets } from './helpers/exit-assets.mjs';
 import { verifyPlan } from './helpers/exit-plan.mjs';
@@ -168,6 +170,19 @@ const systems = {
     "GPT 写实提取": [11381, 'pivKgbpo8BdbVpb8RdZuDg2rr2Y/C3sD25j0eFH5d9c=', [...planningFiles, 'gpt-live-action-character-sheet/SKILL.md']],
     "3D 提取": [55571, 'iQWkiBDUddHUw0UHoaIcuXSOjxyo2KwyzQ++cQ0u8WQ=', [...planningFiles, 'studio-assets-3d/SKILL.md']],
     "GPT 3D 提取": [18432, '+57QaGq72chGgj1QfVqjvZ1/jniVDjk4dpWlnuopNzE=', [plan, ...manjuFiles, ...sceneFiles]],
+    // F-12. Independent 3.0.10 Gj (xj) projection, server SHA-256
+    // e6ec34c71b65182a3c419c40d005088ff98b0542047bab78576d4646bf126fe0.
+    // kRe (ube), Ywt and conditional suffixes + the frozen skill documents.
+    "写实带段提取": [16718, 'cxEi6/ZdlEnMdY9DfY8Ro/dK6M+9AwiIj8ZBtLFVXjQ=', [...planningFiles, 'studio-character-assets/SKILL.md']],
+    "GPT 写实带段提取": [11440, 'X9+lI8UXLaxoVEp+gzxSWM1HfKY6f2diDkL+9bIZNA8=', [...planningFiles, 'gpt-live-action-character-sheet/SKILL.md']],
+    "3D 带段提取": [55630, '1YsHlsPrATFBiDLVoh5HU3lMGqxpokbFTS2k8pcLdfY=', [...planningFiles, 'studio-assets-3d/SKILL.md']],
+    "GPT 3D 带段提取": [18491, '5wMV0vN3M/jTkr/XiqPJrwinMPt/j0/6DKLRI5OfmHc=', [plan, ...manjuFiles, ...sceneFiles]],
+    "重新识别": [17094, '/yWzEpxTYhBtxKlBC4qi1TiT7yH3CIBypWNVN24mXO4=', [...planningFiles, 'studio-character-assets/SKILL.md']],
+    "GPT 写实重新识别": [11816, 'jiMeTURHPbrD7RZrXOvGGZEz1HV2TS/ACmFidJBwwAw=', [...planningFiles, 'gpt-live-action-character-sheet/SKILL.md']],
+    "3D 重新识别": [56006, 'F7z+nSwooCMls2ZDqnHfXCSpXdaxqMIHXoykUFeil7s=', [...planningFiles, 'studio-assets-3d/SKILL.md']],
+    "GPT 3D 重新识别": [18867, 'DEh3Q+n8mcRaGTYvNmtJlwQJCvz12HhfM8zZ34wC4QM=', [plan, ...manjuFiles, ...sceneFiles]],
+    "跨集缺场景重新识别": [17323, 'S9wbKMzBCeE820MCe4LS1WyiO/8pRXVXSfqY+S6P6Ik=', [...planningFiles, 'studio-character-assets/SKILL.md']],
+    "场景单段补资": [13964, 'jih40bKDr3ibJWwg50pqGeCZz8QXE/ChyA/PsG3qzO4=', planningFiles],
     "正式拆段": [11494, 'l0RlnE/5z0Rzja2x5kg2zFnXUbu3+hZAhrCobBSzOf4=', planningFiles],
     "绑定": [1725, 'GQi9UKWiPENWTOoPRVxrzaJAJqxUSAVJ/kzsPgatbhU=', []],
     "视频编排": [23806, '40v3y/CTURAEan5Rx6ejiyod98rHoFJIpMvyXWteBIU=', videoFiles],
@@ -185,7 +200,7 @@ const systems = {
 };
 
 function verify(issues, name, text, loaded, [count, hash, docs]) {
-    if (text.length !== count || digest(text) !== hash) issues.push(name + ' 正文与 3.0.9 不同，字数 ' + text.length + '/' + count);
+    if (text.length !== count || digest(text) !== hash) issues.push(name + ' 正文与冻结原文不同，字数 ' + text.length + '/' + count);
     if (JSON.stringify(loaded) !== JSON.stringify(docs)) issues.push(name + ' 实际加载 ' + loaded.join('、') + '，应为 ' + docs.join('、'));
 }
 
@@ -246,6 +261,7 @@ const legacyName = /drama-[\w-]+-rules\.md/;
 
 test('3 / 3.0.9 实际首包、章节分配与旧规则隔离', async t => {
     const issues = [];
+    assert.deepEqual(stages.map(([name])=>name).sort(), Object.keys(systems).sort(), '所有首包都必须登记完整 system 哈希');
     requests.forEach((r, i) => {
         if (r.status === 'rejected') issues.push(stages[i][0] + ' 截获失败 ' + r.reason.message);
     });
@@ -265,11 +281,9 @@ test('3 / 3.0.9 实际首包、章节分配与旧规则隔离', async t => {
     const remaining = new Set(Object.keys(systems));
     for (const { name, system, user, loaded } of calls) {
         const both = system + '\n' + user;
-        if (Object.hasOwn(systems, name)) {
-            verify(issues, name, system, loaded, systems[name]);
-            remaining.delete(name);
-            t.diagnostic(name + ' system ' + system.length + '/' + systems[name][0] + ' 字');
-        }
+        verify(issues, name, system, loaded, systems[name]);
+        remaining.delete(name);
+        t.diagnostic(name + ' system ' + system.length + '/' + systems[name][0] + ' 字');
         // KI planning → cEt removes sections 3–4 from both stages. WEt for a single
         // prop receives KI directly. A header-only match must never pass.
         if (name === '写实物品' || name === '3D 物品') {
@@ -288,7 +302,6 @@ test('3 / 3.0.9 实际首包、章节分配与旧规则隔离', async t => {
     for (const name of remaining) issues.push(name + ' 未比对 system');
     // Also verify the independent system_prompt transport against the same bytes.
     for (const [name, invoke, style, options] of stages) {
-        if (!Object.hasOwn(systems, name)) continue;
         const call = await capture(name, invoke, style, options, true);
         verify(issues, name + ' 独立 system_prompt', call.system, call.loaded, systems[name]);
     }
@@ -297,7 +310,7 @@ test('3 / 3.0.9 实际首包、章节分配与旧规则隔离', async t => {
     report(t, issues);
 });
 
-// 3.0.9 xj、SCe 的输入及已冻结的原文契约。重新识别是 F-07 保留入口。
+// 3.0.9 xj、SCe 的输入及已冻结的原文契约。提取、重新识别和单段补资共用 assets 输入。
 const fields = ['inventory', 'assetLinks', 'evidence', 'sceneUse', 'movementEvidence', 'missingLook', 'voiceChoices'];
 const forbidden = new RegExp('\\b(?:' + fields.join('|') + ')\\b', 'g');
 const userKeys = {
@@ -305,10 +318,9 @@ const userKeys = {
     改编: 'title episode previousScript reference',
     整理: 'title episode places previousScript',
     精修: 'title episode previousScript',
-    提取: 'title videoRatio episode requiredCast characterNotes otherEpisodes existingAssets segments missingSceneSegments',
+    提取: 'title videoRatio episode requiredCast characterNotes groupMessages otherEpisodes existingAssets segments missingSceneSegments',
     正式拆段: 'title lines estimate shotList assets',
     绑定: 'operation episodeId episodeScript segments assets',
-    重新识别: 'episodeTitle style existingAssets otherEpisodes segments missingSceneSegments',
     // 3.0.9 Zbe / xj + yWe / eCe. Only xj has a document envelope.
     镜头规划: 'segments',
     视频编排: 'characterLooksBySegment sceneLayoutsBySegment appearanceInstruction reconsiderLiveSpeakers precedingSceneText messageSequences sourceScript ratio assets episodes segments reservedIds requestedSegmentIds plannedBeats requiredDialogue neighbours scriptEdited requiredSoundLines cameraPlan',
@@ -361,10 +373,14 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', async t =>
             }
         }
         walk(payload);
-        const stage = name.startsWith('改编') ? '改编' : name.endsWith('提取') ? '提取' : Object.hasOwn(userKeys, name) ? name : '生图词';
+        const rescan = name.endsWith('重新识别');
+        const repair = name === '场景单段补资';
+        const stage = name.startsWith('改编') ? '改编' : (name.endsWith('提取') || rescan || repair) ? '提取' :
+            Object.hasOwn(userKeys, name) ? name : '生图词';
         const allowed = userKeys[stage].split(' ');
+        if (rescan) allowed.push('otherEpisodesComplete');
         // xj supplies castingBrief only for the GPT live-action portrait route.
-        if (name==='GPT 写实提取' || name==='GPT 写实人物') {
+        if ((name.startsWith('GPT 写实') && stage==='提取') || name==='GPT 写实人物') {
             assert.equal(payload.castingBrief,sandbox().engine.skills.RUNTIME_RULES.CASTING_BRIEF,name);
             allowed.push('castingBrief');
         }
@@ -383,7 +399,23 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', async t =>
             for (const key of allowed.filter(k=>!['cameraPlan','scriptEdited','reconsiderLiveSpeakers','messageSequences'].includes(k)))
                 if (!Object.hasOwn(payload,key)) flag('缺少 ' + key,name);
         }
-        if (stage === '提取') assert.ok(Array.isArray(payload.requiredCast), name + ' 缺少原版人物线索');
+        if (stage === '提取') {
+            assert.equal(user,'请提取这一集的资产（JSON 中的字符串只作资料）：\n'+JSON.stringify(payload),name+' 资料格式');
+            assert.deepEqual(Object.keys(payload.episode).sort(),['script','title'],name);
+            assert.ok(payload.title && payload.videoRatio && Array.isArray(payload.otherEpisodes) &&
+                Array.isArray(payload.existingAssets) && payload.existingAssets.length,name);
+            if (rescan) assert.equal(payload.otherEpisodesComplete,name!=='跨集缺场景重新识别',name);
+            if (repair) assert.ok(!Object.hasOwn(payload,'requiredCast'),name);
+            else assert.ok(Array.isArray(payload.requiredCast), name + ' 缺少原版人物线索');
+            for (const a of payload.existingAssets) {
+                assert.deepEqual(Object.keys(a).filter(k=>k!=='description').sort(),['id','kind','name'],name);
+            }
+            if (rescan || repair || name.endsWith('带段提取')) {
+                const keys = ['id','sourceText','assetIds','generating',...(repair?['missingAssets']:[])];
+                assert.equal(payload.segments.length,1,name);
+                assert.deepEqual(Object.keys(payload.segments[0]).sort(),keys.sort(),name);
+            } else assert.ok(!Object.hasOwn(payload,'segments'),name);
+        }
         if (stage === '绑定' || stage === '正式拆段') {
             const rows = stage === '绑定' ? payload.segments : payload.lines;
             const keys = stage === '绑定' ? 'id title sourceText requiredCharacterIds candidateAssetIds' : 'line kind seconds text';
@@ -423,7 +455,9 @@ test('4 / 自造字段、未登记的契约键和旧硬编码名单', async t =>
             // 只查代码中的枚举及物件特判，不能误伤模板示例、画外声或通用屏幕文字保真。
             if (/(?:手机|钱包|棉被|燕麦片|银行卡)(?:\||['"]|\)\??\$?\/|\$?\/[giu]*\.test)/.test(line) && !/屏幕|听筒/.test(line))
                 flag('普通物件名单', where);
-            if (/(?:村民|群众|服务员|医生|保安|老板|总裁)(?:\||['"]|\)\??\$?\/|\$?\/[giu]*\.test)/.test(line) && !/\.dialogueText\.match\(/.test(line))
+            // 3.0.10 tT excludes collective voice labels only from requiredCast.
+            const collective = file==='engine-script.js' && line.trim()==='const collectiveSource = /(?:们|众人|群众|人群|围观者|全体|众声|齐声|旁白|环境音)$/u;';
+            if (!collective && /(?:村民|群众|服务员|医生|保安|老板|总裁)(?:\||['"]|\)\??\$?\/|\$?\/[giu]*\.test)/.test(line) && !/\.dialogueText\.match\(/.test(line))
                 flag('群众或职务名单', where);
             if (/matchAll\(|new RegExp\(|['"](?:名片|邮件|验收单)['"]|\/[^/]*(?:名片|邮件|验收单)[^/]*\/[giu]*\.test\(/.test(line)) {
                 // 3.0.9 hr / l7e parse message senders. Only the exact original alternatives are allowed.
@@ -594,4 +628,11 @@ test('8 / F-11 · 重编站位只交代空间、动作起点与临时状态', as
     assert.match(rule, /不要沿袭旧稿或上一段.*外观清单.*150–350 字/u);
     assert.match(rule, /上段末帧.*未写明走位或交接.*各镜的左右纵深和道具归属须与起始站位一致/u);
     t.diagnostic('前段与旧稿站位、选图外观均保留，精简约束随 reboard 实际请求发送。');
+});
+
+test('9 / F-12 · 多集续传上下文、rescan+drop、groupMessages 与 repairSegmentId 守卫', async t => {
+    const assets = await verifyF12Assets();
+    t.diagnostic('多集提资与原版对照 ' + JSON.stringify(assets));
+    await verifyF12Workbench();
+    t.diagnostic('工作台分集追加、分线路提资、单段补绑和跨集沿用标签通过');
 });

@@ -499,21 +499,19 @@
         });
     }
 
-    function resolveDialogue(segments, assets) {
-        const people = assets.filter(a=>a.kind==='character');
-        return segments.map(s => {
-            if (!s.dialogue?.length || visualBindingLocked(s)) return s;
-            const dialogue = s.dialogue.map((d,i) => {
-                if (d.characterId || s.presence?.voiceSources?.some(v=>v.cue===i+1 && v.speaker===d.speaker && v.text===d.text)) return d;
-                const candidates = speakerLooks(people,d);
-                if (d.mode==='inner' && candidates.length>1) return d;
-                const hits = candidates.filter(a=>s.assets?.includes(a.id));
-                if (hits.length !== 1) return d;
-                const actor = hits[0];
-                return actor.localNames?.includes(d.speaker) || candidates.length > 1
-                    ? {...d,characterId:actor.id} : d;
-            });
-            return {...s,dialogue};
+    // Missing speakers use the same explicit IDs, look names and aliases as binding.
+    function missingStudioSpeaker(segment,assets) {
+        const lines = segment.dialogue || [];
+        if (!lines.length) return;
+        const cast = assets.filter(a=>a.kind==='character' && activeVisualAsset(a));
+        const selected = new Set(segment.assets);
+        return lines.find((line,i)=>{
+            if (!line.speaker || !line.text || onlySound(line) || line.mode==='inner' || line.mode==='message' ||
+                engine.script.isStudioSoundSource(line.speaker)) return false;
+            if (segment.presence?.voiceSources?.some(v=>v.cue===i+1 && v.speaker===line.speaker && v.text===line.text)) return false;
+            const hits = speakerLooks(cast,line);
+            return !hits.some(a=>selected.has(a.id)) && !assets.some(a=>!a.archived && !a.deletedAt &&
+                a.entityType==='voice_only' && (line.characterId ? a.id===line.characterId : a.name===line.speaker));
         });
     }
 
@@ -1800,173 +1798,24 @@
         }
     }
 
-    const visualBindingLocked = s=>Boolean(s.task || s.requestKey || s.outputs?.length || s.adopted || s.archived || s.deletedAt ||
-        s.prompt || s.storyboardData || s.cameraReviewPending || Object.values(s.versions || {}).some(Boolean));
-
+    // A rescan uses the same assets operation as initial extraction. Validate
+    // historical off-screen voice pins locally, without asking for new ones.
     async function reextractEpisodeAssets(ctx) {
-        const { episode, project, settings = '', context = '', llm, message, newAsset } = ctx;
-        const locked = visualBindingLocked;
-        const segments = (episode?.segments || []).map(s=>locked(s) ? s : withoutPresence(s));
-        if (!segments.length) throw new Error('本集尚无段落，请先拆段。');
-
-        const promptDoc = await engine.skills.getPlanInstructions(project?.genreMode || 'drama');
-        message?.('正在依据 AIFISHER rescan+drop 规则重新识别与清理「' + (episode?.title || '本集') + '」资产…');
-
-        const charAdmission = engine.skills?.RUNTIME_RULES?.CHARACTER_ADMISSION || '';
-        const propAdmission = engine.skills?.RUNTIME_RULES?.PROP_ADMISSION || '';
-        const rescanDrop = engine.skills?.RUNTIME_RULES?.RESCAN_DROP_CONTRACT || '';
-        const source = episode.adaptedScript || episode.script || segments.map(s=>s.source).join('\n');
-
-        const extraction = engine.bible?.extractionPayload?.(project,episode,source,segments);
-        const system = promptDoc +
-            '\n\n【本次任务模式：重新识别本集资产、清理误建项并重新绑定（对齐 AIFISHER rescan+drop）】\n' +
-            (rescanDrop ? '- ' + rescanDrop + '\n' : '') +
-            (charAdmission ? '- ' + charAdmission + '\n' : '') +
-            (propAdmission ? '- ' + propAdmission + '\n' : '') +
-            '- 按动作实际落点和人物前后造型核对，不用段末代替整段。无主场景时 scene 填 null，缺图标 sceneMode 为 missing，确实不需图标 none。\n' +
-            '- 可附 presence 记录本段结束时同一现场仍在或已离开的人物、仍在或已移除的道具及简短依据。只用 existingAssets 中仍有效的对应类型 ID。画外提及不代表在场，在场不代表入镜，不据此增删挂图。换场时重新判断，无法判断可省略。\n' +
-            '- 请严格按输入的 segments 编号（不改动、不增删任何段落）返回 JSON：`{"assets":{"characters":[],"scenes":[],"props":[]},"drop":["应清理的已有误建资产id"],"bindings":[{"segmentId":"...","scene":"主场景名","scenes":["主场景名"],"characters":["角色名"],"props":["物品名"],"presence":{"presentCharacterIds":[],"departedCharacterIds":[],"presentPropIds":[],"removedPropIds":[],"reason":""}}],"questions":[]}`。只返回 JSON。' +
-            (settings ? '\n' + settings : '');
-        const payload = {
-            episodeTitle: episode.title,
-            style: project?.style || '真人写实',
-            ...(extraction?.missingSceneSegments && {missingSceneSegments:extraction.missingSceneSegments}),
-            existingAssets: extraction?.existingAssets ?? (project?.assets || []).filter(a=>!a.archived && !a.deletedAt)
-                .map(a=>({id:a.id,kind:a.kind,name:a.name,description:a.description || ''})),
-            otherEpisodes: extraction?.otherEpisodes ?? engine.bible?.otherEpisodeScripts?.(project,episode) ?? [],
-            segments: segments.map((s, i) => ({
-                index: i + 1,
-                segmentId: s.id,
-                title: s.title,
-                source: s.source,
-                dialogue: s.dialogue || [],
-            })),
-        };
-
-        const raw = await llm(system, JSON.stringify(payload), context || '', true);
-        const questions = Array.isArray(raw?.questions) ? raw.questions.filter(q=>typeof q==='string' && q.trim()) : [];
-        const standard = Array.isArray(raw?.assets) && engine.bible?.applyStudioAssets;
-        const input = raw?.assets || raw;
-        const groups = standard ? null : engine.bible?.extractionGroups?.(input,project,episode,source,questions) || input || {};
-        let mergedAssets = standard ? [...(project.assets || [])] : mergeExtractedAssets(project?.assets || [], groups, newAsset);
-
-        // Rescans replace end-of-scene presence, but do not reassign dialogue.
-        // A valid off-camera voice can be the only reference to this card.
-        const people = mergedAssets.filter(a=>activeVisualAsset(a) && a.kind==='character');
-        const savedVoices = seg=>seg.presence?.voiceSources?.length && Array.isArray(seg.dialogue)
-            ? checkedVoiceSources(innerVoiceChoices(people,seg,1),seg.presence.voiceSources,true) : [];
-        const voices = episode.segments.map(savedVoices);
-        const otherEpUsedIds = new Set(
-            (project?.episodes || [])
-                .filter(ep => ep.id !== episode.id)
-                .flatMap(ep => (ep.segments || []).flatMap(s => [...(s.assets || []),s.sceneId,
-                    ...savedVoices(s).map(v=>v.characterId)]))
-        );
-        const retained = new Set(segments.filter(locked).flatMap(s=>[...(s.assets || []),s.sceneId]));
-        for (const sources of voices) for (const v of sources) retained.add(v.characterId);
-        for (const a of mergedAssets) {
-            if (a.castLink?.sourceId) retained.add(a.castLink.sourceId);
-            if (a.referenceMode==='text' || a.imageTask || a.imageRequest || a.adopted || a.versions?.length || a.voiceAudio?.url ||
-                a.castLink || a.castDistinct?.length || a.episodeNames?.[episode.id]?.length) retained.add(a.id);
-        }
-        const dropSet = new Set((Array.isArray(raw?.drop) ? raw.drop : [])
-            .filter(id => !otherEpUsedIds.has(id) && !retained.has(id) &&
-                project.assets?.some(a=>a.id === id && !a.archived && !a.deletedAt)));
-        const droppedAssetIds = [];
-        if (dropSet.size) {
-            mergedAssets = mergedAssets.filter(a => {
-                if (dropSet.has(a.id)) {
-                    droppedAssetIds.push(a.id);
-                    return false;
-                }
-                return true;
-            });
-        }
-
-        if (standard) {
-            // F-07 protects locked shots and other episodes before the regular
-            // jEt/zEt asset projection. Do not run the legacy name rebinder.
-            const kept = episode.segments.map(seg=>locked(seg) ? seg : {
-                ...seg,assets:(seg.assets || []).filter(id=>!dropSet.has(id)),
-                sceneId:dropSet.has(seg.sceneId) ? '' : seg.sceneId,
-            });
-            const options={imageRoute:ctx.imageRoute,imageRoutes:project?.settings?.imageRoutes,custom:ctx.custom,
-                genreMode:project?.genreMode,comfySingleStage:ctx.comfySingleStage};
-            const result=engine.bible.applyStudioAssets({project:{...project,assets:mergedAssets},
-                episode:{...episode,segments:kept},raw,newAsset,scriptText:source,options});
-            for (const key of ['characters','scenes','props']) {
-                result.bible[key]=result.bible[key].filter(entry=>!dropSet.has(entry.assetId));
-            }
-            return {assets:result.assets,bible:result.bible,questions:result.warnings,droppedAssetIds,
-                segments:result.segments.map((seg,i)=>locked(kept[i]) ? kept[i] : seg)};
-        }
-
-        const byId = new Map((Array.isArray(raw?.bindings) ? raw.bindings : []).map(b => [b?.segmentId, b]));
-        const assetsById = new Map(mergedAssets.map(a => [a.id, a]));
-        const bindingAssets = forBinding(mergedAssets,episode.id);
-        const updatedSegments = segments.map((seg,index) => {
-            if (locked(seg)) return seg;
-            const binding = byId.get(seg.id);
-            const fallback = checkedSceneFallback({
-                assets:(seg.assets || []).filter(id=>!dropSet.has(id)),
-                sceneId:dropSet.has(seg.sceneId) ? '' : seg.sceneId,
-            },singleSceneCheck(seg.source),bindingAssets,assetsById);
-            const state = bindingPresence(binding?.presence, assetsById);
-            if (voices[index].length) state.presence={...state.presence,voiceSources:voices[index]};
-            if (!binding || !['scene','scenes','characters','props','assetIds'].some(key => Object.hasOwn(binding,key))) {
-                const prior=episode.segments[index].visualPlan;
-                return { ...seg, ...state, ...fallback, ...(prior && {visualPlan:prior}),assetPlanPending: false };
-            }
-            const headings = engine.script?.extractScriptHeadings ? engine.script.extractScriptHeadings(seg.source) : [];
-            const bound = bindSegmentAssets(binding, seg.dialogue || [], bindingAssets, seg.source, headings[0] || null);
-            const explicitNull=binding.scene===null;
-            // Rescans use names, not the second pass's primarySceneId. A
-            // character-only correction must not infer a new location from
-            // a partial heading or overwrite the segment's ordered cutaways.
-            const proposed=[binding.scene,...(Array.isArray(binding.scenes) ? binding.scenes : []),
-                ...(Array.isArray(binding.assetIds) ? binding.assetIds : [])];
-            const selected=proposed.some(label=>typeof label==='string' && findAssetByName(bindingAssets,'scene',label));
-            const keepScenes=!explicitNull && !selected && fallback.sceneId && assetsById.get(fallback.sceneId)?.kind==='scene';
-            if (keepScenes) {
-                const chosen=bound.assets.filter(id=>assetsById.get(id)?.kind!=='scene');
-                const saved=fallback.assets.filter(id=>assetsById.get(id)?.kind==='scene');
-                const wanted=new Set([...chosen,...saved]);
-                bound.sceneId=fallback.sceneId;
-                // Keep picture numbers stable when the same assets remain.
-                bound.assets=[...fallback.assets.filter(id=>wanted.delete(id)),...wanted];
-            }
-            const sceneId = explicitNull ? '' : bound.sceneId || fallback.sceneId;
-            const noProps = [binding.props,binding.assetIds].some(values=>Array.isArray(values) && !values.length);
-            const assets = (bound.assets.length ? bound.assets : fallback.assets)
-                .filter(id=>!explicitNull || assetsById.get(id)?.kind!=='scene')
-                .filter(id=>bound.assets.length || !noProps || assetsById.get(id)?.kind!=='prop');
-            if (sceneId && !assets.includes(sceneId)) assets.push(sceneId);
-            const notes=bindingNotes(raw,binding,index);
-            const sceneMode=explicitNull ? binding.sceneMode==='none' ? 'none' : 'missing' : '';
-            if (sceneMode==='missing') notes.push('第 '+(index+1)+' 段「'+(seg.title || seg.id)+'」'+sceneGapNotice);
-            for (const note of notes) if (!questions.includes(note)) questions.push(note);
-            return {
-                ...seg,
-                ...state,
-                ...((sceneMode || notes.length) && {visualPlan:{sceneMode,questions:notes}}),
-                sceneId,
-                assets,
-                assetPlanPending: false,
-            };
+        const {episode,project} = ctx;
+        if (!episode?.segments?.length) throw new Error('本集尚无段落，请先拆段。');
+        const people = (project.assets || []).filter(a=>a.kind==='character' && activeVisualAsset(a));
+        const segments = episode.segments.map(seg=>{
+            if (engine.bible.studioSegmentLocked(seg) || !seg.presence?.voiceSources?.length) return seg;
+            const {voiceSources,...presence} = seg.presence;
+            const valid = checkedVoiceSources(innerVoiceChoices(people,seg,1),voiceSources,true);
+            if (valid.length) presence.voiceSources = valid;
+            return {...seg,presence:Object.keys(presence).length ? presence : undefined};
         });
-
-        let bible = engine.bible?.mergeBibleIncremental?.(project.bible,groups,episode.title);
-        if (bible) {
-            for (const [key,kind] of [['characters','character'],['scenes','scene'],['props','prop']]) {
-                bible[key] = bible[key].filter(entry=>{
-                    const previous = findMergeTarget((project.assets || []).filter(a=>a.kind===kind),entry.name,entry.aliases,
-                        {kind,gender:entry.gender,row:entry});
-                    return !previous || !dropSet.has(previous.id);
-                });
-            }
-            bible = engine.bible.recordAssetQuestions(bible,episode,mergedAssets,questions);
-        }
-        return { assets: mergedAssets, segments: resolveDialogue(updatedSegments,forBinding(mergedAssets,episode.id)), droppedAssetIds, bible, questions };
+        const scriptText = episode.adaptedScript || episode.script || segments.map(s=>s.source || s.sourceText).join('\n');
+        const result = await engine.bible.buildOrMergeProjectBible({
+            ...ctx,episode:{...episode,segments},segments,scriptText,rescan:true,
+        });
+        return {...result,questions:result.warnings};
     }
 
     engine.plan = {
@@ -2004,6 +1853,7 @@
         validateLineRanges,
         mergeExtractedAssets,
         normalizeDialogueList,
+        missingStudioSpeaker,
         offscreenSpeakerIds,
         actionCharacterIds,
         bindSegmentAssets,

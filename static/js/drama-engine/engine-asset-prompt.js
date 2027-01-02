@@ -110,10 +110,13 @@
         // unrelated local metadata or recover the text from a prior image.
         const literalText = kind==='prop' && ctx.custom!==false && asset.storyEvidence?.text?.length
             ? engine.bible?.propDetails?.({},asset) : null;
-        const episodes = (project?.episodes?.length ? project.episodes : episode ? [episode] : []).map(ep => ({
-            title:ep.title || '', script:ep.adaptedScript || ep.script || ep.originalSource ||
-                (literalText ? (ep.segments || []).filter(s=>!s.archived && !s.deletedAt).map(s=>s.source).join('\n') : '')
-        }));
+        const episodes = (project?.episodes?.length ? project.episodes : episode ? [episode] : []).map(ep => {
+            // xj keeps an episode slot even while its script is still pending.
+            const script = ep.pendingPlan ? '' : ep.adaptedScript || ep.script || '';
+            const proof = !ep.pendingPlan && !script && literalText
+                ? (ep.segments || []).filter(s=>!s.archived && !s.deletedAt).map(s=>s.source).join('\n') : '';
+            return {title:ep.title || '', script:script || proof};
+        });
         const payload = {
             title:project?.title || '',
             castingBrief:portrait ? engine.skills.RUNTIME_RULES.CASTING_BRIEF : undefined,

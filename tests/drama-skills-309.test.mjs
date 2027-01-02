@@ -895,18 +895,14 @@ test('3.0.9 辅助读取器与既有精修、上下文、绑定、重识别和�
         },
         newAsset: s => ({ id: 'new_' + s.name, versions: [], ...s }),
         llm: async () => ({
-            assets: {
-                characters: [{ name: '颜枫', description: '深色夹克' }],
-                scenes: [{ name: '老面馆（夜）', description: '老面馆' }],
-                props: [],
-            },
+            assets: [],
             drop: ['a_junk', 'a_other'],
-            bindings: [{ segmentId: 's1', scene: '老面馆（夜）', scenes: ['老面馆（夜）'], characters: ['颜枫'], props: [] }],
         }),
     });
     assert.deepEqual(Array.from(dropRes.droppedAssetIds), ['a_junk'], 'Only unused 误拆道具 may be dropped; 跨集角色 used in e2 must be protected');
-    assert.equal(dropRes.assets.some(a => a.id === 'a_junk'), false);
-    assert.equal(dropRes.assets.some(a => a.id === 'a_other'), true);
+    assert.equal(dropRes.assets.find(a => a.id === 'a_junk').archived, true);
+    assert.ok(!dropRes.segments[0].assets.includes('a_junk'));
+    assert.ok(dropRes.assets.some(a => a.id === 'a_other' && !a.archived));
 
     // 7) A3 precedingSceneText + A4 scenePhotoLayouts + cameraPlan + A5 reviseDramaTarget
     const epLong = {

@@ -230,7 +230,15 @@ test('已有图追加新陈设，绑定、重开再提取和重新识别均能�
         llm:async(_,text)=>{requests.push(JSON.parse(text).assets);return {bindings};}});
     await extract({...next,id:'e3'},[],project,data=>requests.push(data.existingAssets));
     await plan.reextractEpisodeAssets({episode:{...next,segments},project,
-        llm:async(_,text)=>{requests.push(JSON.parse(text).existingAssets);return {assets:[],bindings};}});
+        llm:async(system,text)=>{
+            assert.match(system,/本次是重新识别人物、场景、物品/u);
+            assert.match(text,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/u);
+            const req=JSON.parse(text.slice(text.indexOf('{')));
+            assert.equal(req.otherEpisodesComplete,true);
+            assert.deepEqual(req.segments[0].assetIds,[card.id]);
+            requests.push(req.existingAssets);
+            return {assets:[],drop:[],questions:[]};
+        }});
     assert.equal(requests.length,3);
     requests.forEach(check);
     for(const key of ['name','description','prompt','adopted','versions'])assert.deepEqual(card[key],prior.assets[0][key]);

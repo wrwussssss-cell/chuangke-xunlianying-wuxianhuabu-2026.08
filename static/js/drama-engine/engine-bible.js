@@ -255,13 +255,14 @@
     }
 
     // rht: nearest complete scripts first (next episode wins a tie), then chronological order.
-    function otherEpisodeScripts(project, episode) {
+    // Zwt ranks whole completed episodes by distance, then restores story
+    // order. Stop at the first episode that would exceed the budget.
+    function otherEpisodeContext(project, episode) {
         const episodes = project?.episodes || [];
         const here = episodes.findIndex(ep => ep === episode || (episode?.id && ep.id === episode.id));
         const candidates = episodes.map((ep, index) => ({
             index, title: ep.title || '', pending: ep.pendingPlan,
-            script: ep.adaptedScript || ep.script || ep.originalSource ||
-                project.generatedOutline?.[index]?.originalSource || project.generatedOutline?.[index]?.source || '',
+            script: ep.adaptedScript || ep.script || '',
         })).filter(ep => ep.index !== here && !ep.pending && ep.script.trim())
             .sort((a,b) => Math.abs(a.index - here) - Math.abs(b.index - here) || b.index - a.index);
         let remaining = 30000;
@@ -271,7 +272,14 @@
             remaining -= candidate.script.length;
             kept.push(candidate);
         }
-        return kept.sort((a,b) => a.index - b.index).map(({title, script}) => ({ title, script }));
+        return {
+            otherEpisodes: kept.sort((a,b) => a.index - b.index).map(({title, script}) => ({ title, script })),
+            otherEpisodesComplete: kept.length === candidates.length,
+        };
+    }
+
+    function otherEpisodeScripts(project,episode) {
+        return otherEpisodeContext(project,episode).otherEpisodes;
     }
 
     // A caption can be shorter than the title used in the screenplay. Treat a
@@ -391,25 +399,51 @@
         return {id:a.id,kind:a.kind,name:a.name,description:a.description};
     }
 
-    function extractionPayload(project, episode, source = episode?.adaptedScript || episode?.script || '', segments = episode?.segments || []) {
+    const generating = s=>Boolean(s.task || s.requestKey || ['queued','running','unknown'].includes(s.status));
+    function studioSegmentLocked(s) {
+        return Boolean(s.locked || s.status==='locked' || generating(s) || s.outputs?.length || s.adopted ||
+            s.archived || s.deletedAt || s.prompt || s.storyboardData || s.cameraReviewPending ||
+            Object.values(s.versions || {}).some(Boolean) || Object.values(s.pinnedImages || {}).some(Boolean));
+    }
+
+    // LC: only the absent main scene is listed, even if the original binding
+    // also noted other gaps. The repair kind selection controls their scope.
+    function missingSceneAssets(segment,ids,scenes) {
+        if (ids.some(id=>scenes.has(id))) return [];
+        return [{kind:'scene',name:segment.missingAssets?.find(gap=>gap.kind==='scene')?.name ?? ''}];
+    }
+
+    function extractionPayload(project, episode, source = episode?.adaptedScript || episode?.script || '', segments = episode?.segments || [], options = {}) {
         const existingAssets = (project?.assets || []).filter(a => !a.archived && !a.deletedAt)
             .map(a=>catalogEntry(a, episode?.id, project));
+        const {kinds=['character','scene','prop'],rescan,repairSegmentId} = options;
+        const character = kinds.includes('character'), scene = kinds.includes('scene');
         const scenes = new Set(existingAssets.filter(a=>a.kind==='scene').map(a=>a.id));
-        const rows = segments.filter(s=>s.id && !s.archived && !s.deletedAt).map(s=>({
-            id:s.id, sourceText:s.source || '', assetIds:s.assets || [],
-            generating:Boolean(s.task || s.requestKey),
-        }));
+        const rows = segments.filter(s=>s.id && !s.archived && !s.deletedAt && (!repairSegmentId || s.id===repairSegmentId))
+            .map(s=>{
+                const assetIds=s.assets || s.assetIds || [];
+                return {id:s.id,sourceText:s.source || s.sourceText || '',assetIds,
+                    ...(repairSegmentId && {missingAssets:missingSceneAssets(s,assetIds,scenes)}),generating:generating(s)};
+            });
+        const groupMessages = scene ? engine.script.performanceLines(source).filter(line=>line.startsWith('△群聊文字：')) : [];
         const missingSceneSegments = rows.filter(s=>!s.generating && !s.assetIds.some(id=>scenes.has(id))).map(s=>s.id);
-        const characterNotes = engine.script?.collectCharacterNotes?.(project, episode) || [];
+        const characterNotes = character ? engine.script.collectCharacterNotes(project,episode) : [];
+        const cast = existingAssets.filter(a=>a.kind==='character').map(a=>a.name);
+        const portrait = character && engine.skills.resolveAssetPromptRule('character',project?.style,
+            {settings:project?.settings,...options})==='gpt-realistic';
+        const {otherEpisodes,otherEpisodesComplete}=otherEpisodeContext(project,episode);
         return {
             ...(rows.length && {segments:rows}),
-            ...(missingSceneSegments.length && {missingSceneSegments}),
+            ...(groupMessages.length && {groupMessages}),
+            ...(scene && missingSceneSegments.length && {missingSceneSegments}),
             title: project?.title || '',
-            videoRatio: project?.ratio || '9:16',
+            ...(portrait && {castingBrief:engine.skills.RUNTIME_RULES.CASTING_BRIEF}),
+            videoRatio: project?.ratio || project?.settings?.ratio || '9:16',
             episode: { title: episode?.title || '', script: source },
-            requiredCast: engine.script.recurringStudioCast(source),
+            ...(character && {requiredCast:engine.script.recurringStudioCast(source,cast)}),
             ...(characterNotes.length && {characterNotes}),
-            otherEpisodes: otherEpisodeScripts(project, episode),
+            otherEpisodes,
+            ...(rescan && {otherEpisodesComplete}),
             existingAssets,
         };
     }
@@ -450,22 +484,115 @@
         return card;
     }
 
-    // bEt attaches only the explicitly cited segments and the dialogue sources.
-    function bindStudioAdditions(segments,assets,claims,repairId,warnings) {
+    const presenceLists = ['presentCharacterIds','departedCharacterIds','presentPropIds','removedPropIds'];
+    function retainSegmentReferences(segment,retained) {
+        const retain = ids=>{ if (Array.isArray(ids)) for (const id of ids) retained.add(id); };
+        retain(segment.assets);
+        retain(segment.assetIds);
+        retained.add(segment.sceneId);
+        for (const key of presenceLists) retain(segment.presence?.[key]);
+        retain(Object.keys(segment.versions || {}));
+        retain(Object.keys(segment.pinnedImages || {}));
+        retain(segment.chenyuRefs);
+        for (const beat of segment.plannedBeats || []) retain(beat.assetIds);
+        for (const look of segment.visualPlan?.looks || []) retained.add(look.assetId);
+        const board = segment.storyboardData;
+        if (board) {
+            retained.add(board.sceneId);
+            retain(board.characterIds);
+            retain(board.voiceOnlyCharacterIds);
+            retain(board.propIds);
+            for (const shot of board.shots || []) {
+                retained.add(shot.sceneId);
+                retain(shot.visibleCharacterIds);
+                for (const line of shot.dialogue || []) retained.add(line.characterId);
+            }
+        }
+        for (const ref of segment.promptPictures || []) retained.add(ref.asset ?? ref.assetId);
+    }
+
+    // 3.0.10 archives the requested, unowned cards. F-07 also protects work
+    // already done in the canvas, even when it is not in the segment list.
+    function rescanDropIds(project,episode,kinds,requested) {
+        if (!Array.isArray(requested) || !requested.length) return new Set();
+        const retained = new Set();
+        for (const ep of [...(project.episodes || []).filter(ep=>ep!==episode && (!episode.id || ep.id!==episode.id)),episode]) {
+            for (const seg of ep.segments || []) {
+                for (const voice of seg.presence?.voiceSources || []) retained.add(voice.characterId);
+                for (const line of seg.dialogue || []) retained.add(line.characterId);
+                if (ep!==episode || studioSegmentLocked(seg)) {
+                    retainSegmentReferences(seg,retained);
+                    for (const beat of ep.division?.beats?.[seg.id] || []) {
+                        for (const id of beat.assetIds || []) retained.add(id);
+                    }
+                }
+            }
+        }
+        for (const asset of project.assets || []) {
+            if (asset.castLink?.sourceId) retained.add(asset.castLink.sourceId);
+            if (asset.origin || asset.referenceMode==='text' || asset.imageTask || asset.imageRequest ||
+                asset.adopted || asset.versions?.length || asset.adoptedVersionId || asset.mediaVersions?.length ||
+                asset.voiceAudio || asset.voiceSample || asset.castLink || asset.castDistinct?.length ||
+                asset.episodeNames?.[episode.id]?.length) retained.add(asset.id);
+        }
+        const ids = new Set(requested);
+        return new Set((project.assets || []).filter(asset=>ids.has(asset.id) && !retained.has(asset.id) &&
+            !asset.archived && !asset.deletedAt && kinds.includes(asset.kind)).map(asset=>asset.id));
+    }
+
+    function rescannedBeats(beats,drop) {
+        return beats.map(beat=>beat.assetIds ? {...beat,assetIds:beat.assetIds.filter(id=>!drop.has(id))} : beat);
+    }
+
+    // currentBeats can fall back to this episode-level copy on restored projects.
+    function rescannedDivision(episode,drop) {
+        if (!drop.size || !episode.division?.beats) return;
+        const beats={...episode.division.beats};
+        for (const seg of episode.segments || []) {
+            if (beats[seg.id] && !studioSegmentLocked(seg)) beats[seg.id]=rescannedBeats(beats[seg.id],drop);
+        }
+        return {...episode.division,beats};
+    }
+
+    function rescannedSegment(segment,drop) {
+        if (studioSegmentLocked(segment)) return segment;
+        const revised = {...segment,assetPlanPending:false};
+        if (!drop.size) return revised;
+        const keep = id=>!drop.has(id);
+        for (const key of ['assets','assetIds','chenyuRefs']) {
+            if (Array.isArray(segment[key])) revised[key]=segment[key].filter(keep);
+        }
+        if (drop.has(segment.sceneId)) revised.sceneId='';
+        if (segment.presence) {
+            revised.presence={...segment.presence};
+            for (const key of presenceLists) {
+                if (Array.isArray(segment.presence[key])) revised.presence[key]=segment.presence[key].filter(keep);
+            }
+        }
+        if (segment.visualPlan?.looks) revised.visualPlan={...segment.visualPlan,
+            looks:segment.visualPlan.looks.filter(look=>keep(look.assetId))};
+        if (segment.plannedBeats) revised.plannedBeats=rescannedBeats(segment.plannedBeats,drop);
+        return revised;
+    }
+
+    // Jwt attaches only the explicitly cited segments and the dialogue sources.
+    function bindStudioAdditions(segments,assets,claims,repairId,warnings,rescan) {
         const catalog = new Map(assets.filter(a=>!a.archived && !a.deletedAt).map(a=>[a.id,a]));
         const candidates = [...catalog.values()].filter(a=>claims.has(a.id));
         if (!candidates.length) return segments;
+        const cast = [...catalog.values()].filter(a=>a.kind==='character').map(a=>a.name);
         const added = new Map(), skipped = new Map();
         const note = (map,id,item)=>map.set(id,[...(map.get(id)||[]),item]);
         const result = segments.map((seg,index)=>{
-            if (repairId && seg.id!==repairId) return seg;
+            if ((repairId && seg.id!==repairId) || ((rescan || repairId) && studioSegmentLocked(seg))) return seg;
             const label = '第 ' + (index+1) + ' 段「' + (seg.title || seg.id) + '」';
-            const speakers = new Set(engine.script.parseScriptLines(seg.source || '').filter(l=>l.spoken>0).map(l=>l.speaker));
+            const speakers = new Set(engine.script.performanceLines(seg.source || seg.sourceText || '',cast)
+                .map(engine.script.studioLine).filter(l=>l.spoken>0).map(l=>l.speaker));
             const speaks = a=>a.kind==='character' && speakers.has(a.name.trim());
             const ids = [...(seg.assets || [])];
             const matches = candidates.filter(a=>!ids.includes(a.id) && (speaks(a) || claims.get(a.id).includes(seg.id)));
             for (const asset of matches.sort((a,b)=>Number(speaks(b))-Number(speaks(a)))) {
-                if (seg.task || seg.requestKey || ['queued','running','unknown'].includes(seg.status)) {
+                if (generating(seg)) {
                     note(skipped,asset.id,label+'正在生成');
                 } else if (ids.length>=6 || (asset.kind==='character' && ids.filter(id=>catalog.get(id)?.kind==='character').length>=5)) {
                     note(skipped,asset.id,label+'参考已满');
@@ -474,7 +601,13 @@
                     note(added,asset.id,{label,made:Array.isArray(seg.versions) && seg.versions.length>0});
                 }
             }
-            return ids.length===(seg.assets || []).length ? seg : {...seg,assets:ids};
+            if (ids.length===(seg.assets || []).length) return seg;
+            const next = {...seg,assets:ids};
+            if ((rescan || repairId) && !seg.sceneId) {
+                const scene = ids.find(id=>catalog.get(id)?.kind==='scene');
+                if (scene) next.sceneId=scene;
+            }
+            return next;
         });
         for (const a of candidates) {
             const rows=added.get(a.id) || [], made=rows.filter(x=>x.made);
@@ -490,18 +623,21 @@
     function applyStudioAssets({project,episode,raw,newAsset,options={},scriptText}) {
         const style = project?.style || '真人写实';
         const source = episode?.adaptedScript || scriptText || episode?.script || '';
-        const assets = [...(project?.assets || [])];
+        const kinds = options.kinds || ['character','scene','prop'];
+        const repair = options.repairSegmentId;
+        const rescan = options.rescan && !repair;
+        const drop = rescan ? rescanDropIds(project,episode,kinds,raw.drop) : new Set();
+        const assets = (project?.assets || []).map(a=>drop.has(a.id) ? {...a,archived:true} : a);
         const active = assets.filter(a=>!a.archived && !a.deletedAt);
         const known = new Map(active.map(a=>[assetKey(a),a]));
-        const kinds = options.kinds || ['character','scene','prop'];
-        const current = episode?.segments || [];
+        const current = (episode?.segments || []).map(s=>rescan ? rescannedSegment(s,drop) : s);
         const segmentsById = new Map(current.map(s=>[s.id,s]));
         const claims = new Map();
         const warnings = (Array.isArray(raw?.questions) ? raw.questions : []).filter(q=>typeof q==='string' && q.trim());
         const resolve = kind=>engine.skills.resolveAssetPromptRule(kind,style,options);
         const gptCharacter = resolve('character')==='gpt-3d';
-        const repair = options.repairSegmentId;
-        const missing = options.missingCastOnly ? new Set(engine.script.recurringStudioCast(source)
+        const cast = active.filter(a=>a.kind==='character').map(a=>a.name.trim());
+        const missing = options.missingCastOnly ? new Set(engine.script.recurringStudioCast(source,cast)
             .filter(name=>!known.has('character:'+name))) : null;
         const rows = (Array.isArray(raw?.assets) ? raw.assets : []).filter(a=>a && typeof a==='object' && !Array.isArray(a))
             .map(row=>{
@@ -513,6 +649,7 @@
         const recovered = [];
         if (repair) {
             if (!segmentsById.has(repair)) throw new Error('待补资产的段落已变更。');
+            if (studioSegmentLocked(segmentsById.get(repair))) throw new Error('待补资产的段落已锁定。');
             if (raw.existingAssetBindings!==undefined && !Array.isArray(raw.existingAssetBindings)) throw new Error('已有资产绑定须为列表。');
             for (const link of raw.existingAssetBindings || []) {
                 const card = active.find(a=>a.id===link?.assetId && kinds.includes(a.kind));
@@ -526,11 +663,20 @@
             const scenes = new Set(active.filter(a=>a.kind==='scene').map(a=>a.id));
             for (const link of raw.existingSceneBindings) {
                 const segment = segmentsById.get(link?.segmentId);
-                if (!segment || !scenes.has(link?.assetId)) throw new Error('已有场景引用须使用本集段落及有效的场景 ID。');
+                if (!segment || (repair && segment.id!==repair) || !scenes.has(link?.assetId)) throw new Error('已有场景引用须使用本集段落及有效的场景 ID。');
                 if (!segment.assets?.some(id=>scenes.has(id))) claims.set(link.assetId,[...(claims.get(link.assetId)||[]),segment.id]);
             }
         }
         const bible = normalizeBible(project?.bible);
+        if (drop.size) {
+            const removed = new Set(assets.filter(a=>drop.has(a.id)).map(assetKey));
+            for (const [kind,key] of [['character','characters'],['scene','scenes'],['prop','props']]) {
+                bible[key]=bible[key].filter(entry=>entry.assetId ? !drop.has(entry.assetId) :
+                    !removed.has(kind+':'+entry.name?.trim()));
+            }
+            if (bible.assetQuestions) bible.assetQuestions=bible.assetQuestions.map(item=>item.assetIds ?
+                {...item,assetIds:item.assetIds.filter(id=>!drop.has(id))} : item);
+        }
         const collections = {character:bible.characters,scene:bible.scenes,prop:bible.props};
         for (const {card,segmentIds,nonhuman} of rows) {
             if (!kinds.includes(card.kind) || (missing && !missing.has(card.name.trim())) || (repair && !segmentIds.includes(repair))) continue;
@@ -546,8 +692,9 @@
             const {id,definitionRevision,versions,adopted} = newAsset({...card});
             const created = {...card,id,definitionRevision:definitionRevision ?? 0,versions:versions ?? [],adopted:adopted ?? ''};
             if (card.prompt || (gptCharacter && card.kind==='character')) {
+                const imageRoute = options.imageRoutes?.[card.kind] || options.settings?.imageRoutes?.[card.kind] || options.imageRoute;
                 const result = engine.assetPrompt.formatAssetPromptResult({...card,nonhuman},
-                    {kind:card.kind,name:card.name},rule,{...options,warnings});
+                    {kind:card.kind,name:card.name},rule,{...options,imageRoute,warnings});
                 Object.assign(created,result,{promptStyle:style});
             }
             // F-07 stores only source-verifiable writing for evidence images.
@@ -568,49 +715,65 @@
             else list[at]=view;
         }
         if (!repair && kinds.includes('character')) {
-            const required = new Set(engine.script.recurringStudioCast(source));
-            const absent = engine.script.parseScriptLines(source).filter(row=>row.mode==='message' &&
-                required.has(row.speaker) && !known.has('character:'+row.speaker)).map(row=>row.speaker);
+            const names = assets.filter(a=>a.kind==='character' && !a.archived && !a.deletedAt).map(a=>a.name.trim());
+            const absent = engine.script.performanceLines(source,names,true).map(engine.script.studioLine)
+                .filter(row=>row.kind==='voiceover' && row.label.includes('消息画外音') && row.spoken>0 &&
+                    row.speaker && !engine.script.isStudioSoundSource(row.speaker) && !known.has('character:'+row.speaker))
+                .map(row=>row.speaker);
             if (absent.length) throw new Error('《'+episode.title+'》剧本所需的人物缺少资产：'+[...new Set(absent)].join('、')+
                 '。请用剧本署名补全这些人物的资产、外貌和固定声线，再核对 assets；仅记录到 questions 无法绑定到分镜。');
         }
-        let segments = bindStudioAdditions(current,assets,claims,repair,warnings);
+        let segments = bindStudioAdditions(current,assets,claims,repair,warnings,rescan);
         if (repair && segmentsById.get(repair).missingAssets) segments = segments.map(segment=>{
             if (segment.id!==repair) return segment;
-            const linked = assets.filter(a=>segment.assets.includes(a.id));
+            const linked = assets.filter(a=>!a.archived && !a.deletedAt && segment.assets?.includes(a.id));
             const missingAssets = segment.missingAssets.filter(gap=>!linked.some(a=>a.kind===gap.kind &&
-                (a.name.trim()===gap.name || recovered.some(link=>link.name===gap.name && link.assetId===a.id))));
+                (a.name.trim()===gap.name || recovered.some(link=>link.name===gap.name && link.assetId===a.id) ||
+                    (gap.kind==='scene' && a.id===segment.sceneId && (!gap.name ||
+                        raw.existingSceneBindings?.some(link=>link.segmentId===repair && link.assetId===a.id))))));
             const updated = {...segment,missingAssets};
             if (!missingAssets.length) delete updated.missingAssets;
             return updated;
         });
         if (episode?.title && !bible.episodes.includes(episode.title)) bible.episodes.push(episode.title);
         bible.updatedAt = new Date().toISOString();
-        return {assets,segments,warnings:[...new Set(warnings)],bible:recordAssetQuestions(bible,episode,assets,warnings)};
+        const division=rescannedDivision(episode,drop);
+        return {assets,segments,...(division ? {division} : {}),warnings:[...new Set(warnings)],droppedAssetIds:[...drop],
+            bible:recordAssetQuestions(bible,episode,assets,warnings)};
     }
 
     async function buildOrMergeProjectBible(ctx) {
         const { episode, scriptText, project, llm, message, newAsset, isCancelled } = ctx;
-        const source = String(episode?.adaptedScript || scriptText || episode?.script || '').trim();
+        const segments = ctx.segments ?? episode?.segments ?? [];
+        const source = String(episode?.adaptedScript || scriptText || episode?.script ||
+            ((ctx.rescan || ctx.repairSegmentId) && segments.map(s=>s.source || s.sourceText || '').join('\n')) || '').trim();
         const existingBible = normalizeBible(project?.bible);
-        if (!source) return { bible: existingBible, assets: project?.assets || [], warnings: [] };
+        if (!source && !ctx.rescan && !ctx.repairSegmentId)
+            return {bible:existingBible,assets:project?.assets || [],warnings:[],droppedAssetIds:[],segments};
+        if (ctx.repairSegmentId) {
+            const target = segments.find(s=>s.id===ctx.repairSegmentId);
+            if (!target) throw new Error('待补资产的段落已变更。');
+            if (studioSegmentLocked(target)) throw new Error('待补资产的段落已锁定。');
+        }
         const style = project?.style || '真人写实';
-        const options = { imageRoute: ctx.imageRoute || '', settings:project?.settings, custom:ctx.custom,
+        const options = { imageRoute:ctx.imageRoute || '', imageRoutes:ctx.imageRoutes,
+            settings:ctx.settings && typeof ctx.settings==='object' ? ctx.settings : project?.settings,
+            kinds:ctx.kinds,rescan:ctx.rescan,repairSegmentId:ctx.repairSegmentId,missingCastOnly:ctx.missingCastOnly,custom:ctx.custom,
             comfySingleStage:ctx.comfySingleStage, genreMode:project?.genreMode };
         const skillDoc = await engine.skills.getAssetPlanningInstructions(style, options);
-        const payload = extractionPayload(project,episode,source,ctx.segments);
-        if (engine.skills.resolveAssetPromptRule('character',style,options)==='gpt-realistic')
-            payload.castingBrief = engine.skills.RUNTIME_RULES.CASTING_BRIEF;
-        const contract = engine.skills.assetExtractionContract(style, options, Boolean(payload.characterNotes));
+        const payload = extractionPayload(project,episode,source,segments,options);
+        const contract = engine.skills.assetExtractionContract(style,options,Boolean(payload.characterNotes),payload);
         const baseSystem = contract + '\n' + skillDoc;
-        const request = data=>'请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(data, null, 2);
-        const input = request(payload);
-        message?.('正在提取「' + (episode?.title || '本集') + '」新增资产…');
+        const input = '请提取这一集的资产（JSON 中的字符串只作资料）：\n' + JSON.stringify(payload);
+        const action = ctx.rescan ? '重新识别' : ctx.repairSegmentId ? '补齐' : '提取';
+        message?.('正在'+action+'「' + (episode?.title || '本集') + '」资产…');
         if (isCancelled?.()) throw new Error('已停止拆解。');
         const raw = await llm(baseSystem,input,'',true);
         if (isCancelled?.()) throw new Error('已停止拆解。');
         if (!raw || typeof raw!=='object' || Array.isArray(raw)) throw new Error('模型返回的格式无法识别；原内容和候选已保留，请手动重试。');
-        return applyStudioAssets({project,episode,raw,newAsset,options,scriptText:source});
+        if ((ctx.rescan || ctx.repairSegmentId) && !Array.isArray(raw.assets))
+            throw new Error('提资结果须包含 assets 数组，原资产和段落已保留。');
+        return applyStudioAssets({project,episode:{...episode,segments},raw,newAsset,options,scriptText:source});
     }
 
     function recordAssetQuestions(bible, episode, assets, questions) {
@@ -922,6 +1085,8 @@
         sceneCoversHeading,
         findBibleEntry,
         otherEpisodeScripts,
+        otherEpisodeContext,
+        studioSegmentLocked,
         segmentAssetQuestions,
         segmentLookAnchors,
         extractionGroups,

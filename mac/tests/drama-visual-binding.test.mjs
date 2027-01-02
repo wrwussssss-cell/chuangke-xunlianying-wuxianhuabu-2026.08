@@ -16,6 +16,7 @@ const setup=()=>{
         vm.runInContext(read('drama-engine/'+name),env,{filename:name});
     }
     const e=env.DramaEngine;
+    e.skillLoader=path=>readFileSync(new URL('../static/drama-skills/'+path,import.meta.url),'utf8');
     e.skills.getPlanInstructions=async()=>'';
     e.skills.getVideoPromptInstructions=async()=>'';
     const studio=read('drama-studio');
@@ -151,24 +152,34 @@ test('画外声源与原句保留，已建卡的发声人不会变成临时角�
     assert.ok(seen.segment.assets.includes('caller'));
 });
 
-test('重识别缺景不继承旧图，跨集引用、历史成片和用户已选版本不动',async()=>{
+test('rescan 不剥离已用图也不向缺景段继承旧图，跨集引用、历史成片和用户已选版本不动',async()=>{
     const {plan}=setup();
     const shared={id:'hall',kind:'scene',name:'大厅',versions:[]};
     const prior={id:'first',segments:[{id:'past',source:'△穿过大厅。',assets:['hall'],sceneId:'hall'}]};
     const saved=plain(prior);
     const s={id:'s',source:'△她向远处走去。',assets:['pilot','dock'],sceneId:'dock'};
     const locked={...s,id:'locked',assets:['pilot'],sceneId:'',outputs:[{id:'movie'}],visualPlan:{questions:['旧问题']}};
-    const episode={id:'e',segments:[s,locked]};
+    const gap={id:'gap',source:'△她停下脚步。',assets:['pilot'],sceneId:'',visualPlan:{sceneMode:'missing'}};
+    const episode={id:'e',segments:[s,locked,gap]};
     const result=await plan.reextractEpisodeAssets({episode,project:{assets:[...assets,shared],episodes:[prior,episode]},
-        llm:async()=>({assets:{characters:[],scenes:[],props:[]},drop:['hall','dock'],questions:[],
-            bindings:episode.segments.map(row=>({segmentId:row.id,scene:null,scenes:[],characters:['苏欣（制服）'],props:[]}))})});
+        llm:async(system,user)=>{
+            assert.match(system,/本次是重新识别人物、场景、物品/u);
+            assert.match(system,/existingSceneBindings/u);
+            assert.match(user,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/u);
+            const payload=JSON.parse(user.slice(user.indexOf('{')));
+            assert.ok(payload.missingSceneSegments.includes('gap'));
+            assert.ok(!payload.missingSceneSegments.includes('s'));
+            return {assets:[],drop:['hall','dock'],questions:[]};
+        }});
     assert.deepEqual(plain(result.droppedAssetIds),[]);
     assert.deepEqual(prior,saved);
     assert.deepEqual(plain(result.assets.find(a=>a.id==='hall')),shared);
-    assert.equal(result.segments[0].sceneId,'');
-    assert.equal(result.segments[0].visualPlan.sceneMode,'missing');
-    assert.deepEqual(plain(result.segments[0].assets),['pilot']);
+    assert.equal(result.segments[0].sceneId,'dock');
+    assert.deepEqual(plain(result.segments[0].assets),['pilot','dock']);
     assert.deepEqual(plain(result.segments[1]),locked);
+    assert.equal(result.segments[2].sceneId,'');
+    assert.equal(result.segments[2].visualPlan.sceneMode,'missing');
+    assert.deepEqual(plain(result.segments[2].assets),['pilot']);
     assert.deepEqual(plain(result.assets.find(a=>a.id==='dock')),room);
 });
 
@@ -186,6 +197,8 @@ test('F-07 重识别数组回包先保护跨集、采用图和锁定段，再按
         llm:async()=>({assets:[{kind:'prop',name:'收据',segmentIds:['open']}],
             existingSceneBindings:[{segmentId:'open',assetId:'shared'}],drop:['pilot','dock','shared','unused']})});
     assert.deepEqual(plain(out.droppedAssetIds),['unused']);
+    assert.equal(out.assets.find(a=>a.id==='unused').archived,true);
+    assert.equal(out.segments[0].sceneId,'shared');
     assert.deepEqual(plain(out.segments[0].assets),['shared','receipt']);
     assert.deepEqual(plain(out.segments[1]),locked);
     assert.deepEqual(plain(out.assets.find(a=>a.id==='dock')),room);

@@ -99,6 +99,7 @@ test('千位分隔符只用于显示，保留手选单集，短稿不误发分�
     await h.appendProjectEpisodesBatch({source:body.value,splitMode:'single'});
     await h.appendProjectEpisodesBatch({source:'乙'.repeat(1200),splitMode:'auto'});
     assert.equal(h.get().episodes.length,3);
+    assert.ok(h.get().episodes.slice(1).every(ep=>ep.pendingPlan && !ep.adaptedScript && !ep.script));
 });
 
 test('达到拆集下限才调用分集，保留追加文件中的空行与前集完整原稿',async()=>{
@@ -115,6 +116,8 @@ test('达到拆集下限才调用分集，保留追加文件中的空行与前�
     assert.equal(h.get().source,original+'\n\n'+source);
     assert.equal(h.get().generatedOutline[0].source,draft);
     assert.equal(h.get().generatedOutline[1].source,source);
+    assert.equal(h.get().episodes[1].pendingPlan,true);
+    assert.equal(h.get().episodes[1].script,undefined);
     assert.equal(h.unchanged(),true);
 });
 
@@ -143,12 +146,14 @@ test('小说在精修前持久化初稿，刷新后直接精修，改编稿和�
     assert.equal(p.episodes[0].adaptationDraft,undefined);
     assert.equal(p.episodes[0].initialScript,printed(draft));
     assert.equal(p.episodes[0].paced,true);
+    assert.equal(p.episodes[0].pendingPlan,false);
     assert.equal(p.generatedOutline[0].source,p.episodes[0].segments[0].source);
     assert.notEqual(p.generatedOutline[0].source,draft);
     assert.equal(resumed.unchanged(),true);
     const revised = harness(checkpoint);
     revised.updateUnsplitEpisode(checkpoint.episodes[0].id,{source:'出发时间变了。'});
     assert.equal(revised.get().episodes[0].adaptationDraft,undefined);
+    assert.equal(revised.get().episodes[0].pendingPlan,true);
 });
 
 test('精修过渡并场、换景及问答均按 scenes 渲染和重编号',async()=>{
@@ -253,7 +258,9 @@ test('旧项目追加、保存重开及再次识别保留主景、转场、旧�
     const project=reopened.get();
     const episode=project.episodes.find(ep=>ep.id===added.id);
     assert.equal(project.generatedOutline.at(-1).source,source);
+    assert.equal(episode.pendingPlan,true);
     episode.adaptedScript=source;
+    episode.pendingPlan=false;
     const engine={window:{}};
     for(const name of ['aifisher-core','engine-skills','engine-script','engine-plan','engine-bible','engine-asset-prompt','engine-cast-continuity']){
         runInNewContext(read('js/drama-engine/'+name+'.js'),engine);
@@ -269,13 +276,25 @@ test('旧项目追加、保存重开及再次识别保留主景、转场、旧�
     const latest=saved.episodes.at(-1);
     const rescan=await plan.reextractEpisodeAssets({episode:latest,project:saved,
         newAsset:()=>assert.fail('重新识别不能多建卡'),
-        llm:async()=>({assets:{scenes:[detail]},drop:[room.id],bindings:[{segmentId:'walk',characters:['小秋']}]})});
+        llm:async(system,user)=>{
+            assert.match(system,/本次是重新识别人物、场景、物品/u);
+            assert.match(user,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/u);
+            const request=JSON.parse(user.slice(user.indexOf('{')));
+            assert.deepEqual(request.segments[0].assetIds,[actor.id,room.id,dest.id]);
+            assert.equal(request.episode.script,source);
+            assert.equal(request.otherEpisodesComplete,true);
+            return {assets:[],drop:[room.id],questions:[]};
+        }});
     assert.equal(rescan.segments[0].sceneId,room.id);
     assert.deepEqual(Array.from(rescan.segments[0].assets),[actor.id,room.id,dest.id]);
     assert.equal(rescan.assets.length,4);
     assert.equal(rescan.assets.find(a=>a.id==='rail').description,detail.description);
-    const changed=await plan.reextractEpisodeAssets({episode:latest,project:saved,
-        llm:async()=>({assets:{},bindings:[{segmentId:'walk',scene:dest.name,characters:['小秋']}]})});
+    const gap={...latest,segments:[{...latest.segments[0],sceneId:'',assets:[actor.id]}]};
+    const changed=await plan.reextractEpisodeAssets({episode:gap,project:{...saved,episodes:[saved.episodes[0],gap]},
+        llm:async(_,user)=>{
+            assert.deepEqual(JSON.parse(user.slice(user.indexOf('{'))).missingSceneSegments,['walk']);
+            return {assets:[],drop:[],existingSceneBindings:[{segmentId:'walk',assetId:dest.id}]};
+        }});
     assert.equal(changed.segments[0].sceneId,dest.id);
     const current=rescan.assets.find(a=>a.id===room.id);
     for(const key of ['adopted','prompt','versions']) assert.deepEqual(structuredClone(current[key]),room[key]);

@@ -130,12 +130,12 @@ test('重识别和首次提取用相同的相邻整集，保护历史媒体，�
     const question='孟秋的发饰是否在下一场仍保留？';
     const res=await plan.reextractEpisodeAssets({
         project,episode,newAsset,llm:async(sys,user)=>{
-            const request=JSON.parse(user);
+            const request=JSON.parse(user.slice(user.indexOf('{')));
             assert.deepEqual(request.otherEpisodes,plain(bible.otherEpisodeScripts(project,episode)));
-            assert.deepEqual(request.otherEpisodes.map(e=>e.script),['字'.repeat(4000),'△下集明确身份。']);
-            return {assets:[],questions:[question],drop:['prior'],bindings:[
-                {segmentId:'done',characters:['孟秋']},{segmentId:'new',characters:['孟秋']},
-            ]};
+            assert.deepEqual(request.otherEpisodes.map(e=>e.script),['字'.repeat(4000)]);
+            assert.equal(request.otherEpisodesComplete,true);
+            assert.ok(!user.includes('下集明确身份'));
+            return {assets:[],questions:[question],drop:['prior']};
         },
     });
     assert.deepEqual(res.segments[0],protectedShot);

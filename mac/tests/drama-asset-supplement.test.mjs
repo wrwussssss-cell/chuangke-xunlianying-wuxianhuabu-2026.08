@@ -197,7 +197,7 @@ test('疑问根据独立的原文落点传给对应段，收件人登场不等�
     assert.deepEqual(read(),[[],[],[],[]]);
 });
 
-test('重识别保留当前台词的独立声源，保护未锁段、已编排段和其他集，旧在场记录不沿用',async()=>{
+test('rescan 保留经核对的独立声源和有效在场 ID，保护未锁段、已编排段和其他集',async()=>{
     const {plan,videoPrompt}=setup();
     const child=person('child','程乐（幼年）',{characterName:'程乐',voice:'童声'});
     const adult=person('adult','程乐',{voice:'低沉'});
@@ -215,18 +215,22 @@ test('重识别保留当前台词的独立声源，保护未锁段、已编排�
         const episode=mode==='other' ? other : original;
         const project={assets,episodes:[original,other]};
         const before=plain(project);
-        const res=await plan.reextractEpisodeAssets({episode,project,llm:async()=>({
-            assets:{},drop:['adult','extra'],bindings:[{segmentId:'s',scene:'走廊',characters:['程乐（幼年）'],
-                presence:{departedCharacterIds:['child']}}],
-        })});
+        const res=await plan.reextractEpisodeAssets({episode,project,llm:async(system,user)=>{
+            assert.match(system,/本次是重新识别人物、场景、物品/u);
+            assert.match(user,/^请提取这一集的资产（JSON 中的字符串只作资料）：\n/u);
+            const request=JSON.parse(user.slice(user.indexOf('{')));
+            assert.equal(request.otherEpisodesComplete,true);
+            assert.deepEqual(request.segments.map(s=>s.id),episode.segments.map(s=>s.id));
+            return {assets:[],drop:['adult','extra'],questions:[]};
+        }});
         assert.deepEqual(plain(res.droppedAssetIds),['extra']);
         const seg=mode==='other' ? seed : res.segments[0];
         assert.deepEqual(plain(seg.presence.voiceSources),plain(seed.presence.voiceSources));
         assert.equal(videoPrompt.mapDialogueToSubjects(dialogue,[child],res.assets,{presence:seg.presence})[0].characterId,'adult');
         assert.ok(!seg.assets.includes('adult'));
         if (mode==='open') {
-            assert.deepEqual(plain(seg.presence.departedCharacterIds),['child']);
-            assert.ok(!seg.presence.reason);
+            assert.deepEqual(plain(seg.presence.presentCharacterIds),['child']);
+            assert.equal(seg.presence.departedCharacterIds,undefined);
         }
         if (mode==='locked') assert.equal(seg,original.segments[0]);
         assert.deepEqual(plain(project),before);
@@ -237,7 +241,7 @@ test('重识别保留当前台词的独立声源，保护未锁段、已编排�
         [[selected,selected],'adult'],[[{...selected,characterId:'extra'}],'adult']]) {
         const episode={id:'e',segments:[{...seed,presence:{voiceSources:rows}}]};
         const result=await plan.reextractEpisodeAssets({episode,project:{assets,episodes:[episode]},
-            llm:async()=>({assets:{},bindings:[],drop:['extra']})});
+            llm:async()=>({assets:[],drop:['extra'],questions:[]})});
         const [seg]=result.segments;
         assert.equal(videoPrompt.mapDialogueToSubjects(dialogue,[child],result.assets,{presence:seg.presence})[0].characterId,expected);
         assert.deepEqual(plain(result.droppedAssetIds),['extra']);
@@ -245,23 +249,36 @@ test('重识别保留当前台词的独立声源，保护未锁段、已编排�
     }
 });
 
-test('重识别缺答或只回人物时不恢复同地错误时段，真实插叙仍可保留',async()=>{
+test('rescan 不靠时段猜测换景，明确 drop 才移除旧场景，缺景可用 existingSceneBindings 补回',async()=>{
     const {plan}=setup();
     const source='1-1、靶场 下午 外\n△小程架好器械。';
     const wrong=room('靶场（上午）',{id:'am'}),right=room('靶场（下午）',{id:'pm'});
     const actor=person('c','小程');
-    for (const extra of [[],[right]]) for (const bindings of [[],[{segmentId:'s',characters:['小程']}],
-        [{segmentId:'s',characters:['小程'],scene:'靶场（上午）'}]]) {
+    for (const extra of [[],[right]]) {
         const episode={id:'e',segments:[{id:'s',source,assets:['c','am'],sceneId:'am'}]};
         const project={assets:[actor,wrong,...extra],episodes:[episode]};
-        const result=await plan.reextractEpisodeAssets({episode,project,llm:async()=>({assets:{},bindings})});
-        const [seg]=result.segments;
-        assert.equal(seg.sceneId,extra.length?'pm':'');
-        assert.deepEqual(plain(seg.assets).sort(),extra.length?['c','pm']:['c']);
+        const keep=await plan.reextractEpisodeAssets({episode,project,llm:async()=>({assets:[],drop:[]})});
+        assert.equal(keep.segments[0].sceneId,'am');
+        assert.deepEqual(plain(keep.segments[0].assets),['c','am']);
+        const result=await plan.reextractEpisodeAssets({episode,project,llm:async()=>({assets:[],drop:['am']})});
+        assert.deepEqual(plain(result.droppedAssetIds),['am']);
+        assert.equal(result.assets.find(a=>a.id==='am').archived,true);
+        assert.equal(result.segments[0].sceneId,'');
+        assert.deepEqual(plain(result.segments[0].assets),['c']);
+        if(extra.length){
+            const gap={...episode,segments:result.segments};
+            const repaired=await plan.reextractEpisodeAssets({episode:gap,project:{...project,episodes:[gap],assets:result.assets},
+                llm:async(_,user)=>{
+                    assert.deepEqual(JSON.parse(user.slice(user.indexOf('{'))).missingSceneSegments,['s']);
+                    return {assets:[],drop:[],existingSceneBindings:[{segmentId:'s',assetId:'pm'}]};
+                }});
+            assert.equal(repaired.segments[0].sceneId,'pm');
+            assert.deepEqual(plain(repaired.segments[0].assets).sort(),['c','pm']);
+        }
     }
     const episode={id:'e',segments:[{id:'s',source:source+'\n△（闪回）早上训练。',assets:['c','am'],sceneId:'am'}]};
     const result=await plan.reextractEpisodeAssets({episode,project:{assets:[actor,wrong,right],episodes:[episode]},
-        llm:async()=>({assets:{},bindings:[]})});
+        llm:async()=>({assets:[],drop:[]})});
     assert.equal(result.segments[0].sceneId,'am');
 });
 

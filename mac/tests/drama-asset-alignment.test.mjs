@@ -195,15 +195,17 @@ test('行号划段不接收目录外新建卡，普通物品在动作行出现�
     assert.equal(result.assets.length,3);
 });
 
-test('重新识别确认空物品选择后，不用动作行和旧引用把物品自动补回',async()=>{
+test('重新识别仅凭原版 drop 归档无图误建卡，有采用图的物品和已有引用保留',async()=>{
     const {engine:{plan}}=load();
     const assets=[{id:'sheet',kind:'prop',name:'成绩单',versions:[{id:'v'}],adopted:'v'}];
     const episode={id:'e',segments:[{id:'s',source:'△她经过挂着成绩单的墙。',assets:['sheet'],dialogue:[]}]};
-    for (const selection of [{props:[]},{assetIds:[]}]) {
-        const result=await plan.reextractEpisodeAssets({project:{assets,episodes:[episode]},episode,
-            llm:async()=>({assets:{},bindings:[{segmentId:'s',...selection}]})});
-        assert.deepEqual([...result.segments[0].assets],[]);
-        assert.equal(result.assets[0].adopted,'v');
+    for (const protectedImage of [true,false]) {
+        const rows=protectedImage ? assets : [{...assets[0],versions:[],adopted:''}];
+        const result=await plan.reextractEpisodeAssets({project:{assets:rows,episodes:[episode]},episode,
+            llm:async()=>({assets:[],drop:['sheet']})});
+        assert.deepEqual([...result.segments[0].assets],protectedImage ? ['sheet'] : []);
+        assert.equal(result.assets[0].adopted,protectedImage ? 'v' : '');
+        assert.equal(Boolean(result.assets[0].archived),!protectedImage);
         assert.deepEqual(episode.segments[0].assets,['sheet']);
     }
 });
