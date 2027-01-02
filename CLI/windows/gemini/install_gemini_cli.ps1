@@ -20,6 +20,9 @@ function Pause-End {
 }
 
 function Find-Agy {
+    $direct = Join-Path $env:LOCALAPPDATA "agy\bin\agy.exe"
+    if (Test-Path $direct) { return $direct }
+
     $cmd = Get-Command agy -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
 
@@ -36,14 +39,27 @@ try {
     Write-Host ""
 
     $winget = Get-Command winget -ErrorAction SilentlyContinue
-    if (-not $winget) {
-        throw "winget was not found. Please install App Installer from Microsoft Store, then rerun this installer."
+    if ($winget) {
+        Write-Host "Installing/updating Antigravity CLI with winget: winget install --id Google.AntigravityCLI"
+        & $winget.Source install --id Google.AntigravityCLI -e --source winget --accept-package-agreements --accept-source-agreements
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "winget install returned exit code $LASTEXITCODE. Falling back to official install.ps1..."
+        }
     }
 
-    Write-Host "Installing/updating Antigravity CLI with winget: winget install --id Google.AntigravityCLI"
-    & $winget.Source install --id Google.AntigravityCLI -e --source winget --accept-package-agreements --accept-source-agreements
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "winget install returned exit code $LASTEXITCODE. Checking whether agy is already available..."
+    if (-not (Find-Agy)) {
+        $url = 'https://antigravity.google/cli/install.ps1'
+        $installer = Join-Path ([IO.Path]::GetTempPath()) ("agy-{0}.ps1" -f [guid]::NewGuid())
+        try {
+            Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $installer -TimeoutSec 60
+            $signature = Get-AuthenticodeSignature -LiteralPath $installer
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Google LLC(,|$)') {
+                throw "Could not verify the Google installer. No script was executed. Use winget or review the official installation instructions at https://antigravity.google/docs/cli/"
+            }
+            & $installer
+        } finally {
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $agy = Find-Agy

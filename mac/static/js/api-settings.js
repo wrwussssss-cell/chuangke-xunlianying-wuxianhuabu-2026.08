@@ -2893,7 +2893,11 @@ async function refreshGeminiCliStatus(showInfo=true){
     setGeminiCliStatus('检测中...');
     try {
         const data = await fetch('/api/gemini-cli/status').then(r => r.json());
-        setGeminiCliStatus(data.installed ? '已安装' : '未安装', data.installed === true);
+        const statusText = !data.installed ? '未安装'
+            : data.logged_in === true ? '已安装 · 已登录'
+            : data.logged_in === false ? '已安装 · 未登录'
+            : data.provider === 'antigravity' ? '已安装 · 登录状态待确认' : '已安装';
+        setGeminiCliStatus(statusText, data.installed === true && (data.provider !== 'antigravity' || data.logged_in === true));
         if(showInfo && geminiCliInfo){
             const parts = [];
             if(data.version) parts.push(data.version);

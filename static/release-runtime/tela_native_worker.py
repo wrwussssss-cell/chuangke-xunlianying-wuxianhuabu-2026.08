@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 from PIL import Image
 
@@ -131,6 +132,69 @@ def mux(job, output, fps):
         tmp.unlink(missing_ok=True)
 
 
+class StepPreview:
+    """Copy engine-owned RGB while valid. A slow encoder skips a step, never the render."""
+    def __init__(self, lib, engine, job):
+        self.job = job
+        self.engine = engine
+        self.writer = None
+        self.get_frames = getattr(lib, "tela_get_preview_frames", None)
+        if self.get_frames is not None:
+            self.get_frames.argtypes = [PTR, c.POINTER(PTR), c.POINTER(INT), c.POINTER(INT),
+                                        c.POINTER(INT), c.POINTER(FLOAT)]
+            self.get_frames.restype = INT
+
+    def capture(self, step):
+        if not self.get_frames or (self.writer and self.writer.is_alive()):
+            return
+        pixels, frames, width, height, fps = PTR(), INT(), INT(), INT(), FLOAT()
+        self.get_frames(self.engine, c.byref(pixels), c.byref(frames), c.byref(width),
+                        c.byref(height), c.byref(fps))
+        w, h, n = width.value, height.value, frames.value
+        if not pixels.value or not (1 <= n <= 4096 and 1 <= w <= 8192 and 1 <= h <= 8192):
+            return
+        stride = w * h * 3
+        count = min(n, 48, (48 * 1024**2) // stride)
+        if not count:
+            return
+        indices = [round(i * (n - 1) / max(1, count - 1)) for i in range(count)]
+        rgb = [c.string_at(pixels.value + i * stride, stride) for i in indices]
+        self.writer = threading.Thread(target=self.encode, args=(rgb, w, h, step), daemon=True)
+        self.writer.start()
+
+    def encode(self, rgb, w, h, step):
+        out = Path(self.job["preview_path"])
+        tmp = out.with_suffix(".part.mp4")
+        try:
+            fps = max(1, min(24, len(rgb) * 24 / self.job["frames"]))
+            args = [self.job["ffmpeg"], "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", str(fps),
+                    "-i", "pipe:0", "-vf", "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                    "-an", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "25",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp)]
+            subprocess.run(args, input=b"".join(rgb), check=True, timeout=12,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            os.replace(tmp, out)
+            print(f"[canvas] Tela preview step {step}", flush=True)
+        except Exception as exc:
+            print(f"[canvas] preview skipped ({type(exc).__name__})", flush=True)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def on_event(self, ctx, event):
+        progress(ctx, event)
+        if event.contents.stage == 4:  # TELA_STAGE_STEP_X0
+            try:
+                self.capture(event.contents.step + 1)
+            except Exception as exc:
+                print(f"[canvas] preview skipped ({type(exc).__name__})", flush=True)
+
+
+
 def render(lib, engine, job):
     refs = pictures(job["refs"])
     inp = Inputs(width=job["width"], height=job["height"], frames=job["frames"],
@@ -140,8 +204,16 @@ def render(lib, engine, job):
         inp.sheet = c.cast(c.byref(refs[0]), c.POINTER(PTR))[0]
         inp.sheet_width, inp.sheet_height = refs[0].width, refs[0].height
     out, spec = Outputs(), Spec()
-    if lib.tela_render(engine, c.byref(inp), c.byref(out)):
-        raise RuntimeError(lib.tela_error(engine).decode("utf8", "replace"))
+    preview = StepPreview(lib, engine, job) if job.get("preview_path") else None
+    callback = type(progress)(preview.on_event) if preview else progress
+    lib.tela_set_progress(engine, callback, None)
+    try:
+        if lib.tela_render(engine, c.byref(inp), c.byref(out)):
+            raise RuntimeError(lib.tela_error(engine).decode("utf8", "replace"))
+    finally:
+        lib.tela_set_progress(engine, progress, None)
+        if preview and preview.writer and preview.writer.is_alive():
+            preview.writer.join(timeout=14)
     lib.tela_get_output_spec(engine, c.byref(spec))
     if (not out.frames or (out.width, out.height, out.frame_count) != (inp.width, inp.height, inp.frames)
             or not math.isclose(spec.fps, 24, abs_tol=.01)):

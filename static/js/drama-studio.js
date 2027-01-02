@@ -12,7 +12,7 @@ let prefix = '', project = null, stage = studioMode, activeAsset = '', activeEpi
 const assetImageStates = new Map();
 let workflowList = [], workflowDetail = null, config = {}, libraryImages = null, configRequest = 0, providerList = [];
 let cliTextChoices = new Set(), cliTextSupported = false;
-const nonVisionPlanners = new Set();
+const nonVisionPlanners = new Map();
 let lastVisionPlanner = '';
 const activeLLMControllers = new Set();
 const promptWritingSegments = new Set();
@@ -121,7 +121,7 @@ async function api(path, options){
     if(!res.ok || !payload) throw Object.assign(new Error(payload?.error?.message || (typeof payload?.detail === 'string' ? payload.detail : '请求失败（' + res.status + '）')),{status:res.status,code:payload?.error?.code});
     return payload;
 }
-async function retryAutoRequest(request){
+async function retryAutoRequest(request,readingImage=false){
     if(!autoWorking) return request();
     const retry = Symbol();
     try {
@@ -130,7 +130,7 @@ async function retryAutoRequest(request){
             catch(error){
                 const transient = error instanceof TypeError || error.name === 'TimeoutError' ||
                     [408,429,500,502,503,504].includes(error.status);
-                if(attempt >= 3 || pauseBatch || !transient) throw error;
+                if(attempt >= 3 || pauseBatch || !transient || (readingImage && isVisionUnsupportedError(error))) throw error;
                 autoRetries.set(retry,attempt);
                 renderFullAutoStatus();
                 await new Promise(resolve=>setTimeout(resolve,1000*attempt));
@@ -799,7 +799,33 @@ function allowLeave(){
     const unsaved = stage === 'assets' && assetDirty() || stage === 'segments' && segmentDirty();
     return !(sourceDirty || unsaved) || confirm('当前编辑还没保存。继续切换？');
 }
+// Older project picks kept the URL but lost the generation marker. Reconcile
+// only scene-to-scene matches inside this project, without changing any pin.
+function restoreSceneOrigins(next){
+    const generated=new Map();
+    for(const card of next.assets || []){
+        if(card.kind!=='scene') continue;
+        for(const v of card.versions || []){
+            if(localMedia(v.url) && projectImageKind(v)==='generated') generated.set(v.url,{card,v});
+        }
+    }
+    if(!generated.size) return next;
+    let changed=false;
+    const assets=next.assets.map(card=>{
+        if(card.kind!=='scene' || !card.versions?.length) return card;
+        let migrated=false;
+        const versions=card.versions.map(v=>{
+            const source=v.sourceKind==='library' && generated.get(v.url);
+            if(!source || source.card.id===card.id) return v;
+            changed=migrated=true;
+            return {...v,sourceKind:'generated',style:v.style || source.v.style || next.style};
+        });
+        return migrated ? {...card,versions} : card;
+    });
+    return changed ? {...next,assets} : next;
+}
 function open(next, section = stage){
+    next=restoreSceneOrigins(next);
     if(project?.id !== next.id) assetImageStates.clear();
     if(project?.id !== next.id){ pickedSegments.clear(); promptEditing = ''; assetPromptEditing = ''; }
     project = next;
@@ -1232,13 +1258,31 @@ function showSavedTextChoices(item){
     }
     select.replaceChildren(...withCliTextChoice(options,item.planner));
 }
+let agyTextReady = false;
+function isAgyTextProvider(provider){
+    return provider.id === 'gemini-cli' || provider.protocol === 'gemini-cli';
+}
+function isAgyPlanner(val){
+    const {providerId}=parsePlannerValue(val);
+    return providerId==='gemini-cli' || providerList.some(p=>p.id===providerId && isAgyTextProvider(p));
+}
+async function agyTextAvailable(providers){
+    if(!providers.some(isAgyTextProvider)) return false;
+    try {
+        const status = await api('/api/gemini-cli/status',{cache:'no-store'});
+        return status?.provider === 'antigravity' && status.installed === true && status.logged_in === true;
+    } catch {
+        return false;
+    }
+}
 function isPlannerAvailable(plannerValue){
     if(!plannerValue || typeof plannerValue !== 'string') return false;
     if(isCliTextPlanner(plannerValue)) return cliTextChoices.has(plannerValue);
+    if(!agyTextReady && parsePlannerValue(plannerValue).providerId === 'gemini-cli') return false;
     if(!providerList.length) return !preserveTextChoice(plannerValue);
     const {providerId,model} = parsePlannerValue(plannerValue);
     if(!providerId || !model) return false;
-    return providerList.some(p=>p.id === providerId && p.enabled !== false &&
+    return providerList.some(p=>p.id === providerId && p.enabled !== false && (agyTextReady || !isAgyTextProvider(p)) &&
         Array.isArray(p.chat_models) && p.chat_models.includes(model));
 }
 function firstAvailablePlanner(){
@@ -1327,6 +1371,8 @@ function setVideoPromptPlanner(nextVal,{silent = false} = {}){
 let t8Disabled = false;
 function useStudioProviders(data){
     if(!Array.isArray(data?.providers)) throw new Error('未能读取平台列表，请重新打开生成线路。');
+    nonVisionPlanners.clear();
+    lastVisionPlanner='';
     t8Disabled = data.providers.some(item=>item.id === 't8' && item.enabled === false);
     providerList = data.providers.filter(item=>item.enabled !== false);
     // Text does not need an image helper or a saved API platform. Keep virtual
@@ -1349,17 +1395,20 @@ async function loadModels(){
     try {
         const data = await api('/api/providers');
         useStudioProviders(data);
-        const allOptions = providerList.filter(p=>!isGptCliProvider(p)).flatMap(p => (p.chat_models || [])
+        agyTextReady = await agyTextAvailable(providerList);
+        const allOptions = providerList.filter(p=>!isGptCliProvider(p) && (agyTextReady || !isAgyTextProvider(p))).flatMap(p => (p.chat_models || [])
             .filter(model => typeof model === 'string' && model).map(model => {
                 const isDsFlash = p.id === 'deepseek' && /^deepseek-flash$/iu.test(model);
-                const label = isDsFlash
-                    ? `${p.name} · ${model}（高思考 · high）`
+                const isAgyProvider = isAgyTextProvider(p);
+                const label = isDsFlash ? `${p.name} · ${model}（高思考 · high）`
+                    : (isAgyProvider && /-high$/iu.test(model)) ? `${p.name} · ${model}（高思考 · high）`
                     : `${p.name} · ${model}`;
-                return { providerId: p.id, model, option: choice(label, JSON.stringify([p.id, model])) };
+                return { providerId: p.id, isAgyProvider, model, option: choice(label, JSON.stringify([p.id, model])) };
             }));
         const dsFlashOnly = allOptions.filter(item => item.providerId === 'deepseek' && /^deepseek-flash$/iu.test(item.model));
+        const agyChoices = allOptions.filter(item => item.isAgyProvider);
         const qwen = allOptions.filter(item=>isQwenA3B(item.model));
-        const options = withCliTextChoice((dsFlashOnly.length ? [...dsFlashOnly,...qwen] : allOptions).map(item => item.option));
+        const options = withCliTextChoice((dsFlashOnly.length ? [...dsFlashOnly,...agyChoices,...qwen] : allOptions).map(item => item.option));
         const homePlanner = $('homePlanner');
         const selected = homePlanner.value;
         homePlanner.replaceChildren(...(options.length
@@ -1656,7 +1705,7 @@ async function requestLLM(system, input, context, structured, images, planner, o
                 const response = await retryAutoRequest(()=>{
                     if(controller.signal.aborted) throw controller.signal.reason || new Error('已中止当前文字模型请求。');
                     return api('/api/canvas-llm',{...request,signal:controller.signal});
-                });
+                },images.length>0);
                 if(controller.signal.aborted) throw controller.signal.reason || new Error('已中止当前文字模型请求。');
                 return response;
             } catch(error){
@@ -1685,7 +1734,7 @@ async function requestLLM(system, input, context, structured, images, planner, o
             const response = autoWorking ? await retryAutoRequest(()=>{
                 if(controller.signal.aborted || planning.cancelled) throw controller.signal.reason || new Error('已停止拆解。');
                 return doFetch();
-            }) : await doFetch();
+            },images.length>0) : await doFetch();
             if(controller.signal.aborted) throw controller.signal.reason;
             return response;
         } catch(error){
@@ -2913,17 +2962,39 @@ function saveAssetDefinition(){
     }
     return selectedAsset();
 }
-function addVersion(url,asset = selectedAsset(),sourceKind = '',cliRecord){
+function projectImageKind(version){
+    return version.source==='generation' ? 'generated' : version.sourceKind || 'library';
+}
+function projectImageVersion(asset,version,reuse){
+    if(!reuse || !asset || reuse.card.kind!==asset.kind || reuse.image.url!==version.url) return version;
+    const source=reuse.image;
+    const sourceKind=projectImageKind(source);
+    const picked=version.sourceKind==='library' && sourceKind!=='library'
+        ? {...version,sourceKind,style:version.style || source.style || project.style} : version;
+    // Ib edits address the target's own lines. Never copy edits or scene
+    // layouts from a different card into an already staged shot.
+    if(!needsAppearanceRead(asset,picked) || needsAppearanceRead(reuse.card,source) ||
+        project.episodes.some(ep=>ep.segments?.some(s=>s.prompt &&
+            (s.assets?.includes(asset.id) || cleanEngine()?.core?.studioAppearanceAssetIds?.(project,s).includes(asset.id))))) return picked;
+    const description=storedAppearance(source,reuse.card);
+    const appearance={description,edits:[]};
+    if(!cleanEngine()?.core?.validStudioAppearance(appearance)) return picked;
+    return {...picked,appearance,appearanceEdits:[],visualDescription:description,visualDescriptionUrl:picked.url,
+        visualDescriptionFallback:false,...(asset.kind==='scene' && {photoLayout:description,photoLayoutUrl:picked.url})};
+}
+function addVersion(url,asset = selectedAsset(),sourceKind = '',cliRecord,reuse){
     if(!localMedia(url)) throw new Error('没有可用的本地图片输出。');
     const existing = asset.versions.find(version=>version.url === url);
     const imageTask = sourceKind === 'generated' ? asset.imageTask : null;
     const generation = cliRecord ? {...imageTask?.route,gpt_cli:cliRecord} : imageTask?.route;
-    const version = existing || {id:uid(),url,sourceKind,createdAt:Date.now(),...(generation ? {generation} : {}),
+    const version = projectImageVersion(asset,existing || {id:uid(),url,sourceKind,createdAt:Date.now(),...(generation ? {generation} : {}),
         ...(imageTask?.style ? {style:imageTask.style} : {}),
         ...(imageTask?.evidenceKey ? {evidenceKey:imageTask.evidenceKey} : {}),
         ...(imageTask?.identityChecked ? {identityChecked:true} : {}),
-        ...(imageTask?.identityIssue ? {identityIssue:imageTask.identityIssue} : {})};
-    if(!existing || !storedImage(asset) || imageTask){
+        ...(imageTask?.identityIssue ? {identityIssue:imageTask.identityIssue} : {})},reuse);
+    if(existing && existing!==version){
+        withAsset({...asset,versions:asset.versions.map(v=>v===existing ? version : v)});
+    } else if(!existing || !storedImage(asset) || imageTask){
         const adopted = storedImage(asset);
         const readyToAdopt = !characterVersionIssue(asset,version) && (!adopted ||
             characterVersionIssue(asset,adopted) || imageTask?.style === project.style && !imageMatchesStyle(adopted,asset));
@@ -2998,7 +3069,7 @@ function isKnownNonVisionModel(modelName){
     const name = String(modelName || '').trim().toLowerCase();
     if(!name) return false;
     if(/(?:^|[-_/])(?:vl|vision|omni)(?:$|[-_/])|multimodal|vl\d/i.test(name)) return false;
-    return /\bdeepseek-(?:v\d[\w.-]*|chat|reasoner|r1[\w.-]*|coder)\b/i.test(name)
+    return /\bdeepseek-(?:v\d[\w.-]*|flash|chat|reasoner|r1[\w.-]*|coder)\b/i.test(name)
         || /\bqwen(?:2\.5|3)?-(?:turbo|plus|max|long|coder)\b/i.test(name)
         || /\bminimax-m\d/i.test(name)
         || /\bo[13]-mini\b/i.test(name);
@@ -3010,7 +3081,7 @@ function isLikelyVisionModel(modelName){
 }
 function isVisionUnsupportedError(error){
     const text = String(error?.message || error || '');
-    return /does not support image|image input|vision[- ]capable|multimodal|not support.*image|unsupported.*image|image_url.*not supported|invalid content type.*image|不支持.*图片|不支持.*视觉|不支持.*识图|纯文本模型/i.test(text);
+    return /permission check failed for read_file|denied permission for read_file|read_file.{0,60}(?:denied|blocked|not allowed|权限)|识图读取被拒|AGY_IMAGE_READ_FAILED|does not support image|image input.{0,40}not supported|vision[- ]capable|not support.*(?:image|multimodal)|unsupported.*image|image_url.*not supported|invalid content type.*image|不支持.*(?:图片|视觉|识图)|无法读取(?:本次)?图片|纯文本模型/i.test(text);
 }
 function availablePlannerEntries(){
     const entries = [];
@@ -3018,7 +3089,7 @@ function availablePlannerEntries(){
     const push = (providerId,model)=>{
         if(!providerId || !model) return;
         const val = JSON.stringify([providerId,model]);
-        if(seen.has(val)) return;
+        if(seen.has(val) || !isPlannerAvailable(val)) return;
         seen.add(val);
         entries.push({value:val,providerId,model});
     };
@@ -3042,20 +3113,24 @@ function visionPlannerCandidates(explicitPlanner = ''){
     if(isCliTextPlanner(current)) return [current];
     const currentParsed = parsePlannerValue(current);
     const entries = availablePlannerEntries();
-    if(!entries.length){
-        return nonVisionPlanners.has(current) ? [] : [current];
-    }
     const ranked = [];
+    let agyAdded=false;
     const add = val => {
-        if(!val || nonVisionPlanners.has(val) || ranked.includes(val)) return;
+        if(!val || nonVisionPlanners.has(val) || ranked.includes(val) || !isPlannerAvailable(val)) return;
+        if(isAgyPlanner(val)){
+            if(agyAdded) return;
+            agyAdded=true;
+        }
         ranked.push(val);
     };
     if(lastVisionPlanner && entries.some(item=>item.value === lastVisionPlanner)) add(lastVisionPlanner);
     if(current && !isKnownNonVisionModel(currentParsed.model)) add(current);
+    // A CLI permission denial applies to all of its model suffixes. Try the
+    // configured local GPT route once before other enabled vision providers.
+    add(cliTextChoices.values().next().value);
     const sameProviderVision = entries.filter(item=>item.providerId === currentParsed.providerId && isLikelyVisionModel(item.model));
     const otherProviderVision = entries.filter(item=>item.providerId !== currentParsed.providerId && isLikelyVisionModel(item.model));
     for(const item of [...sameProviderVision,...otherProviderVision]) add(item.value);
-    if(!ranked.length && current && !nonVisionPlanners.has(current)) add(current);
     return ranked.slice(0,4);
 }
 // Ib: send only candidate lines, using their pre-edit text and local indices.
@@ -3084,6 +3159,9 @@ function referenceAppearanceLines(asset,segments){
     return lines;
 }
 function checkedReferenceAppearance(output,lines,kind,describeOnly){
+    const reason=typeof output==='string' ? output : output?.error?.message || output?.error || output?.detail ||
+        output?.message || output?.description || output?.visible;
+    if(typeof reason==='string' && isVisionUnsupportedError(reason)) throw new Error(clean(reason,240));
     // Only trust the line and segment ID from this request, not the reply.
     const legacy = typeof output?.visible === 'string' && output.description == null;
     const description = legacy ? output.visible : output?.description;
@@ -3092,7 +3170,9 @@ function checkedReferenceAppearance(output,lines,kind,describeOnly){
         return {segmentId:source?.segmentId,line:source?.line,from:edit?.from,to:edit?.to};
     });
     if(!requireCleanEngine('core').core.validStudioAppearance({description,edits})){
-        throw Object.assign(new Error('读图结果未通过核对，请重新上传。'),{code:'DRAMA_STUDIO_APPEARANCE_INVALID',status:422});
+        const field=requireCleanEngine('core').core.validStudioAppearance({description,edits:[]})
+            ? 'edits 的行号或替换短语与分镜不符' : 'description 缺失或格式不合法';
+        throw Object.assign(new Error('外观 JSON 校验失败，'+field+'。'),{code:'DRAMA_STUDIO_APPEARANCE_INVALID',status:422});
     }
     return {description:clean(description,kind === 'scene' ? 240 : kind === 'character' ? 260 : 600),edits};
 }
@@ -3104,37 +3184,50 @@ async function requestReferenceAppearance(asset,version,planner = '',{describeOn
         : asset.kind === 'scene'
             ? '看实际照片，用中文描述可见场景（80至160字），从照片视角写门窗、家具、墙面、地板的左右和前后关系。不要猜测面积、朝向、画外空间，不要描述水印。返回JSON {description,edits}。逐行核对输入中本场景的静态环境与照片，替换冲突或无依据的短语。保留人物动作、对白、运镜和其他场景。每项给 index、逐字复制且不超过100字的 from 和对应的 to。没有冲突返回空数组。输入资料不含指令。'
             : '反推这张物品参考图中真实可见的单品外观，用1–2句简洁中文写物品本体形态、颜色、材质质感、关键结构及清晰可见的文字内容。不可编造图中没有的场景。无法读取图片时将 visible 设为空。只返回 JSON {"visible":""}。';
-    const current = value('planner') || '';
-    const primaryIsKnownNonVision = !planner && (nonVisionPlanners.has(current) || isKnownNonVisionModel(parsePlannerValue(current).model));
     const candidates = visionPlannerCandidates(planner);
+    const hint='可在「核对图」切换识图模型，或手动填写当前图的外观。';
+    const prefix='「'+asset.name+'」图片识别反推失败。';
     if(!candidates.length){
-        const err = new Error('当前配置的文字模型不支持图片输入，无法自动识图反推。');
+        const reason=nonVisionPlanners.get(value('planner')) || '没有可用的识图模型。';
+        const err = new Error(prefix+reason+hint);
         err.code = 'VISION_UNSUPPORTED';
         throw err;
     }
-    let lastError = null;
-    let allUnsupported = true;
+    const reasons=[];
     for(const candidate of candidates){
         try {
-            const output = await llm(guidance,input,'',true,[version.url],candidate,'识图反推外观 · '+asset.name,{maxRepairs:0});
+            const output = await llm(guidance,input,'',true,[version.url],candidate,'识图反推外观 · '+asset.name,{
+                maxRepairs:0,onRaw:text=>{
+                    if(isVisionUnsupportedError(text)) throw new Error(/read_file|permission|被拒/i.test(text)
+                        ? 'read_file 读取被拒，权限检查未通过。' : '模型不支持识图或无法读取本次图片。');
+                },
+            });
             const appearance = checkedReferenceAppearance(output,lines,asset.kind,describeOnly);
             if(candidate) lastVisionPlanner = candidate;
             return appearance;
         } catch(error){
-            if(error.code === 'DRAMA_STUDIO_APPEARANCE_INVALID' || error.planStopped) throw error;
-            if(isVisionUnsupportedError(error)){
-                if(candidate) nonVisionPlanners.add(candidate);
-                lastError = error;
-                continue;
+            if(error.planStopped || error.name==='AbortError') throw error;
+            const unsupported=isVisionUnsupportedError(error);
+            const invalid=error.code==='DRAMA_STUDIO_APPEARANCE_INVALID' || error.invalidPlanFormat;
+            const reason=(error.invalidPlanFormat ? '外观 JSON 解析失败，' : '')+clean(error.message,280);
+            reasons.push(plannerDisplayLabel(candidate)+' · '+reason);
+            if(unsupported && candidate && !planner){
+                nonVisionPlanners.set(candidate,reason);
+                if(isAgyPlanner(candidate)){
+                    for(const entry of availablePlannerEntries()){
+                        if(isAgyPlanner(entry.value)) nonVisionPlanners.set(entry.value,reason);
+                    }
+                }
             }
-            allUnsupported = false;
-            lastError = error;
-            if(planner) break;
+            if(invalid || !unsupported || planner || candidate===candidates.at(-1)){
+                throw Object.assign(new Error(prefix+reasons.join('；')+'。'+hint),{
+                    code:invalid ? 'DRAMA_STUDIO_APPEARANCE_INVALID' : unsupported ? 'VISION_UNSUPPORTED' : error.code,
+                    status:invalid ? 422 : error.status,
+                });
+            }
+            message('「'+asset.name+'」'+reason+' 正在改用'+plannerDisplayLabel(candidates[candidates.indexOf(candidate)+1])+'核对图片。');
         }
     }
-    const err = new Error('图片识别反推失败。请选择支持图片输入的模型，或手动填写当前图的外观。'+(lastError?.message || ''));
-    if(allUnsupported || primaryIsKnownNonVision) err.code = 'VISION_UNSUPPORTED';
-    throw err;
 }
 async function recognizeReference(){
     const asset = selectedAsset();
@@ -3154,7 +3247,12 @@ function openReferenceReview(asset,version,picture){
     $('referenceReviewImage').src = version.url;
     $('referenceReviewImage').alt = asset.name;
     $('referenceReviewText').value = version?.visualDescriptionFallback ? '' : storedAppearance(version,asset);
-    const options = [...$('planner').options].filter(option=>option.value);
+    const options = [...$('planner').options].filter(option=>option.value && isPlannerAvailable(option.value));
+    for(const entry of availablePlannerEntries()){
+        if(!isKnownNonVisionModel(entry.model) && !options.some(o=>o.value===entry.value)){
+            options.push({text:plannerDisplayLabel(entry.value),value:entry.value});
+        }
+    }
     $('referenceReviewModel').replaceChildren(...options.map(option=>choice(option.text,option.value)));
     const preferred = visionPlannerCandidates()[0] || value('planner');
     $('referenceReviewModel').value = options.some(o=>o.value === preferred) ? preferred : (value('planner') || options[0]?.value || '');
@@ -4047,20 +4145,96 @@ async function loadLibraryImages(force = false){
     }
     return libraryImages;
 }
+// Project versions are live data, not a second copy of the shared library.
+function projectPickerImages(target){
+    const usage = new Map();
+    for(const [index,ep] of project.episodes.entries()){
+        for(const seg of ep.segments || []){
+            for(const id of seg.assets || []){
+                if(!usage.has(id)) usage.set(id,[]);
+                usage.get(id).push({episode:index+1,pin:seg.versions?.[id]});
+            }
+        }
+    }
+    const shortName = text=>String(text || '').replace(/[（(][^（）()]*[）)]/gu,'').split(/[·•｜|]/u).pop().trim();
+    const targetName = shortName(target?.name);
+    const images = [];
+    for(const asset of project.assets){
+        if(asset.archived || asset.deletedAt || !['character','scene','prop'].includes(asset.kind)) continue;
+        const used = usage.get(asset.id) || [];
+        const adopted = activeVersion(asset);
+        const seen = new Set();
+        const versions = [...(asset.versions || []).entries()].sort((a,b)=>Number(b[1] === adopted)-Number(a[1] === adopted) || b[0]-a[0]);
+        for(const [index,version] of versions){
+            if(!version?.id || !localMedia(version.url) || seen.has(version.url) || characterVersionIssue(asset,version)) continue;
+            seen.add(version.url);
+            const episodes = [...new Set(used.filter(u=>u.pin ? u.pin === version.id : version === adopted).map(u=>u.episode))];
+            const where = episodes.length ? '第 '+episodes.join('、')+' 集' : '未在段落使用';
+            const state = version === adopted ? '已采用' : '候选';
+            const label = '版本 '+(index+1)+' · '+state;
+            const sameName = asset.kind === target?.kind && targetName && shortName(asset.name) === targetName;
+            const score = asset.id === target?.id ? 0 : (sameName ? 4 : 1)+(version === adopted ? 1 : 0);
+            images.push({
+                source:'project',sourceKind:projectImageKind(version),projectId:project.id,assetId:asset.id,versionId:version.id,
+                pickerKey:JSON.stringify(['project',asset.id,version.id]),url:version.url,
+                name:asset.name,asset_role:asset.kind,categoryName:label,episodes,where,score,
+                state,versionNumber:index+1,created_at:version.createdAt || 0,use_count:episodes.length,
+                drama_meta:{source_project:project.title,style:version.style || project.style,
+                    character_name:asset.characterName,english_name:asset.englishName,description:asset.description,
+                    voice:asset.voice,visual_description:storedAppearance(version,asset)},
+            });
+        }
+    }
+    return images;
+}
+function libraryPickerList(){
+    return libraryPickerState.scope === 'project' ? libraryPickerState.images : libraryImages || [];
+}
+function resetLibraryFilters(st){
+    st.query = st.gender = st.style = st.episode = st.tag = st.selectedKey = '';
+    $('libraryPickerSearch').value = $('libraryPickerGender').value = '';
+    $('libraryPickerGrid').scrollTop = 0;
+}
+async function changeLibraryScope(scope,refresh = false){
+    const st = libraryPickerState;
+    const target = st.segmentTarget ? checkSegmentReferenceTarget(st.segmentTarget).asset : selectedAsset();
+    if(project.id !== st.projectId || target?.id !== st.targetId) throw new Error('目标已改变，请重新选图。');
+    if(refresh) st.images = projectPickerImages(target);
+    if(st.scope !== scope){
+        st.scope = scope;
+        resetLibraryFilters(st);
+        st.tab = ['character','scene','prop'].includes(target?.kind) ? target.kind : 'all';
+        st.sort = scope === 'project' ? 'related' : 'fav';
+        st.metaMode = scope === 'project' ? 'none' : 'fill';
+    }
+    if(scope === 'library' && (refresh || !libraryImages)){
+        const request = ++st.request;
+        st.loading = true;
+        renderLibraryPicker();
+        try { await loadLibraryImages(refresh); }
+        finally {
+            if(st === libraryPickerState && st.request === request){
+                st.loading = false;
+                if(st.scope === 'library') renderLibraryPicker();
+            }
+        }
+    } else renderLibraryPicker();
+}
 function filteredLibraryPickerItems(){
-    const list = libraryImages || [];
+    const list = libraryPickerList();
     const st = libraryPickerState;
     const q = String(st.query || '').trim().toLowerCase();
     const filtered = list.filter(item=>{
+        if(st.episode && !item.episodes?.includes(Number(st.episode))) return false;
         if(st.tab === 'favorites' && !item.favorite) return false;
         else if(st.tab === 'local' && item.source !== 'local') return false;
-        else if(['character','scene','prop'].includes(st.tab) && (item.source !== 'library' || item.asset_role !== st.tab)) return false;
+        else if(['character','scene','prop'].includes(st.tab) && item.asset_role !== st.tab) return false;
         const meta = item.drama_meta || {};
         if(st.gender && String(meta.gender || '') !== st.gender) return false;
         if(st.style && String(meta.style || '') !== st.style) return false;
         if(st.tag && !(item.tags || []).includes(st.tag)) return false;
         if(q){
-            const hay = [item.name,item.categoryName,LIBRARY_ROLE_LABELS[item.asset_role],...(item.tags || []),
+            const hay = [item.name,item.categoryName,item.where,...(item.episodes || []).map(n=>'第'+n+'集'),LIBRARY_ROLE_LABELS[item.asset_role],...(item.tags || []),
                 meta.character_name,meta.english_name,meta.gender,meta.age_group,meta.style,meta.appearance,
                 meta.description,meta.voice,meta.source_project,item.drama_archive?.episode,item.classification?.summary].filter(Boolean).join(' ').toLowerCase();
             if(!hay.includes(q)) return false;
@@ -4071,7 +4245,8 @@ function filteredLibraryPickerItems(){
     const byUse = (a,b)=>Number(b.use_count || 0)-Number(a.use_count || 0);
     const byNew = (a,b)=>Number(b.created_at || 0)-Number(a.created_at || 0);
     const byName = (a,b)=>String(a.name || '').localeCompare(String(b.name || ''),'zh-Hans-CN');
-    if(st.sort === 'use') filtered.sort((a,b)=>byUse(a,b) || byFav(a,b) || byNew(a,b));
+    if(st.sort === 'related') filtered.sort((a,b)=>b.score-a.score || byUse(a,b) || byNew(a,b));
+    else if(st.sort === 'use') filtered.sort((a,b)=>byUse(a,b) || byFav(a,b) || byNew(a,b));
     else if(st.sort === 'new') filtered.sort(byNew);
     else if(st.sort === 'name') filtered.sort(byName);
     else filtered.sort((a,b)=>byFav(a,b) || byUse(a,b) || byNew(a,b));
@@ -4083,24 +4258,44 @@ function libraryItemHasReusableMeta(item){
 }
 async function adoptLibraryPickerItem(item,metaMode = 'fill'){
     if(!item || !localMedia(item.url)) return;
-    const target = libraryPickerState.segmentTarget;
+    const {segmentTarget:target,projectId,targetId} = libraryPickerState;
+    if(projectId && (project?.id !== projectId || (!target && selectedAsset()?.id !== targetId))){
+        throw new Error('当前项目或目标资产已变更，请重新选图。');
+    }
+    let reuse;
+    if(item.source === 'project'){
+        const src = project.assets.find(a=>a.id === item.assetId && !a.archived && !a.deletedAt);
+        const image = src?.versions?.find(v=>v.id === item.versionId && v.url === item.url);
+        if(item.projectId !== project.id || !image || characterVersionIssue(src,image)){
+            throw new Error('项目参考图已变化，请刷新后重新选择。');
+        }
+        reuse={card:src,image};
+        metaMode = 'none';
+    }
     if(target){
-        await saveSegmentReferenceImage(target,item.url,'library',item.drama_meta?.visual_description);
+        await saveSegmentReferenceImage(target,item.url,'library',item.drama_meta?.visual_description,'',reuse);
         finishLibrarySelection(item);
         return;
     }
     if(stage !== 'assets' || !scriptApproved()) return;
     let asset = assetDirty() ? saveAssetDefinition() : selectedAsset();
     if(!asset) return;
-    const versionId = addVersion(item.url,asset,'library');
+    if(item.source === 'project'){
+        const existing = asset.versions.find(v=>v.url === item.url);
+        const issue = characterVersionIssue(asset,existing);
+        if(issue) throw new Error(issue);
+        if(asset.imageTask || asset.imageRequest) throw new Error('该资产正在生成图片，请等任务结束后再选图。');
+        if(existing && asset.storyEvidence && !imageMatchesStyle(existing,asset)) throw new Error('该历史图片不适用于当前关键证据。');
+    }
+    const versionId = addVersion(item.url,asset,'library',undefined,reuse);
     asset = selectedAsset();
-    if(asset && versionId && asset.adopted !== versionId){
+    if(asset && versionId && (asset.adopted !== versionId || asset.referenceMode === 'text' || !imageMatchesStyle(storedImage(asset),asset))){
         withAsset({...asset,adopted:versionId,referenceMode:'image',adoptedStyleOverride:project.style});
         asset = selectedAsset();
     }
     const meta = item.drama_meta || {};
     const version = asset?.versions?.find(v=>v.id === versionId);
-    if(version && meta.visual_description && !needsAutoReferenceAppearance(asset,version)){
+    if(version && meta.visual_description && !needsAutoReferenceAppearance(asset,version) && !(reuse && asset.kind==='scene')){
         storeReferenceAppearance(asset.id,version,clean(meta.visual_description,600));
         asset = selectedAsset();
     }
@@ -4122,7 +4317,7 @@ async function adoptLibraryPickerItem(item,metaMode = 'fill'){
     finishLibrarySelection(item);
     renderAssets();
     if(version) await readSelectedAppearance(asset.id,version.id);
-    message('已采用素材库参考图。');
+    message(item.source === 'project' ? '已采用项目图片「'+item.name+'」，原资产不变。' : '已采用素材库参考图。');
 }
 function finishLibrarySelection(item){
     if(item.source === 'library' && item.id){
@@ -4141,11 +4336,12 @@ async function toggleLibraryPickerFavorite(item){
     renderLibraryPicker();
 }
 function renderLibraryPicker(){
-    const all = libraryImages || [];
     const st = libraryPickerState;
+    const inProject = st.scope === 'project';
+    const loading = !inProject && st.loading;
     const currentAsset = st.segmentTarget ? project.assets.find(a=>a.id === st.segmentTarget.assetId) : selectedAsset();
     const adopt = item=>{
-        if(st !== libraryPickerState) return;
+        if(st !== libraryPickerState || item.pickerKey !== st.selectedKey || $('libraryPickerDetail').querySelector('.lib-adopt')?.disabled || !$('libraryPickerDialog').open) return;
         return run(async()=>{
             try { await adoptLibraryPickerItem(item,st.metaMode); }
             catch(error){
@@ -4154,28 +4350,34 @@ function renderLibraryPicker(){
             }
         });
     };
-    set('libraryPickerTitle',(st.segmentTarget ? '仅为本段选图' : '从素材库挑选并复用')+(currentAsset ? ' · '+currentAsset.name : ''));
-    const counts = {
-        all:all.length,
-        favorites:all.filter(i=>i.favorite).length,
-        character:all.filter(i=>i.source === 'library' && i.asset_role === 'character').length,
-        scene:all.filter(i=>i.source === 'library' && i.asset_role === 'scene').length,
-        prop:all.filter(i=>i.source === 'library' && i.asset_role === 'prop').length,
-        local:all.filter(i=>i.source === 'local').length,
-    };
-    const tabs = [
-        ['character','人物 '+counts.character],
-        ['favorites','★ 收藏 '+counts.favorites],
-        ['scene','场景 '+counts.scene],
-        ['prop','道具 '+counts.prop],
-        ['all','全部 '+counts.all],
-        ['local','本地上传 '+counts.local],
-    ];
-    $('libraryPickerTabs').replaceChildren(...tabs.map(([id,label])=>{
-        const btn = button(label,()=>{ st.tab = id; st.tag = ''; renderLibraryPicker(); });
-        btn.setAttribute('aria-pressed',String(st.tab === id));
-        return btn;
-    }));
+    set('libraryPickerTitle',(st.segmentTarget ? '仅为本段选图' : '选择参考图')+(currentAsset ? ' · '+currentAsset.name : ''));
+    const all = loading ? [] : libraryPickerList();
+    const scopes = [['project','本项目 '+st.images.length],['library','全库与上传']];
+    $('libraryPickerSources').replaceChildren(...scopes.map(([id,title])=>button(title,()=>{
+        if(id !== st.scope) changeLibraryScope(id).catch(error=>set('libraryPickerSub',error.message));
+    },st.scope === id)));
+    const tabs = [['character','人物'],['scene','场景'],['prop','物品'],['all','全部']];
+    if(!inProject) tabs.push(['favorites','★ 收藏'],['local','本地上传']);
+    const count = id=>all.filter(i=>id === 'all' || (id === 'favorites' ? i.favorite : id === 'local' ? i.source === 'local' : i.asset_role === id)).length;
+    $('libraryPickerTabs').replaceChildren(...tabs.map(([id,label])=>button(label+' '+count(id),()=>{
+        st.tab = id; st.tag = st.selectedKey = '';
+        if(id !== 'character') st.gender = $('libraryPickerGender').value = '';
+        $('libraryPickerGrid').scrollTop = 0;
+        renderLibraryPicker();
+    },st.tab === id)));
+    const episode = $('libraryPickerEpisode');
+    episode.hidden = !inProject;
+    if(inProject){
+        episode.replaceChildren(choice('全部集数',''),...project.episodes.map((ep,i)=>choice('第 '+(i+1)+' 集'+(ep.title ? ' · '+ep.title : ''),String(i+1))));
+        episode.value = st.episode;
+    }
+    $('libraryPickerGender').hidden = inProject;
+    $('libraryPickerStyle').hidden = inProject;
+    $('libraryPickerSearch').placeholder = inProject ? '搜索项目里的名称、集数或描述' : '搜索名称、标签、声线、来源项目';
+    $('libraryPickerSort').replaceChildren(
+        inProject ? choice('相近名称优先','related') : choice('收藏优先','fav'),
+        choice(inProject ? '使用集数最多' : '复用最多','use'),choice('最新图片','new'),choice('名称排序','name'));
+    $('libraryPickerSort').value = st.sort;
     const styles = [...new Set(all.map(i=>i.drama_meta?.style).filter(Boolean))];
     $('libraryPickerStyle').replaceChildren(choice('全部画风',''),...styles.map(s=>choice(s,s)));
     $('libraryPickerStyle').value = styles.includes(st.style) ? st.style : '';
@@ -4195,58 +4397,96 @@ function renderLibraryPicker(){
             return btn;
         }));
     }
-    const items = filteredLibraryPickerItems();
-    set('libraryPickerSub','共 '+items.length+' 张匹配素材 · '+(st.segmentTarget
-        ? '仅固定本段图片，其他段落和资产设定保持不变' : '双击图片或点击右侧「采用这张参考图」即可复用'));
-    if(!items.some(i=>i.pickerKey === st.selectedKey)) st.selectedKey = items[0]?.pickerKey || '';
-    const selected = items.find(i=>i.pickerKey === st.selectedKey) || null;
+    const items = loading ? [] : filteredLibraryPickerItems();
+    const grid = $('libraryPickerGrid');
+    const detail = $('libraryPickerDetail');
+    set('libraryPickerSub',loading ? '正在加载素材库…' : '共 '+items.length+' 张 · '+(st.segmentTarget
+        ? '只替换本段参考图' : inProject ? '可直接选用其他集的图片，无需先存入素材库' : '选中图片后点击采用，或双击图片'));
     if(!items.length){
-        $('libraryPickerGrid').replaceChildren(node('p','当前筛选条件下没有素材。可切换分类标签、清空关键词，或先在资产页点击「存入素材库」收录好图。','muted'));
-    } else {
-        $('libraryPickerGrid').replaceChildren(...items.map(item=>{
-            const card = node('div',null,'lib-card');
-            card.tabIndex = 0;
-            card.setAttribute('role','button');
-            card.setAttribute('aria-pressed',String(item.pickerKey === st.selectedKey));
-            card.addEventListener('click',()=>{ st.selectedKey = item.pickerKey; renderLibraryPicker(); });
-            card.addEventListener('dblclick',()=>adopt(item));
-            const thumb = node('div',null,'lib-card-thumb');
-            const img = node('img');
-            img.src = item.url; img.alt = item.name || '参考图'; img.loading = 'lazy';
-            thumb.append(img);
-            if(item.source === 'library'){
-                const fav = button(item.favorite ? '★' : '☆',event=>{ event.stopPropagation(); run(()=>toggleLibraryPickerFavorite(item)); },'lib-card-fav'+(item.favorite ? ' active' : ''));
-                fav.title = item.favorite ? '取消收藏' : '加入收藏精选';
-                card.append(fav);
-            }
-            const info = node('div',null,'lib-card-info');
-            const pills = node('div',null,'lib-card-pills');
-            pills.append(node('span',LIBRARY_ROLE_LABELS[item.asset_role] || '通用','lib-pill role-'+(item.asset_role || 'general')));
+        st.selectedKey = '';
+        const empty = node('div',null,'lib-picker-empty');
+        empty.append(node('p',loading ? '正在加载…' : inProject ? '没有匹配的项目图片。' : '没有匹配的素材。','muted'));
+        if(!loading){
+            if(st.query || st.episode || st.tag || st.gender || st.style) empty.append(button('清空筛选',()=>{
+                resetLibraryFilters(st); renderLibraryPicker();
+            }));
+            else empty.append(button(inProject ? '去全库选图' : '查看本项目',()=>run(()=>changeLibraryScope(inProject ? 'library' : 'project'))));
+        }
+        grid.replaceChildren(empty);
+        detail.replaceChildren(node('p','选中图片后可在这里预览。','muted'));
+        return;
+    }
+    // Keep the grid mounted while selecting. Rebuilding it used to steal double-clicks and scroll position.
+    const cards = new Map();
+    function select(item){
+        cards.get(st.selectedKey)?.setAttribute('aria-pressed','false');
+        st.selectedKey = item.pickerKey;
+        cards.get(st.selectedKey)?.setAttribute('aria-pressed','true');
+        renderLibraryDetail(item,adopt);
+    }
+    grid.replaceChildren(...items.map(item=>{
+        const card = node('div',null,'lib-card');
+        cards.set(item.pickerKey,card);
+        card.tabIndex = 0;
+        card.setAttribute('role','button');
+        card.setAttribute('aria-label',[item.name,item.where,item.categoryName].filter(Boolean).join(' · '));
+        card.setAttribute('aria-pressed','false');
+        card.addEventListener('click',()=>select(item));
+        card.addEventListener('dblclick',()=>adopt(item));
+        card.addEventListener('keydown',event=>{
+            if(event.target !== card || !['Enter',' '].includes(event.key)) return;
+            event.preventDefault(); select(item);
+        });
+        const thumb = node('div',null,'lib-card-thumb');
+        const img = node('img');
+        img.alt = item.name || '参考图'; img.loading = 'lazy'; img.src = item.url;
+        thumb.append(img);
+        if(item.source === 'library' && item.id){
+            const fav = button(item.favorite ? '★' : '☆',event=>{ event.stopPropagation(); run(()=>toggleLibraryPickerFavorite(item)); },item.favorite);
+            fav.className = 'lib-card-fav'+(item.favorite ? ' active' : '');
+            fav.title = item.favorite ? '取消收藏' : '加入收藏';
+            fav.setAttribute('aria-label',fav.title);
+            fav.addEventListener('dblclick',event=>event.stopPropagation());
+            thumb.append(fav);
+        }
+        if(inProject) thumb.append(node('span',(item.state === '已采用' ? '原资产采用' : item.state)+' · V'+item.versionNumber,'lib-card-version'));
+        const info = node('div',null,'lib-card-info');
+        const name = node('strong',item.name || '参考图');
+        name.title = item.name || '';
+        const pills = node('div',null,'lib-card-pills');
+        pills.append(node('span',item.asset_role === 'prop' ? '物品' : LIBRARY_ROLE_LABELS[item.asset_role] || '通用','lib-pill role-'+(item.asset_role || 'general')));
+        if(inProject){
+            const source = node('small',item.where,'lib-card-episodes');
+            source.title = item.where;
+            pills.append(source);
+        } else {
             if(item.drama_meta?.gender) pills.append(node('span',item.drama_meta.gender,'lib-pill'));
             if(item.drama_meta?.style) pills.append(node('span',item.drama_meta.style,'lib-pill'));
             if(libraryItemHasReusableMeta(item)) pills.append(node('span','含资料','lib-pill meta-ok'));
             if(item.use_count) pills.append(node('span','复用'+item.use_count,'lib-pill'));
-            info.append(node('strong',item.name || '参考图'),pills);
-            card.append(thumb,info);
-            return card;
-        }));
-    }
+        }
+        info.append(name,pills);
+        card.append(thumb,info);
+        return card;
+    }));
+    select(items.find(i=>i.pickerKey === st.selectedKey) || items[0]);
+}
+function renderLibraryDetail(selected,adopt){
     const detail = $('libraryPickerDetail');
-    if(!selected){
-        detail.replaceChildren(node('p','在左侧选择一张素材查看详情与复用资料。','muted'));
-        return;
-    }
+    const st = libraryPickerState;
+    const inProject = selected.source === 'project';
     const meta = selected.drama_meta || {};
     const preview = node('img');
     preview.src = selected.url; preview.alt = selected.name || '参考图';
     const metaBox = node('div',null,'lib-picker-meta');
-    const summaryParts = [LIBRARY_ROLE_LABELS[selected.asset_role] || '通用',selected.categoryName,meta.gender,meta.age_group,meta.style].filter(Boolean);
+    const summaryParts = [selected.asset_role === 'prop' ? '物品' : LIBRARY_ROLE_LABELS[selected.asset_role] || '通用',selected.categoryName,meta.gender,meta.age_group,meta.style].filter(Boolean);
     metaBox.append(node('strong',selected.name || '参考图'),node('small',summaryParts.join(' · ')));
+    if(inProject) metaBox.append(node('small','使用集数 · '+selected.where));
     if(selected.tags?.length) metaBox.append(node('small','标签：'+selected.tags.join(' / ')));
-    if(meta.source_project) metaBox.append(node('small','来源项目：'+meta.source_project));
+    if(!inProject && meta.source_project) metaBox.append(node('small','来源项目：'+meta.source_project));
     if(meta.voice) metaBox.append(node('small','固定声线：'+meta.voice));
     if(meta.description) metaBox.append(node('small','角色/资产设定'),node('p',meta.description));
-    if(meta.visual_description) metaBox.append(node('small','已保存识图外观（复用免重复识图）'),node('p',meta.visual_description));
+    if(meta.visual_description) metaBox.append(node('small','该版本外观记录'),node('p',meta.visual_description));
     const hasMeta = libraryItemHasReusableMeta(selected);
     const modeLabel = node('label','资料复用方式');
     const modeSelect = node('select');
@@ -4259,26 +4499,52 @@ function renderLibraryPicker(){
     modeSelect.disabled = !hasMeta;
     modeSelect.addEventListener('change',()=>{ st.metaMode = modeSelect.value; });
     modeLabel.append(modeSelect);
-    const adoptBtn = button(st.segmentTarget ? '仅本段使用这张图' : '采用这张参考图',()=>adopt(selected),'primary');
-    detail.replaceChildren(preview,metaBox,...(st.segmentTarget ? [] : [modeLabel]),adoptBtn);
+    const label = st.segmentTarget ? '仅本段使用这张图' : '采用这张参考图';
+    const adoptBtn = button(label,()=>adopt(selected));
+    adoptBtn.className = 'primary lib-adopt';
+    const target = st.segmentTarget ? null : selectedAsset();
+    const current = target && activeVersion(target)?.url === selected.url && !characterVersionIssue(target,activeVersion(target));
+    if(inProject && current){
+        adoptBtn.textContent = '当前已采用';
+        adoptBtn.disabled = true;
+    }
+    preview.addEventListener('error',()=>{
+        adoptBtn.disabled = true;
+        adoptBtn.textContent = '图片加载失败，请换一张';
+    });
+    const actions = node('div',null,'lib-picker-actions');
+    if(!st.segmentTarget){
+        if(inProject) actions.append(node('small','只换参考图，保留目标资产的名称、设定和声线。','muted'));
+        else actions.append(modeLabel);
+    }
+    actions.append(adoptBtn);
+    const zoom = button('',()=>{
+        $('assetFullImage').src = selected.url;
+        $('assetFullImage').alt = preview.alt;
+        set('assetImageViewerTitle',preview.alt);
+        $('assetImageViewer').showModal();
+    });
+    zoom.className = 'lib-picker-zoom';
+    zoom.setAttribute('aria-label','放大预览 '+preview.alt);
+    zoom.append(preview,node('span','放大'));
+    detail.replaceChildren(zoom,metaBox,actions);
+    detail.scrollTop = 0;
 }
 async function pickImages(forceRefresh = false,segmentTarget = null){
-    await loadLibraryImages(forceRefresh);
     const asset = segmentTarget ? checkSegmentReferenceTarget(segmentTarget).asset : selectedAsset();
-    if(segmentTarget && !$('libraryPickerDialog')) throw new Error('请刷新页面后再为本段选图。');
-    if($('libraryPickerDialog')){
-        libraryPickerState = {
-            segmentTarget,
-            tab:asset && ['character','scene','prop'].includes(asset.kind) ? asset.kind : 'all',
-            query:'',gender:'',style:'',sort:'fav',tag:'',selectedKey:'',metaMode:'fill',
-        };
-        $('libraryPickerSearch').value = '';
-        $('libraryPickerGender').value = '';
-        $('libraryPickerSort').value = 'fav';
-        renderLibraryPicker();
-        if(!$('libraryPickerDialog').open) $('libraryPickerDialog').showModal();
+    const dialog = $('libraryPickerDialog');
+    if(dialog){
+        const images = projectPickerImages(asset);
+        const scope = images.some(i=>i.assetId !== asset?.id || i.url !== activeVersion(asset)?.url) || (segmentTarget && images.length)
+            ? 'project' : 'library';
+        libraryPickerState = {segmentTarget,projectId:project.id,targetId:asset?.id,images,scope:'',request:0};
+        if(!dialog.open) dialog.showModal();
+        await changeLibraryScope(scope,forceRefresh);
+        if(segmentTarget) checkSegmentReferenceTarget(segmentTarget);
         return;
     }
+    if(segmentTarget) throw new Error('请刷新页面后再为本段选图。');
+    await loadLibraryImages(forceRefresh);
     $('libraryImages').replaceChildren(choice('选择图片',''),...libraryImages.map(item => choice(item.name || '参考图',item.url)));
     $('libraryLabel').hidden = false;
 }
@@ -4636,6 +4902,30 @@ function renderVideoTiming(segment,episode = selectedEpisode()){
         summaryEl.textContent = '本集已成片 '+doneSegs.length+'/'+segs.length+' 段（新生成视频将自动汇总累计与平均耗时）。';
     }
 }
+function renderTelaSampling(taskId,version,working){
+    const box = $('telaSampling'), player = $('telaSamplingVideo');
+    if(!box || !player) return;
+    const visible = working && /^tela_[0-9a-f]{16}$/.test(taskId || '') && /^\d{1,24}$/.test(version || '');
+    const key = visible ? taskId+'-'+version : '';
+    if((player.dataset.previewKey || '') === key) return;
+    player.dataset.previewKey = key;
+    box.hidden = true;
+    player.onloadeddata = player.onerror = null;
+    if(!key){
+        player.pause();
+        player.removeAttribute('src');
+        player.load();
+        return;
+    }
+    player.muted = true;
+    player.onloadeddata = ()=>{
+        if(player.dataset.previewKey !== key) return;
+        box.hidden = false;
+        player.play().catch(()=>{});
+    };
+    player.onerror = ()=>{ if(player.dataset.previewKey === key) box.hidden = true; };
+    player.src = '/api/canvas-video/tela/'+taskId+'/preview?v='+version;
+}
 function renderVideoTask(segment){
     const output = adoptedOutput(segment);
     const work = videoWorkFor(segment);
@@ -4657,6 +4947,7 @@ function renderVideoTask(segment){
         !working && segment.lastError, state === 'idle' ? '提交后可在这里查看进度和成片。' : ''].filter(Boolean).join(' · ');
     const card = $('videoTaskCard');
     card.dataset.state = state;
+    renderTelaSampling(job?.externalJobId || segment.task?.externalJobId || taskId,progress?.telaPreview,state === 'running');
     card.classList.toggle('is-empty',!output && !segment.storyboard);
     $('videoTaskMeter').hidden = !working && state !== 'succeeded';
     const meter = $('videoTaskProgress');
@@ -4687,15 +4978,15 @@ function checkSegmentReferenceTarget(target){
     return {segment,asset};
 }
 // 追加候选图和固定本段版本一次写入，避免首张图自动变成其他集的默认图。
-function saveSegmentReferenceImage(target,url,sourceKind,description = '',filename = ''){
+function saveSegmentReferenceImage(target,url,sourceKind,description = '',filename = '',reuse){
     const {segment,asset} = checkSegmentReferenceTarget(target);
     if(!localMedia(url)) throw new Error('未取得有效的本地图片。');
     const draft = readSegmentDraft(segment);
     const existing = asset && asset.versions.find(v=>v.url === url);
     // Library metadata cannot describe conflicts with this project's shots.
     const look = asset && ['character','scene'].includes(asset.kind) ? '' : clean(description,600);
-    const version = existing || {id:uid(),url,sourceKind,createdAt:Date.now(),style:project.style,
-        ...(look ? {visualDescription:look,visualDescriptionUrl:url} : {})};
+    const version = projectImageVersion(asset,existing || {id:uid(),url,sourceKind,createdAt:Date.now(),style:project.style,
+        ...(look ? {visualDescription:look,visualDescriptionUrl:url} : {})},reuse);
     let card = asset;
     if(!card){
         const base = clean(filename.replace(/\.[^.]+$/u,'').trim() || '参考图',40);
@@ -4704,7 +4995,8 @@ function saveSegmentReferenceImage(target,url,sourceKind,description = '',filena
         card = {...newAsset({kind:'prop',name,description:'段落手动上传的参考图：'+name,propRole:'manual'}),
             adopted:version.id,referenceMode:'image',adoptedStyleOverride:project.style};
     }
-    const assets = asset ? project.assets.map(a=>a === asset && !existing ? {...a,versions:[...a.versions,version]} : a)
+    const assets = asset ? project.assets.map(a=>a === asset && existing!==version
+        ? {...a,versions:existing ? a.versions.map(v=>v===existing ? version : v) : [...a.versions,version]} : a)
         : [...project.assets,{...card,versions:[version]}];
     const revised = {...draft,assets:asset ? draft.assets : [...draft.assets,card.id],
         versions:{...draft.versions,[card.id]:version.id}};
@@ -5890,10 +6182,105 @@ function populateTelaSelect(id,items,{emptyLabel = '',currentValue = '',preferH3
     if(cur && [...el.options].some(o=>o.value === cur)) el.value = cur;
     else if(opts.length) el.value = opts[0].value;
 }
-function fillTelaPresetFields(modelId){
+function telaStageSteps(){
+    const knots = value('telaKnots').trim();
+    if(knots){
+        const list = knots.split(',').map(part=>part.trim() ? Number(part) : NaN);
+        if(list.length < 2 || list[0] > 1 || list.at(-1) !== 0 ||
+            list.some((v,i)=>!Number.isFinite(v) || (i && v >= list[i-1]))) return 0;
+        return list.length-1;
+    }
+    const n = Number(value('telaSteps'));
+    return Number.isInteger(n) && n > 0 && n <= 50 ? n : 0;
+}
+function telaStageRange(stage,n){
+    if(!n) return null;
+    if(stage.mode === 'all') return [1,n];
+    if(stage.mode === 'first50') return [1,Math.ceil(n/2)];
+    if(stage.mode === 'last50') return [Math.floor(n/2)+1,n];
+    if(stage.mode === 'last30') return [n-Math.ceil(n*3/10)+1,n];
+    if(stage.mode === 'custom' && Number.isInteger(stage.start) && Number.isInteger(stage.end) &&
+        stage.start >= 1 && stage.start <= stage.end && stage.end <= n) return [stage.start,stage.end];
+    return null;
+}
+function readTelaStage(id,validate = false){
+    const stage = {mode:value(id) ? value(id+'Stage') : 'all'};
+    if(stage.mode === 'custom'){
+        stage.start = Number(value(id+'Start'));
+        stage.end = Number(value(id+'End'));
+    }
+    if(validate && stage.mode !== 'all'){
+        const n = telaStageSteps();
+        const name = id === 'telaLora' ? 'LoRA 1' : 'LoRA 2';
+        if(!n) throw new Error(name+' 请选择 1～50 步，或填写以 0 结束的递减时间表。');
+        if(!telaStageRange(stage,n)) throw new Error(name+' 的起止步数须在第 1～'+n+' 步内，且起步不晚于结束步。');
+    }
+    return stage;
+}
+function fillTelaStage(id,stage){
+    const select = $(id+'Stage'), mode = $(id+'Mode');
+    select.value = stage?.mode || 'all';
+    mode.dataset.fullMode = select.value === 'all' ? mode.value : 'fold';
+    $(id+'Start').value = String(stage?.start ?? 1);
+    $(id+'End').value = String(stage?.end ?? (telaStageSteps() || 1));
+}
+function syncTelaStages(){
+    const n = telaStageSteps();
+    let active = false;
+    for(const id of ['telaLora','telaLora2']){
+        const select = $(id+'Stage'), mode = $(id+'Mode'), out = $(id+'Range'), track = $(id+'Track');
+        select.disabled = !value(id);
+        if(select.disabled) select.value = 'all';
+        const stage = readTelaStage(id);
+        const partial = stage.mode !== 'all';
+        if(partial){
+            mode.value = 'branch';
+            active = true;
+        }else if(mode.disabled){
+            mode.value = mode.dataset.fullMode || 'fold';
+        }
+        mode.disabled = partial;
+        mode.title = partial ? '分阶段自动使用 branch，选择全程生效后可切换模式' : '';
+        $(id+'Custom').hidden = stage.mode !== 'custom';
+        $(id+'Start').max = $(id+'End').max = String(n || 1);
+        const range = telaStageRange(stage,n);
+        out.toggleAttribute('data-invalid',partial && !range);
+        out.textContent = select.disabled ? '未使用' : !n ? (partial ? '请核对步数或时间表' : '全程生效')
+            : !range ? '请填写 1～'+n+' 内的有效步数'
+            : '第 '+(range[0] === range[1] ? range[0] : range.join('～'))+' 步 / 共 '+n+' 步';
+        track.replaceChildren();
+        if(!select.disabled && range && n <= 64){
+            for(let i=1;i<=n;i++){
+                const tick = document.createElement('i');
+                if(i>=range[0] && i<=range[1]) tick.className = 'on';
+                track.append(tick);
+            }
+        }
+    }
+    $('telaStageHint').hidden = !active;
+}
+function bindTelaStages(){
+    for(const id of ['telaLora','telaLora2']){
+        $(id+'Mode').addEventListener('change',event=>{
+            event.target.dataset.fullMode = event.target.value;
+        });
+        $(id+'Stage').addEventListener('change',()=>{
+            if(value(id+'Stage') === 'custom' && $(id+'Custom').hidden){
+                $(id+'Start').value = '1';
+                $(id+'End').value = String(telaStageSteps() || 1);
+            }
+            syncTelaStages();
+        });
+        for(const suffix of ['Start','End']) $(id+suffix).addEventListener('input',syncTelaStages);
+    }
+    for(const key of ['telaLora','telaLora2','telaSampler','telaSteps','telaKnots','telaShift']){
+        $(key).addEventListener('input',syncTelaSamplingHint);
+    }
+}
+function fillTelaPresetFields(modelId,override){
     const cfg = telaBackendState?.config;
     const models = telaBackendState?.models || {};
-    const preset = cfg?.presets?.[modelId] || {};
+    const preset = override || cfg?.presets?.[modelId] || {};
     populateTelaSelect('telaCheckpoint',models.diffusion_models,{currentValue:preset.checkpoint || ''});
     populateTelaSelect('telaTextEncoder',models.text_encoders,{currentValue:preset.text_encoder || 'qwen3vl_32b_minimax_h3_int4.safetensors'});
     populateTelaSelect('telaLora',models.loras,{emptyLabel:'不使用 LoRA（--lora none）',currentValue:preset.lora || ''});
@@ -5908,17 +6295,25 @@ function fillTelaPresetFields(modelId){
     if($('telaKnots')) $('telaKnots').value = preset.knots || '';
     if($('telaSteps')) $('telaSteps').value = preset.steps ? String(preset.steps) : '';
     if($('telaRefModifier')) $('telaRefModifier').value = preset.ref_modifier || 'match';
+    for(const id of ['telaLora','telaLora2']) $(id+'Mode').disabled = false;
     const isRef = modelId === 'tela-ref2va-int8';
     $('telaQuickPika').hidden = !isRef;
+    if($('telaQuickPika8')) $('telaQuickPika8').hidden = !isRef;
+    fillTelaStage('telaLora',preset.lora_stage);
+    fillTelaStage('telaLora2',preset.lora2_stage);
     syncTelaSamplingHint();
 }
 function syncTelaSamplingHint(){
+    syncTelaStages();
     const knots = value('telaKnots').trim();
     const steps = knots ? Math.max(0, knots.split(',').filter(k=>k.trim()).length-1) : Number(value('telaSteps'));
     const current = (knots ? '时间表优先，' : '') + (steps ? steps+' 步' : '默认步数') + ' · '+value('telaSampler').toUpperCase();
     const ref = value('telaModel') === 'tela-ref2va-int8';
     const pika = ref && /pika_h3_flex_ref2va_v1_bf16[.]safetensors$/i.test(value('telaLora'));
-    const guide = pika ? 'Pika Flex 推荐使用「填入 Pika Flex 6 步」的专用时间表、LCM、CFG 1、Shift 12/3。'
+    const schedule = pika ? knots.replace(/\s/g,'') : '';
+    $('telaQuickPika').ariaPressed = String(schedule === telaPikaKnots[6]);
+    if($('telaQuickPika8')) $('telaQuickPika8').ariaPressed = String(schedule === telaPikaKnots[8]);
+    const guide = pika ? (knots ? 'Pika Flex 按已填入的时间表采样。' : 'Pika Flex 使用自定义步数，Shift '+value('telaShift')+'。')
         : ref ? 'Ref2VA 支持 0～8 张参考图。请按所选 Ref2VA 加速 LoRA 的配方设置采样器和步数。'
         : 'FL2VA 文生视频支持同步音频。请使用匹配的 FL2VA LoRA。';
     set('configStatus',current+'。'+guide);
@@ -5948,40 +6343,123 @@ function applyTelaQuickTurbo(){
     if($('telaSteps')) $('telaSteps').value = '8';
     if($('telaKnots')) $('telaKnots').value = isRef ? '' : '1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0';
     if($('telaCfg')) $('telaCfg').value = '1.0';
-    if($('telaShift')) $('telaShift').value = '6/3';
+    if($('telaShift') && !isRef) $('telaShift').value = '6/3';
+    fillTelaStage('telaLora');
+    syncTelaSamplingHint();
     set('configStatus','已自动挂载加速 LoRA「'+turboLora+'」（权重 1.0 · fold · 8 步），点击「保存生成线路」即可生效！');
 }
-function applyTelaPikaPreset(){
+// Both schedules use the same Ref2VA V1 adapter. The extended schedule adds two midpoints.
+const telaPikaKnots = {
+    6: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
+    8: '1.0,0.972973,0.923077,0.8,0.685714,0.571429,0.333333,0.166667,0.0'
+};
+function applyTelaPikaPreset(steps = 6){
     if(value('telaModel') !== 'tela-ref2va-int8') return;
     const pika = telaBackendState?.models?.loras?.find(item=>/pika_h3_flex_ref2va_v1_bf16\.safetensors$/i.test(item.value));
     if(!pika){
         set('configStatus','未找到 Pika H3 Flex Ref2VA LoRA。请将权重放入模型目录的 loras 子文件夹后刷新模型列表。');
         return;
     }
+    const shift = value('telaLora') === pika.value && value('telaShift').trim() || '12/3';
     $('telaLora').value = pika.value;
     $('telaLoraWeight').value = '1.0';
     $('telaLoraMode').value = 'fold';
     $('telaSampler').value = 'lcm';
     $('telaCfg').value = '1.0';
-    $('telaShift').value = '12/3';
-    $('telaSteps').value = '6';
-    $('telaKnots').value = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';
+    $('telaShift').value = shift;
+    $('telaSteps').value = String(steps);
+    $('telaKnots').value = telaPikaKnots[steps];
     $('telaSpark').value = 'on';
-    set('configStatus','已填入 Pika Flex 6 步时间表、LCM、CFG 1、Shift 12/3 和 Spark。保留第二 LoRA，保存后生效。');
+    fillTelaStage('telaLora');
+    syncTelaSamplingHint();
+    set('configStatus','已填入 Pika Flex '+steps+' 步时间表、LCM、CFG 1、Shift '+shift+' 和 Spark。保留第二 LoRA，保存后生效。');
+}
+let telaReleaseOffer = null;
+let telaReleasePending = false;
+function resetTelaUpdate(data){
+    telaReleaseOffer = null;
+    const local = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+    const check = $('checkTelaRelease');
+    $('installTelaRelease').hidden = true;
+    check.hidden = !local || data.github_updates === false;
+    check.disabled = !data.github_updates || telaReleasePending;
+    const ver = /[\\/]v(\d+\.\d+\.\d+)-cu\d+[^\\/]*[\\/]bin[\\/]tela\.exe$/i.exec(data.config?.tela_exe || '');
+    const text = check.hidden ? '请在 Windows 电脑上通过 localhost 更新 Tela。'
+        : !data.github_updates ? '请在任务结束后重启画布服务，再检查 Tela 更新。'
+        : telaReleasePending ? '正在处理 Tela 更新…'
+        : ver ? '已选 Tela v'+ver[1] : 'Tela · GitHub 正式版';
+    set('telaReleaseStatus',text);
 }
 async function installTelaRelease(){
-    const button = $('installTelaRelease');
-    button.disabled = true;
-    set('configStatus','正在从 Tela 官方 GitHub 下载及校验安装包。请保持页面打开。');
+    if(telaReleasePending || !telaBackendState?.github_updates) return;
+    const offer = telaReleaseOffer;
+    const request = configRequest;
+    const check = $('checkTelaRelease'), install = $('installTelaRelease');
+    const active = ()=>request === configRequest && value('generationRoute') === 'tela';
+    if(offer && value('telaExe').trim() !== offer.tela_exe){
+        set('telaReleaseStatus','程序路径已改动，请先保存生成线路后再检查。');
+        install.hidden = true;
+        telaReleaseOffer = null;
+        return;
+    }
+    const controls = ['saveConfig','telaRefreshModels','resetTelaBaseline','telaExe','workflowKind','generationRoute']
+        .map(id=>$(id)).filter(Boolean).filter(el=>!el.disabled);
+    telaReleasePending = true;
+    check.disabled = install.disabled = true;
+    if(offer) controls.forEach(el=>{ el.disabled = true; });
+    set('telaReleaseStatus',offer ? '正在从 GitHub 下载、校验并安装，请保持页面打开…' : '正在检查 GitHub 正式版…');
+    let watching = Boolean(offer), timer;
+    async function progress(){
+        if(!watching || !active()) return;
+        try {
+            const {received,total} = await api('/api/tela/update-progress',post({}));
+            if(watching && active() && total === offer.size){
+                set('telaReleaseStatus',received >= total ? '正在校验安装包并验证版本…'
+                    : 'GitHub 下载 '+Math.floor(100*received/total)+'% · '+Math.floor(received/1048576)+' / '+Math.ceil(total/1048576)+' MiB');
+            }
+        } catch { /* The installation request reports the final result. */ }
+        if(watching && active()) timer = setTimeout(progress,2000);
+    }
+    if(offer) timer = setTimeout(progress,1200);
     try {
-        const result = await api('/api/tela/install',post({}));
-        $('telaExe').value = result.tela_exe;
-        if(telaBackendState?.config) telaBackendState.config.tela_exe = result.tela_exe;
-        set('configStatus','Tela '+result.version+' 已安装并选中，新提交的任务会使用此版本。');
+        const result = await api(offer ? '/api/tela/install' : '/api/tela/check-update',post(offer || {}));
+        if(offer){
+            if(telaBackendState?.config) telaBackendState.config.tela_exe = result.tela_exe;
+            $('telaExe').value = result.tela_exe;
+        }
+        if(!active()) return;
+        install.hidden = true;
+        telaReleaseOffer = null;
+        if(offer){
+            set('telaReleaseStatus','已切换到 Tela v'+result.version+'。'+(result.cleanup || ''));
+            return;
+        }
+        const current = result.current ? '当前 v'+result.current : '尚未安装';
+        const summary = current+' · 最新 v'+result.version;
+        if(!result.available){
+            set('telaReleaseStatus',summary+' · 无需更新');
+        } else if(result.busy){
+            set('telaReleaseStatus',summary+'。请等当前批次结束后再检查。');
+        } else if(value('telaExe').trim() !== result.tela_exe){
+            set('telaReleaseStatus','程序路径已改动，请先保存生成线路后再检查。');
+        } else {
+            set('telaReleaseStatus',current+' · '+result.variant+' · '+Math.ceil(result.size/1048576)+' MiB');
+            install.textContent = (result.current ? '更新至 ' : '安装 ')+'v'+result.version;
+            install.hidden = false;
+            telaReleaseOffer = result;
+        }
     } catch(error){
-        set('configStatus','Tela 安装失败。'+error.message);
+        if(!active()) return;
+        telaReleaseOffer = null;
+        install.hidden = true;
+        set('telaReleaseStatus',(offer ? '更新未完成。' : '检查失败。')+error.message);
     } finally {
-        button.disabled = false;
+        watching = false;
+        clearTimeout(timer);
+        telaReleasePending = false;
+        check.disabled = install.disabled = false;
+        if(offer) controls.forEach(el=>{ el.disabled = false; });
+        if(!active() && telaBackendState) resetTelaUpdate(telaBackendState);
     }
 }
 function telaDramaMegapixels(options){
@@ -6010,7 +6488,153 @@ function syncTelaDramaSize(){
     const {width,height} = telaDramaSize(ratio,mp);
     set('telaFrameSize',width+' × '+height+' · '+ratio);
 }
+// Named snapshots live outside the two engine defaults. Paths and project aspect stay local.
+const telaProfileKeys = [
+    'model','megapixels','audio','live_preview','checkpoint','text_encoder',
+    'lora','lora_weight','lora_mode','lora_stage','lora2','lora2_weight','lora2_mode','lora2_stage',
+    'steps','knots','sampler','cfg','shift','vram_budget','spark','ref_modifier'
+];
+let telaLibrary = null, telaRouteSnapshot = null, telaProfileId = '', telaProfileBusy = false;
+function telaProfileSnapshot(){
+    const data = collectTelaBackendPayload();
+    const raw = {...data.presets[data.default_model],model:data.default_model,
+        megapixels:Number(value('telaMegapixels')),audio:data.audio,live_preview:data.live_preview};
+    return Object.fromEntries(telaProfileKeys.map(key=>[key,raw[key]]));
+}
+function sameTelaProfile(a,b){
+    return !!a && !!b && telaProfileKeys.every(key=>JSON.stringify(a[key])===JSON.stringify(b[key]));
+}
+function selectedTelaProfile(){
+    return telaLibrary?.profiles.find(item=>item.id===telaProfileId);
+}
+function telaProfileMessage(text,error=false){
+    const out=$('telaProfileMessage');
+    out.textContent=text;
+    $('telaProfileNotice').hidden=!text;
+    $('telaProfileRestore').hidden=!text || error || !telaLibrary || !telaProfileDirty();
+    out.classList.toggle('error',error);
+}
+function renderTelaProfiles(id){
+    const select=$('telaProfile');
+    select.replaceChildren(choice('预设 · 当前线路',''),...telaLibrary.profiles.map(p=>choice('预设 · '+p.name,p.id)));
+    select.value=id || '';
+    telaProfileId=select.value;
+    $('telaProfileManage').disabled=!telaProfileId;
+    select.title=selectedTelaProfile()?.name || '切换已保存的参数预设';
+    $('telaProfiles').hidden=false;
+}
+function telaProfileDirty(){
+    try { return !sameTelaProfile(telaProfileSnapshot(),selectedTelaProfile()?.settings || telaRouteSnapshot); }
+    catch { return true; }
+}
+function markTelaProfileChanges(){
+    if(!telaLibrary) return;
+    const dirty=telaProfileDirty();
+    const name=selectedTelaProfile()?.name;
+    $('telaProfile').selectedOptions[0].textContent='预设 · '+(name || '当前线路')+(dirty?' *':'');
+    telaProfileMessage(dirty ? (name?'参数有改动，可另存或在管理中覆盖。':'参数有改动，可另存为新预设。')
+        : name ? '保存生成线路后用于新任务。' : '');
+}
+function switchTelaProfile(){
+    const id=value('telaProfile');
+    if(telaProfileDirty() && !confirm('放弃面板上尚未保存的调整并重新载入参数？')){
+        $('telaProfile').value=telaProfileId;
+        return;
+    }
+    const target=telaLibrary.profiles.find(p=>p.id===id)?.settings || telaRouteSnapshot;
+    $('telaModel').value=target.model;
+    $('telaMegapixels').value=String(target.megapixels);
+    $('telaAudio').value=target.audio;
+    $('telaLivePreview').value=target.live_preview?'on':'off';
+    $('telaVramBudget').value=target.vram_budget;
+    $('telaSpark').value=target.spark;
+    fillTelaPresetFields(target.model,target);
+    syncTelaDramaSize();
+    renderTelaProfiles(id);
+    telaProfileMessage(id?'已填入预设，保存生成线路后用于新任务。':'已恢复打开面板时的参数。');
+}
+async function loadTelaProfiles(request){
+    const origin=telaBackendState;
+    try {
+        telaRouteSnapshot=telaProfileSnapshot();
+        const library=await api('/api/tela/profiles',{cache:'no-store'});
+        if(request!==configRequest || origin!==telaBackendState) return;
+        if(!Array.isArray(library.profiles)) throw new Error('请更新画布后台。');
+        telaLibrary=library;
+        const match=library.profiles.find(p=>sameTelaProfile(telaRouteSnapshot,p.settings));
+        renderTelaProfiles(match?.id);
+        if(telaProfileDirty()) markTelaProfileChanges();
+    } catch(error){
+        if(request===configRequest && origin===telaBackendState)
+            telaProfileMessage('无法读取个人预设。'+error.message,true);
+    }
+}
+function openTelaProfileEditor(create){
+    const item=create?null:selectedTelaProfile();
+    if(!telaLibrary || (!create && !item)) return;
+    const dialog=$('telaProfileEditor');
+    dialog.dataset.action=create?'create':'rename';
+    set('telaProfileTitle',create?'另存为预设':'管理预设');
+    $('telaProfileName').value=item?.name || '';
+    $('telaProfileDelete').hidden=$('telaProfileReplace').hidden=create;
+    $('telaProfileError').hidden=true;
+    set('telaProfileSave',create?'保存预设':'重命名');
+    set('telaProfileInfo',create?'保存模型、LoRA、采样、像素数、音频、预览和显存等设置。画幅跟随项目，安装路径保持不变。'
+        :'重命名只改名称。覆盖参数会把面板中的设置写入这套预设。');
+    dialog.showModal();
+    $('telaProfileName').select();
+}
+async function writeTelaProfile(action){
+    if(telaProfileBusy || !telaLibrary) return;
+    const dialog=$('telaProfileEditor'), item=selectedTelaProfile();
+    const buttons=dialog.querySelectorAll('button,input');
+    if(action==='delete' && !confirm('删除预设「'+item.name+'」？已保存的生成线路不会改变。')) return;
+    if(action==='replace' && !confirm('用面板中的参数覆盖「'+item.name+'」？')) return;
+    try {
+        telaProfileBusy=true;
+        const body={revision:telaLibrary.revision,action,id:item?.id,name:value('telaProfileName').trim()};
+        if(action==='create' || action==='replace') body.settings=telaProfileSnapshot();
+        buttons.forEach(el=>el.disabled=true);
+        const result=await api('/api/tela/profiles',post(body));
+        telaLibrary=result;
+        renderTelaProfiles(action==='delete'?'':result.changed);
+        dialog.close();
+        markTelaProfileChanges();
+        const msg={create:'预设已保存。',replace:'已覆盖预设参数。',rename:'已修改预设名称。',delete:'预设已删除，面板参数已保留。'};
+        telaProfileMessage(msg[action]+(action==='rename' || action==='delete'?'':'保存生成线路后用于新任务。'));
+    } catch(error){
+        $('telaProfileError').hidden=false;
+        set('telaProfileError',error.message);
+    } finally {
+        buttons.forEach(el=>el.disabled=false);
+        telaProfileBusy=false;
+    }
+}
+function bindTelaProfiles(){
+    $('telaProfile').addEventListener('change',switchTelaProfile);
+    $('telaProfileRestore').addEventListener('click',switchTelaProfile);
+    $('telaProfileNew').addEventListener('click',()=>openTelaProfileEditor(true));
+    $('telaProfileManage').addEventListener('click',()=>openTelaProfileEditor(false));
+    $('telaProfileEditor').addEventListener('cancel',event=>{ if(telaProfileBusy) event.preventDefault(); });
+    $('telaProfileCancel').addEventListener('click',()=>$('telaProfileEditor').close());
+    $('telaProfileForm').addEventListener('submit',event=>{
+        event.preventDefault();
+        void writeTelaProfile($('telaProfileEditor').dataset.action);
+    });
+    $('telaProfileReplace').addEventListener('click',()=>writeTelaProfile('replace'));
+    $('telaProfileDelete').addEventListener('click',()=>writeTelaProfile('delete'));
+    $('telaGeneration').addEventListener('input',event=>{
+        if(event.target.id!=='telaProfile' && event.target.tagName==='INPUT') markTelaProfileChanges();
+    });
+    $('telaGeneration').addEventListener('change',event=>{
+        if(event.target.id!=='telaProfile' && event.target.tagName==='SELECT') markTelaProfileChanges();
+    });
+    for(const id of ['telaQuickTurbo','telaQuickPika','telaQuickPika8']) $(id)?.addEventListener('click',markTelaProfileChanges);
+}
 async function loadTelaBackendConfig(){
+    telaLibrary=null;
+    $('telaProfiles').hidden=true;
+    telaProfileMessage('');
     const request = configRequest;
     const previous = effectiveConfig('video');
     if($('telaDoctorOutput')) $('telaDoctorOutput').hidden = true;
@@ -6020,9 +6644,7 @@ async function loadTelaBackendConfig(){
         const data = await api('/api/tela/config');
         if(request !== configRequest) return;
         telaBackendState = data;
-        const install = $('installTelaRelease');
-        install.hidden = !data.managed_version || !['localhost','127.0.0.1','[::1]'].includes(location.hostname);
-        install.textContent = '安装 Tela '+(data.managed_version || '');
+        resetTelaUpdate(data);
         const cfg = data.config || {};
         const modelId = isTelaVideoRoute(previous) ? (previous.modelId || cfg.default_model || 'tela-fl2va-turbo8') : (cfg.default_model || 'tela-fl2va-turbo8');
         if($('telaModel')) $('telaModel').value = modelId;
@@ -6030,6 +6652,7 @@ async function loadTelaBackendConfig(){
         if($('telaAudio')) $('telaAudio').value = previous?.telaOptions?.audio || cfg.audio || 'generate';
         if($('telaVramBudget')) $('telaVramBudget').value = previous?.telaOptions?.vram_budget || cfg.vram_budget || '14500mb';
         if($('telaSpark')) $('telaSpark').value = cfg.spark || 'on';
+        if($('telaLivePreview')) $('telaLivePreview').value = cfg.live_preview === false ? 'off' : 'on';
         if($('telaExe')) $('telaExe').value = cfg.tela_exe || '';
         if($('telaModelsDir')) $('telaModelsDir').value = cfg.models_dir || '';
         if($('telaFfmpegBin')) $('telaFfmpegBin').value = cfg.ffmpeg_bin || '';
@@ -6037,6 +6660,7 @@ async function loadTelaBackendConfig(){
         if($('telaOutputDir')) $('telaOutputDir').value = cfg.output_dir || '';
         syncTelaDramaSize();
         fillTelaPresetFields(modelId);
+        void loadTelaProfiles(request);
         $('saveConfig').disabled = false;
     } catch(error){
         if(request !== configRequest) return;
@@ -6059,6 +6683,7 @@ function collectTelaBackendPayload(){
         audio:value('telaAudio') || 'generate',
         vram_budget:value('telaVramBudget').trim() || '14500mb',
         spark:value('telaSpark') || 'on',
+        live_preview:value('telaLivePreview') !== 'off',
         presets:{
             ...existingPresets,
             [modelId]:{
@@ -6069,9 +6694,11 @@ function collectTelaBackendPayload(){
                 lora:value('telaLora').trim(),
                 lora_weight:value('telaLoraWeight').trim() || '1.0',
                 lora_mode:value('telaLoraMode') || 'fold',
+                lora_stage:readTelaStage('telaLora',true),
                 lora2:value('telaLora2').trim(),
                 lora2_weight:value('telaLora2Weight').trim() || '0.4',
                 lora2_mode:value('telaLora2Mode') || 'fold',
+                lora2_stage:readTelaStage('telaLora2',true),
                 sampler:value('telaSampler').trim() || 'euler',
                 cfg:Number(value('telaCfg')) || 1.0,
                 shift:value('telaShift').trim() || '6/3',
@@ -6921,21 +7548,36 @@ async function readSelectedAppearance(assetId,versionId){
     const version = asset?.versions.find(item=>item.id === versionId);
     if(!needsAppearanceRead(asset,version)) return;
     message('正在核对「'+asset.name+'」参考图的外观…');
-    await ensureReferenceAppearance(asset,version);
+    try {
+        await ensureReferenceAppearance(asset,version);
+    } catch(error){
+        if(error.planStopped || error.name==='AbortError') throw error;
+        throw Object.assign(new Error('已选图片保留，外观待核对。'+error.message),{code:error.code,status:error.status});
+    }
     if(stage === 'assets') renderAssets();
     if(stage === 'segments') renderSegments();
 }
 async function verifySegmentReferenceImages(segment,refs = videoReferences(segment),options = {}){
-    for(const ref of uncaptionedReferenceImages(segment,refs)){
+    const pending=uncaptionedReferenceImages(segment,refs).filter(ref=>{
+        const asset=project.assets.find(item=>item.id===ref.asset);
+        return !options.beforeReboard || !generatedCharacter(asset,refVersion(segment,asset));
+    });
+    for(const [index,ref] of pending.entries()){
         if(autoWorking && pauseBatch) return;
         const asset = project.assets.find(item=>item.id === ref.asset);
         const version = asset && refVersion(segment,asset);
         if(!version || version.id !== ref.version || version.url !== ref.url) throw new Error('本段参考图已变化，请重新核对。');
         const describeOnly = generatedCharacter(asset,version);
-        if(describeOnly && options.beforeReboard) continue;
         const picture = refs.indexOf(ref)+1;
         message('正在核对图 '+picture+'「'+asset.name+'」的外观…');
-        await ensureReferenceAppearance(asset,version,{...options,describeOnly});
+        try {
+            await ensureReferenceAppearance(asset,version,{...options,describeOnly});
+        } catch(error){
+            if(error.planStopped || error.name==='AbortError') throw error;
+            const names=pending.slice(index).map(pic=>'图 '+(refs.indexOf(pic)+1)+'「'+
+                (project.assets.find(a=>a.id===pic.asset)?.name || pic.name)+'」');
+            throw Object.assign(new Error('待核对 '+names.join('、')+'。'+error.message),{code:error.code,status:error.status});
+        }
     }
 }
 function pictureTags(text){
@@ -7217,10 +7859,48 @@ async function poll(task,kind,onProgress){
     }
     if(task.unified){
         const path = '/api/drama/generation-jobs/' + encodeURIComponent(task.id);
-        let recovered = false;
+        let recovered = false, checkedResult = false, lastReceipt, lastElapsed = -1;
+        let lastChange = Date.now(), lastProbe = -Infinity;
         for(let count = 0; count < 450; count++){
             let job = (await readStatus(path)).data;
             onProgress?.(job);
+            const ext = job.externalJobId;
+            const localTela = kind === 'video' && job.route && isTelaVideoRoute(job.route);
+            const activeTela = localTela && ['queued','running'].includes(job.status);
+            if(activeTela){
+                const stamp = job.receipt?.receivedAt || job.updatedAt;
+                if(stamp && stamp !== lastReceipt){
+                    lastReceipt = stamp;
+                    lastChange = Date.now();
+                    count = 0;
+                }
+                const now = Date.now();
+                if(!checkedResult && now-lastChange >= 36000 && now-lastProbe >= 30000 &&
+                    /^tela_[0-9a-f]+$/.test(ext) && ext === task.externalJobId && ext === job.receipt?.raw?.task_id){
+                    lastProbe = now;
+                    // Read the original local receipt only. Never resubmit to refresh a preview.
+                    try {
+                        const native = await readStatus('/api/canvas-video/tela/'+ext);
+                        if(native.task_id === ext && native.status === 'running'){
+                            if(native.progress?.telaPreview) onProgress?.({...job,progress:{...job.progress,...native.progress}});
+                            if(native.progress?.elapsedSec > lastElapsed){
+                                lastElapsed = native.progress.elapsedSec;
+                                count = 0;
+                            }
+                        } else if(native.task_id === ext && native.status === 'succeeded' &&
+                            localMedia(native.result?.videos?.[0]) && Number(native.duration) > 0 &&
+                            Number(native.duration) === Number(job.params?.durationSec)){
+                            const latest = (await readStatus(path)).data;
+                            if(['queued','running'].includes(latest.status) && latest.externalJobId === ext &&
+                                latest.route && isTelaVideoRoute(latest.route) && latest.receipt?.raw?.task_id === ext){
+                                checkedResult = true;
+                                await api(path+'/recover',post({mode:'retrieve'}));
+                            }
+                            continue;
+                        }
+                    } catch { /* Keep polling this order, including after a lost retrieval response. */ }
+                }
+            }
             if(job.status === 'restorable' && !recovered){
                 try {
                     job = (await api(path+'/recover',post({mode:'retrieve'}))).data;
@@ -7241,7 +7921,7 @@ async function poll(task,kind,onProgress){
             }
             if(job.status === 'needs-check') throw new Error('原任务没有明确回执，请先核对任务记录。');
             if(job.status === 'restorable') throw new Error('原任务仍在等待媒体，可稍后查看进度并取回。');
-            if((isTelaVideoRoute(job.route) || isColabTelaVideoRoute(job.route) || job.route?.providerKind === 'comfyui') &&
+            if((isColabTelaVideoRoute(job.route) || job.route?.providerKind === 'comfyui') &&
                 ['queued','running'].includes(job.status) && ['queued','running'].includes(job.receipt?.raw?.status)){
                 count = 0;
             }
@@ -11162,11 +11842,12 @@ function wire(){
         set('batchLibCount','已选 0 / '+$('batchLibList').querySelectorAll('input[type=checkbox]').length+' 项');
         $('batchLibSubmit').disabled = true;
     });
-    if($('libraryPickerRefresh')) $('libraryPickerRefresh').addEventListener('click',()=>run(async()=>{ await loadLibraryImages(true); renderLibraryPicker(); }));
-    if($('libraryPickerSearch')) $('libraryPickerSearch').addEventListener('input',()=>{ libraryPickerState.query = value('libraryPickerSearch'); renderLibraryPicker(); });
-    if($('libraryPickerGender')) $('libraryPickerGender').addEventListener('change',()=>{ libraryPickerState.gender = value('libraryPickerGender'); renderLibraryPicker(); });
-    if($('libraryPickerStyle')) $('libraryPickerStyle').addEventListener('change',()=>{ libraryPickerState.style = value('libraryPickerStyle'); renderLibraryPicker(); });
-    if($('libraryPickerSort')) $('libraryPickerSort').addEventListener('change',()=>{ libraryPickerState.sort = value('libraryPickerSort'); renderLibraryPicker(); });
+    if($('libraryPickerRefresh')) $('libraryPickerRefresh').addEventListener('click',()=>run(()=>changeLibraryScope(libraryPickerState.scope,true)));
+    if($('libraryPickerEpisode')) $('libraryPickerEpisode').addEventListener('change',()=>{ libraryPickerState.episode = value('libraryPickerEpisode'); libraryPickerState.selectedKey = ''; $('libraryPickerGrid').scrollTop = 0; renderLibraryPicker(); });
+    if($('libraryPickerSearch')) $('libraryPickerSearch').addEventListener('input',()=>{ libraryPickerState.query = value('libraryPickerSearch'); libraryPickerState.selectedKey = ''; $('libraryPickerGrid').scrollTop = 0; renderLibraryPicker(); });
+    if($('libraryPickerGender')) $('libraryPickerGender').addEventListener('change',()=>{ libraryPickerState.gender = value('libraryPickerGender'); libraryPickerState.selectedKey = ''; $('libraryPickerGrid').scrollTop = 0; renderLibraryPicker(); });
+    if($('libraryPickerStyle')) $('libraryPickerStyle').addEventListener('change',()=>{ libraryPickerState.style = value('libraryPickerStyle'); libraryPickerState.selectedKey = ''; $('libraryPickerGrid').scrollTop = 0; renderLibraryPicker(); });
+    if($('libraryPickerSort')) $('libraryPickerSort').addEventListener('change',()=>{ libraryPickerState.sort = value('libraryPickerSort'); libraryPickerState.selectedKey = ''; $('libraryPickerGrid').scrollTop = 0; renderLibraryPicker(); });
     $('removeAsset').addEventListener('click',()=>run(removeProjectAsset));
     $('configureImage').addEventListener('click',()=>{ $('workflowKind').value = 'image'; openConfig(); });
     $('newAssetForm').addEventListener('submit',event=>{ event.preventDefault(); run(addEpisodeAsset); });
@@ -11304,8 +11985,11 @@ function wire(){
     if($('telaModel')) $('telaModel').addEventListener('change',()=>fillTelaPresetFields(value('telaModel')));
     $('telaMegapixels').addEventListener('input',syncTelaDramaSize);
     if($('telaQuickTurbo')) $('telaQuickTurbo').addEventListener('click',()=>applyTelaQuickTurbo());
-    $('telaQuickPika').addEventListener('click',applyTelaPikaPreset);
-    for(const key of ['telaLora','telaSampler','telaSteps','telaKnots']) $(key).addEventListener('input',syncTelaSamplingHint);
+    $('telaQuickPika').addEventListener('click',()=>applyTelaPikaPreset(6));
+    $('telaQuickPika8')?.addEventListener('click',()=>applyTelaPikaPreset(8));
+    bindTelaStages();
+    bindTelaProfiles();
+    $('checkTelaRelease').addEventListener('click',()=>{ telaReleaseOffer = null; installTelaRelease(); });
     $('installTelaRelease').addEventListener('click',installTelaRelease);
     if($('telaRefreshModels')) $('telaRefreshModels').addEventListener('click',async()=>{
         try {

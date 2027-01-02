@@ -27,6 +27,10 @@ function setup(initial={}){
         Option:class {constructor(textContent,value){Object.assign(this,{textContent,value,dataset:{}});}},
         async fetch(path,options){
             if(path==='/api/providers') return {ok:true,json:async()=>context.data};
+            if(path==='/api/gemini-cli/status'){
+                if(context.data.offline) throw new Error('CLI status unavailable');
+                return {ok:true,json:async()=>context.data.status};
+            }
             assert.equal(path,'/api/canvas-llm');
             requests.push(JSON.parse(options.body));
             return {ok:true,json:async()=>({text:'{"ok":true}'})};
@@ -36,6 +40,22 @@ function setup(initial={}){
         'project=initial;refreshActions=()=>{};commit=p=>{project=p;};return {loadModels,requestLLM,activeVideoPromptPlanner,visionPlannerCandidates,setProjectPlanner,setVideoPromptPlanner,current:()=>project};})();'),context);
     return {...api,dom,requests,async load(data=envData){context.data=data;await api.loadModels();}};
 }
+test('0455 Only an installed and signed-in Antigravity joins Flash and the single local GPT choice',async()=>{
+    for(const provider of [{id:'gemini-cli'},{id:'private',protocol:'gemini-cli'}]){
+        const model='gemini-4-neon-high';
+        const data={...envData,providers:[ds,{...provider,name:'Antigravity',chat_models:[model]}]};
+        const h=setup();
+        for(const [installed,logged_in,offline] of [[true,true,false],[true,false,false],[false,true,false],
+            [true,null,false],[true,true,true]]){
+            await h.load({...data,status:{provider:'antigravity',installed,logged_in},offline});
+            const expected=installed && logged_in && !offline ? [flash,JSON.stringify([provider.id,model]),cli] : [flash,cli];
+            for(const id of ['homePlanner','planner','autoPlannerSelect','videoPromptPlanner','autoVideoPromptPlanner']){
+                assert.deepEqual(h.dom(id).options.map(o=>o.value).filter(Boolean),expected);
+            }
+            assert.equal(h.requests.length,0);
+        }
+    }
+});
 test('Flash remains first, CLI is independent of image settings and Qwen A3B stays selectable',async()=>{
     const h=setup();
     const data={...envData,providers:[qwen,ds,{id:'codex',protocol:'codex',image_models:[],chat_models:[actual,'gpt-image-2']}]};

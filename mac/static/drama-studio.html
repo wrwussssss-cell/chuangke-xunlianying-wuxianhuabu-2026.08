@@ -64,40 +64,75 @@ dialog p{color:var(--muted)}:focus-visible{outline:2px solid var(--accent);outli
 audio{max-width:100%;width:100%}.detail-panel #removeVoice{justify-self:start}
 .ref-card .ref-mode{font-size:11px;color:var(--muted)}#useTextRef[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
 .ref-actions{display:flex;flex-wrap:wrap;gap:4px}.ref-actions button{padding:2px 5px;font-size:11px}
-#libraryPickerDialog{width:min(1080px,calc(100% - 24px));max-height:92vh}
-.lib-picker-layout{display:grid;gap:12px;grid-template-rows:auto auto minmax(0,1fr)}
-.lib-picker-filters{display:grid;gap:8px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--input)}
-.lib-picker-tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+#libraryPickerDialog{width:min(1340px,calc(100% - 28px));height:min(900px,94dvh);max-height:94dvh;overflow:hidden}
+.lib-picker-layout{display:grid;gap:12px;grid-template-rows:auto auto minmax(0,1fr);height:100%}
+.lib-picker-filters{display:grid;gap:10px}
+.lib-picker-toolbar,.lib-picker-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.lib-picker-toolbar{gap:10px 18px}
+.lib-picker-tabs button{padding:6px 12px;white-space:nowrap}
 .lib-picker-tabs button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#271c0c}
-.lib-picker-controls{display:grid;grid-template-columns:minmax(180px,1.5fr) repeat(3,minmax(100px,.7fr));gap:8px}
-.lib-picker-tags{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+#libraryPickerSources{border-radius:9px;background:#0e151e;padding:3px;gap:2px}
+#libraryPickerSources button{background:transparent;border-color:transparent;color:var(--muted)}
+#libraryPickerSources button[aria-pressed=true]{background:#354152;color:var(--text)}
+#libraryPickerSources button:hover{color:var(--accent)}
+.lib-picker-controls{display:flex;gap:8px}
+.lib-picker-controls input{flex:2 1 300px;min-width:0}
+.lib-picker-controls select{flex:1 1 156px;min-width:0;max-width:220px}
+#libraryPickerEpisode{max-width:300px}
+#libraryPickerDialog [hidden]{display:none!important}
+.lib-picker-tags{display:flex;flex-wrap:wrap;gap:5px;align-items:center;max-height:65px;overflow:auto}
 .lib-picker-tags button{padding:2px 8px;font-size:12px;border-radius:999px}
 .lib-picker-tags button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#271c0c}
-.lib-picker-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,320px);gap:12px;min-height:360px;max-height:58vh}
-.lib-picker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:10px;overflow:auto;align-content:start;padding:2px}
-.lib-card{position:relative;display:grid;gap:6px;padding:0;overflow:hidden;text-align:left;background:#161e28;border:1px solid var(--line);border-radius:10px;align-content:start}
+.lib-picker-body{display:grid;grid-template-columns:minmax(0,1fr) clamp(295px,30vw,390px);gap:16px;min-height:0}
+.lib-picker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,192px),1fr));grid-auto-rows:max-content;gap:12px;overflow:auto;align-content:start;padding:3px 8px 4px 3px;scrollbar-gutter:stable}
+.lib-picker-empty{grid-column:1/-1;padding:36px 8px;text-align:center}
+.lib-card{position:relative;display:block;min-width:0;text-align:left;background:#131a23;border:1px solid var(--line);border-radius:10px;overflow:hidden;cursor:pointer}
+.lib-card:hover{border-color:var(--muted)}
 .lib-card[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.lib-card-thumb{width:100%;aspect-ratio:16/10;background:#0c1017;overflow:hidden;display:grid;place-items:center}
+.lib-card:focus-visible,#libraryPickerDialog button:focus-visible{outline:2px solid #93c5fd;outline-offset:2px}
+.lib-card-thumb{position:relative;width:100%;aspect-ratio:16/10;background:#0c1017;overflow:hidden}
 .lib-card-thumb img{width:100%;height:100%;object-fit:contain;display:block}
-.lib-card-fav{position:absolute;top:6px;right:6px;width:24px;height:24px;padding:0;border-radius:999px;background:#101620cc;color:var(--muted);display:grid;place-items:center;font-size:13px}
-.lib-card-fav.active{color:#f59e0b;border-color:#f59e0b}
-.lib-card-info{padding:0 8px 8px;display:grid;gap:4px;min-width:0}
-.lib-card-info strong{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.lib-card-pills{display:flex;flex-wrap:wrap;gap:4px}
-.lib-pill{font-size:10px;padding:1px 6px;border-radius:999px;background:#233041;color:var(--muted)}
+.lib-card-version{position:absolute;top:6px;left:6px;background:#09121ee0;padding:3px 7px;border-radius:5px;font-size:11px;font-weight:650}
+.lib-card[aria-pressed=true] .lib-card-version{color:var(--accent)}
+.lib-card-thumb .lib-card-fav{position:absolute;top:6px;right:6px;width:28px;height:28px;padding:0;border-radius:50%;background:#101620dd;color:white;display:grid;place-items:center;font-size:15px}
+.lib-card-thumb .lib-card-fav.active{color:var(--accent);border-color:var(--accent)}
+.lib-card-info{padding:9px 10px;display:grid;gap:6px;min-width:0}
+.lib-card-info strong{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.lib-card-pills{display:flex;gap:6px;align-items:center;overflow:hidden;white-space:nowrap;min-width:0}
+.lib-card-episodes{overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:12px}
+.lib-pill{font-size:11px;padding:2px 6px;border-radius:5px;background:#233041;color:var(--muted)}
 .lib-pill.role-character{background:#1d3557;color:#93c5fd}
 .lib-pill.role-scene{background:#12382c;color:#6ee7b7}
 .lib-pill.role-prop{background:#422c10;color:#fcd34d}
 .lib-pill.meta-ok{background:#1b3b2f;color:#86efac}
-.lib-picker-detail{border:1px solid var(--line);border-radius:10px;background:#151d27;padding:10px;overflow:auto;display:grid;gap:9px;align-content:start}
-.lib-picker-detail img{width:100%;max-height:190px;object-fit:contain;background:#0b0f16;border-radius:8px}
-.lib-picker-meta{font-size:12px;color:var(--muted);display:grid;gap:5px}
-.lib-picker-meta p{margin:0;white-space:pre-wrap;max-height:84px;overflow:auto;background:#101620;padding:6px 8px;border-radius:6px;color:var(--text)}
+.lib-picker-detail{border:1px solid var(--line);border-radius:12px;background:#151d27;padding:12px;min-height:0;overflow:auto;display:grid;gap:12px;grid-template-rows:minmax(100px,1.2fr) minmax(65px,1fr) auto}
+.lib-picker-zoom{position:relative;min-width:0;min-height:0;height:100%;padding:0;border:0;cursor:zoom-in;overflow:hidden;display:block}
+.lib-picker-zoom span{position:absolute;right:8px;bottom:8px;padding:4px 8px;border-radius:5px;background:#101823dd;color:#edf2f9;font-size:12px}
+.lib-picker-detail img{display:block;width:100%;height:100%;min-height:0;object-fit:contain;background:#0b0f16;border-radius:8px}
+.lib-picker-meta{font-size:13px;color:var(--muted);display:grid;gap:6px;align-content:start;overflow:auto;overflow-wrap:anywhere}
+.lib-picker-meta strong{font-size:16px;color:var(--text)}
+.lib-picker-meta small{font-size:12px}
+.lib-picker-meta p{margin:0;white-space:pre-wrap;line-height:1.6;color:var(--text)}
+.lib-picker-actions{display:grid;gap:8px}
+#libraryPickerDialog .lib-adopt{width:100%;text-align:center;padding:10px;background:var(--accent);border-color:var(--accent);color:#271c0c}
+@media(max-width:940px){.lib-picker-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,158px),1fr))}.lib-picker-body{gap:9px}}
+@media(max-width:760px),(max-height:560px){
+#libraryPickerDialog{height:auto;overflow:auto;padding:12px}
+.lib-picker-layout{height:auto;grid-template-rows:auto}
+.lib-picker-body{grid-template-columns:1fr}
+.lib-picker-grid{max-height:44dvh;grid-template-columns:repeat(auto-fill,minmax(min(100%,138px),1fr));gap:8px}
+.lib-picker-controls{display:grid;grid-template-columns:1fr 1fr}
+.lib-picker-controls input{grid-column:1/-1}
+.lib-picker-controls select{max-width:none}
+.lib-picker-detail{grid-template-rows:170px minmax(48px,max-content) auto}
+.lib-picker-meta{max-height:122px}
+.lib-picker-tabs button{padding:5px 8px}
+}
 .batch-lib-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;max-height:44vh;overflow:auto}
 .batch-lib-card{display:grid;gap:5px;padding:7px;border:1px solid var(--line);border-radius:8px;background:#151d27;cursor:pointer}
 .batch-lib-card img{width:100%;aspect-ratio:16/10;object-fit:contain;background:#0b0f16;border-radius:6px}
 .batch-lib-card:has(input:checked){border-color:var(--accent)}
-@media(max-width:860px){.lib-picker-body{grid-template-columns:1fr;max-height:none}.lib-picker-controls{grid-template-columns:1fr 1fr}}
+
 .segment-toolbar button,.asset-filters button{padding:4px 8px;font-size:12px}.segment-toolbar:has(#segmentFilters:empty){display:none}
 .source-reading{background:#131b25;border:1px solid #354459;border-radius:6px;padding:8px;min-height:70px}
 .render-actions{border-top:1px solid var(--line);padding-top:8px}.render-actions input{width:85px}
@@ -260,6 +295,10 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 .video-timing-chip.is-active{color:var(--text);border-color:var(--accent)}
 .video-timing-summary{padding-top:6px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
 .preview-desk #movie{aspect-ratio:var(--preview-ratio,16 / 9);object-fit:contain;background:#090e15;max-height:min(55vh,620px)}
+#telaSampling{position:relative;display:grid;place-items:center;width:100%;overflow:hidden;border-radius:9px;background:#090e15}
+#telaSamplingVideo{width:100%;max-height:min(48vh,520px);aspect-ratio:var(--preview-ratio,16 / 9);object-fit:contain}
+#telaSampling small{position:absolute;top:10px;left:10px;background:#0d151ee6;color:#ffdb94;padding:4px 9px;border:1px solid #ffffff2b;border-radius:6px;pointer-events:none}
+.preview-desk:has(#telaSampling:not([hidden])) .video-task-card.is-empty{aspect-ratio:auto;min-height:0;padding:8px}
 .preview-desk #storyboard{width:100%;max-height:min(55vh,620px);object-fit:contain}
 .preview-desk .video-task-card.is-empty{aspect-ratio:var(--preview-ratio,16 / 9);min-height:150px;max-height:min(48vh,460px)}
 .preview-desk .video-task-card[data-state="succeeded"]{order:1;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;text-align:left;padding:7px 10px}
@@ -309,6 +348,32 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 .delivery-fallback{border:1px solid var(--line);border-radius:9px;padding:8px 10px;background:#131820}
 .delivery-fallback summary{cursor:pointer;color:var(--muted);font-size:12px}
 .delivery-fallback .stack{margin-top:8px}
+#telaKnotsActions{gap:6px}
+#telaKnotsActions button{font-size:12px;padding-inline:8px;white-space:nowrap}
+#telaKnotsActions button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:#332c22}
+#telaProfiles{display:flex;align-items:center;gap:6px;flex:1 1 282px;min-width:0}
+#telaProfiles select{flex:1;min-width:0;font-size:13px;border-color:#776548;color:var(--accent);text-overflow:ellipsis}
+#telaProfiles button{white-space:nowrap;font-size:12px;padding-inline:8px}
+#telaUpdates>.actions{margin-left:auto}
+#telaProfileEditor{width:min(430px,calc(100% - 24px))}
+#telaProfileEditor .actions{justify-content:flex-end}
+#telaProfileEditor h2{margin:0;font-size:18px}
+#telaProfileDelete{margin-right:auto;color:#ffae99}
+#telaProfileError,#telaProfileMessage.error{color:#ffae99}
+#telaProfileRestore{padding:3px 8px;font-size:12px}
+#telaProfileMessage{color:var(--accent);overflow-wrap:anywhere}
+@media(max-width:690px){#telaProfiles{order:1;flex-basis:100%}}
+.config.tela-lora{grid-template-columns:minmax(0,2fr) minmax(65px,.62fr) minmax(90px,.83fr) minmax(116px,1fr);align-items:end;gap:5px 8px}
+.tela-lora>label{min-width:0}
+.tela-stage-line,.tela-step-pair,.tela-step-pair label,.tela-step-track{display:flex;align-items:center;gap:6px}
+.tela-stage-line{grid-column:1/-1;flex-wrap:wrap;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.tela-stage-line output{margin-left:auto}
+.tela-stage-line [data-invalid]{color:#ffae99}
+.tela-step-track{flex:1 1 108px;gap:3px}
+.tela-step-track i{height:5px;border-radius:2px;flex:1;background:var(--line)}
+.tela-step-track .on{background:var(--accent)}
+.tela-step-pair input{width:60px;padding:4px 6px}
+@media(max-width:640px){.config.tela-lora{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.tela-step-pair{flex-basis:100%}}
 #telaFrameSize{display:block;padding:8px 0;color:var(--text);font-variant-numeric:tabular-nums}
 #castReviewDialog{width:min(780px,calc(100% - 22px))}
 #castCards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-height:54vh;overflow:auto}
@@ -406,7 +471,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
           <label>当前图片版本<textarea id="referenceAppearanceText" maxlength="600" placeholder="只填写这张图中可见的外观，供视频提示词引用。"></textarea></label>
           <div class="actions"><button id="recognizeReference" type="button">识别采用图</button><button id="saveReferenceAppearance" type="button">保存外观描述</button></div>
         </div></details>
-        <div class="actions"><button id="uploadImage" type="button">上传参考图</button><button id="pickImage" type="button">从素材库选图</button><button id="generateImage" type="button">生成参考图</button><button id="useTextRef" type="button" aria-pressed="false">不用图（用文字描述）</button></div>
+        <div class="actions"><button id="uploadImage" type="button">上传参考图</button><button id="pickImage" type="button" title="本项目所有集数、素材库和本地上传">从素材库选图</button><button id="generateImage" type="button">生成参考图</button><button id="useTextRef" type="button" aria-pressed="false">不用图（用文字描述）</button></div>
         <p id="textRefNote" class="muted" hidden>跟随项目的段落会使用资产定义中的文字。候选图片可以随时重新采用。</p>
         <input id="imageFile" type="file" accept="image/*" hidden>
         <label id="libraryLabel" hidden>素材库图片<select id="libraryImages"></select></label>
@@ -471,6 +536,10 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
     </div>
     <div class="preview-column stack">
       <div id="segmentPreview" class="segment-panel preview-desk stack"><h3>视频预览</h3>
+        <div id="telaSampling" hidden>
+          <video id="telaSamplingVideo" autoplay muted playsinline loop controls preload="auto" aria-label="Tela 当前采样预览"></video>
+          <small>采样预览 · 非成片</small>
+        </div>
         <div id="videoTaskCard" class="video-task-card">
           <div class="stack" role="status"><strong id="videoTaskState">待生成</strong><small id="videoTaskDetail"></small></div>
           <div id="videoTaskMeter" class="video-task-meter" hidden><progress id="videoTaskProgress" max="100" aria-label="视频生成进度"></progress><span id="videoTaskPercent" aria-hidden="true" hidden></span></div>
@@ -608,7 +677,7 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <dialog id="libraryPickerDialog" aria-labelledby="libraryPickerTitle">
   <div class="lib-picker-layout">
     <div class="bar">
-      <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted"></small></div>
+      <div><h2 id="libraryPickerTitle">从素材库挑选并复用</h2><small id="libraryPickerSub" class="muted" role="status"></small></div>
       <div class="actions">
         <button id="libraryPickerRefresh" type="button">刷新</button>
         <a class="action" href="/static/asset-manager.html?v=2026.12.27.1.1798350234" target="_blank" rel="noopener">打开素材库管理 ↗</a>
@@ -616,9 +685,13 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
       </div>
     </div>
     <div class="lib-picker-filters">
-      <div id="libraryPickerTabs" class="lib-picker-tabs" aria-label="按类型筛选"></div>
+      <div class="lib-picker-toolbar">
+        <div id="libraryPickerSources" class="lib-picker-tabs" role="group" aria-label="图片来源"></div>
+        <div id="libraryPickerTabs" class="lib-picker-tabs" role="group" aria-label="按类型筛选"></div>
+      </div>
       <div class="lib-picker-controls">
-        <input id="libraryPickerSearch" type="search" placeholder="搜索名称、标签、声线、设定、来源项目…">
+        <input id="libraryPickerSearch" aria-label="搜索参考图" type="search" placeholder="搜索名称、标签、声线、设定、来源项目…">
+        <select id="libraryPickerEpisode" aria-label="使用集数" hidden></select>
         <select id="libraryPickerGender" aria-label="性别筛选"><option value="">全部性别</option><option value="女">女性</option><option value="男">男性</option></select>
         <select id="libraryPickerStyle" aria-label="画风筛选"><option value="">全部画风</option></select>
         <select id="libraryPickerSort" aria-label="排序"><option value="fav">收藏优先</option><option value="use">复用最多</option><option value="new">最新收录</option><option value="name">名称排序</option></select>
@@ -656,6 +729,20 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   <small id="expandedError" role="alert"></small>
   <button id="applyExpanded" class="primary" type="button">应用编辑</button>
 </div></dialog>
+<dialog id="telaProfileEditor" aria-labelledby="telaProfileTitle">
+  <form id="telaProfileForm" class="stack">
+    <h2 id="telaProfileTitle">另存为预设</h2>
+    <label>预设名称<input id="telaProfileName" maxlength="60" autocomplete="off" placeholder="输入方便辨认的名字" required></label>
+    <small id="telaProfileInfo" class="muted"></small>
+    <small id="telaProfileError" role="alert" hidden></small>
+    <div class="actions">
+      <button id="telaProfileDelete" type="button">删除</button>
+      <button id="telaProfileCancel" type="button">取消</button>
+      <button id="telaProfileSave" type="submit" class="primary">保存预设</button>
+      <button id="telaProfileReplace" type="button">覆盖参数</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="workflows"><div class="stack">
 <div class="bar"><h2>生成线路</h2><button id="closeConfig" type="button">关闭</button></div>
 <div class="config"><label>用途<select id="workflowKind"><option value="image">资产图</option><option value="storyboard">分镜图</option><option value="video">段落视频</option></select></label>
@@ -714,25 +801,66 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   <div id="fieldMappings" class="stack"></div>
 </div>
 <div id="telaGeneration" class="stack" hidden>
+  <div id="telaUpdates" class="bar">
+    <small id="telaReleaseStatus" class="muted" role="status" aria-live="polite">Tela · GitHub 正式版</small>
+    <div id="telaProfiles" hidden>
+      <select id="telaProfile" aria-label="Tela 参数预设" title="切换预设后，保存生成线路即可使用"></select>
+      <button id="telaProfileNew" type="button" title="把面板中的全部生成参数另存为新预设">另存为</button>
+      <button id="telaProfileManage" type="button" disabled>管理</button>
+    </div>
+    <div class="actions">
+      <a class="action" href="https://github.com/sfumato-ai/tela/releases/latest" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      <button id="checkTelaRelease" type="button" hidden>检查 Tela 更新</button>
+      <button id="installTelaRelease" class="primary" type="button" hidden>更新 Tela</button>
+    </div>
+  </div>
+  <div id="telaProfileNotice" class="actions" hidden>
+    <small id="telaProfileMessage" class="muted" role="status"></small>
+    <button id="telaProfileRestore" type="button" hidden>还原参数</button>
+  </div>
   <div class="config">
     <label>Tela 模式<select id="telaModel"><option value="tela-fl2va-turbo8">FL2VA 8步 Turbo（已验证基线 · 文生视频+音频）</option><option value="tela-ref2va-int8">Ref2VA 参考图模式（支持最多 8 张参考图+音频）</option></select></label>
     <label>画面像素数（MP）<input id="telaMegapixels" type="number" min="0.5" max="1.5" step="0.01" value="1"></label>
+    <label>采样预览<select id="telaLivePreview" title="Tela 0.6.4 起可按采样步骤更新视频预览"><option value="on">开启</option><option value="off">关闭</option></select></label>
     <label>成片尺寸（跟随项目）<output id="telaFrameSize" for="telaMegapixels" aria-live="polite"></output></label>
   </div>
   <div class="config">
     <label>主模型（--checkpoint）<select id="telaCheckpoint"></select></label>
-    <label>文本编码器（--text-encoder）<select id="telaTextEncoder"></select></label>
+    <label>文本编码器（自动识别量化）<select id="telaTextEncoder"></select></label>
   </div>
-  <div class="config">
+  <div class="config tela-lora">
     <label>LoRA 1（如 Turbo 加速 LoRA）<select id="telaLora"></select></label>
-    <label>LoRA 1 权重<input id="telaLoraWeight" value="1.0" placeholder="1.0"></label>
-    <label>LoRA 1 模式<select id="telaLoraMode"><option value="fold">fold（折叠加速）</option><option value="branch">branch</option><option value="ref">ref</option></select></label>
+    <label>权重<input id="telaLoraWeight" value="1.0" placeholder="1.0"></label>
+    <label>模式<select id="telaLoraMode"><option value="fold">fold</option><option value="branch">branch</option><option value="ref">ref</option></select></label>
+    <label>生效阶段<select id="telaLoraStage" aria-label="LoRA 1 生效阶段" aria-describedby="telaLoraRange">
+      <option value="all">全程生效</option><option value="first50">前 50%</option><option value="last50">后 50%</option><option value="last30">后 30%</option><option value="custom">自定义步数</option>
+    </select></label>
+    <div class="tela-stage-line">
+      <span id="telaLoraCustom" class="tela-step-pair" hidden>
+        <label>从<input id="telaLoraStart" type="number" min="1" step="1" aria-label="LoRA 1 起始步"></label>
+        <label>到<input id="telaLoraEnd" type="number" min="1" step="1" aria-label="LoRA 1 结束步"></label>步
+      </span>
+      <span class="tela-step-track" id="telaLoraTrack" aria-hidden="true"></span>
+      <output id="telaLoraRange" aria-live="polite"></output>
+    </div>
   </div>
-  <div class="config">
+  <div class="config tela-lora">
     <label>LoRA 2（可选叠加质感/风格）<select id="telaLora2"></select></label>
-    <label>LoRA 2 权重<input id="telaLora2Weight" value="0.4" placeholder="0.4"></label>
-    <label>LoRA 2 模式<select id="telaLora2Mode"><option value="fold">fold</option><option value="branch">branch</option><option value="ref">ref</option></select></label>
+    <label>权重<input id="telaLora2Weight" value="0.4" placeholder="0.4"></label>
+    <label>模式<select id="telaLora2Mode"><option value="fold">fold</option><option value="branch">branch</option><option value="ref">ref</option></select></label>
+    <label>生效阶段<select id="telaLora2Stage" aria-label="LoRA 2 生效阶段" aria-describedby="telaLora2Range">
+      <option value="all">全程生效</option><option value="first50">前 50%</option><option value="last50">后 50%</option><option value="last30">后 30%</option><option value="custom">自定义步数</option>
+    </select></label>
+    <div class="tela-stage-line">
+      <span id="telaLora2Custom" class="tela-step-pair" hidden>
+        <label>从<input id="telaLora2Start" type="number" min="1" step="1" aria-label="LoRA 2 起始步"></label>
+        <label>到<input id="telaLora2End" type="number" min="1" step="1" aria-label="LoRA 2 结束步"></label>步
+      </span>
+      <span class="tela-step-track" id="telaLora2Track" aria-hidden="true"></span>
+      <output id="telaLora2Range" aria-live="polite"></output>
+    </div>
   </div>
+  <small id="telaStageHint" class="muted" hidden>分阶段自动使用 branch，仅作用于主干层。亮格表示参与的采样步，填写时间表后按时间表计算。</small>
   <div class="config">
     <label>采样步数（--steps，无 knots 时生效）<input id="telaSteps" type="number" min="1" max="50" placeholder="8"></label>
     <label>采样器（--sampler）<select id="telaSampler"><option value="euler">euler（默认）</option><option value="lcm">lcm</option><option value="res_multistep">res_multistep</option><option value="res_2s">res_2s</option><option value="er_sde">er_sde</option><option value="euler_ancestral">euler_ancestral</option><option value="dpmpp_2m">dpmpp_2m</option><option value="dpmpp_2m_sde">dpmpp_2m_sde</option><option value="dpmpp_3m_sde">dpmpp_3m_sde</option><option value="piflow">piflow</option></select></label>
@@ -747,9 +875,10 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
   </div>
   <div class="bar" style="gap:8px;flex-wrap:wrap">
     <label style="flex:1;min-width:220px">时间表（--knots，留空则按上方步数采样）<input id="telaKnots" placeholder="留空按 --steps；FL2VA 8步 Turbo 可填时间表"></label>
-    <div class="actions" style="align-self:end">
+    <div class="actions" id="telaKnotsActions" style="align-self:end">
       <button id="telaQuickTurbo" type="button" title="自动选中本机 H3 Turbo 加速 LoRA 并将步数设为 8 步">⚡ 一键挂 Turbo 加速</button>
-      <button id="telaQuickPika" type="button" hidden>填入 Pika Flex 6 步</button>
+      <button id="telaQuickPika" type="button" aria-pressed="false" title="填入 Pika Flex V1 原版 6 步时间表" hidden>Pika Flex 6 步</button>
+      <button id="telaQuickPika8" type="button" aria-pressed="false" title="填入 Pika Flex V1 的 8 步扩展时间表" hidden>Pika Flex 8 步</button>
       <button id="telaRefreshModels" type="button">刷新模型列表</button>
     </div>
   </div>
@@ -770,7 +899,6 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
         <button id="resetTelaBaseline" type="button">恢复 4080 基线预设</button>
       </div>
       <pre id="telaDoctorOutput" hidden></pre>
-      <div class="actions"><button id="installTelaRelease" type="button" hidden>安装 Tela</button><a class="action" href="https://github.com/sfumato-ai/tela/releases/tag/v0.6.1" target="_blank" rel="noopener noreferrer">Tela 官方下载</a></div>
     </div>
   </details>
 </div>
@@ -841,5 +969,5 @@ main:has(#projectWorkspace:not([hidden])){width:min(1860px,100%);padding:clamp(1
 <script src="/static/js/drama-engine/engine-plan.js?v=2026.12.28.1.1798432143"></script>
 <script src="/static/js/drama-engine/engine-asset-prompt.js?v=2026.12.28.1.1798431942"></script>
 <script src="/static/js/drama-engine/engine-video-prompt.js?v=2026.12.28.1.1798424607"></script>
-<script src="/static/js/drama-studio.js?v=2026.12.28.1.1798431977"></script>
+<script src="/static/js/drama-studio.js?v=2026.12.31.3.1798891585"></script>
 </body></html>

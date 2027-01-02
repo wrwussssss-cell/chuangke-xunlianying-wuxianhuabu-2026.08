@@ -72,10 +72,23 @@ window.CanvasTela = (() => {
             try { await json(await fetch(url + '/cancel', {method:'POST'})); }
             catch(err){ cancel.disabled = false; cancel.textContent = '重试取消'; cancel.title = err.message; }
         };
-        row.append(label,cancel);
+        const preview = document.createElement('video');
+        preview.muted = preview.autoplay = preview.loop = preview.playsInline = true;
+        preview.hidden = true;
+        preview.style.cssText = 'max-width:160px;max-height:180px;border-radius:7px;background:#090e15';
+        preview.title = 'Tela 采样预览 · 非成片';
+        preview.onloadeddata = ()=>{ preview.hidden = false; };
+        preview.onerror = ()=>{ preview.hidden = true; };
+        let revision = '';
+        row.append(preview,label,cancel);
         group.append(row);
         return {
             update(data){
+                const next = data.progress?.telaPreview;
+                if(next && /^\d{1,24}$/.test(next) && revision !== next){
+                    revision = next;
+                    preview.src = url + '/preview?v=' + next;
+                }
                 label.textContent = 'Tela · ' + job.width + '×' + job.height + ' · ' + (data.progress?.label || data.status) + ' · ' + Math.floor(data.elapsed_sec || 0) + 's';
             },
             remove(){ row.remove(); if(!group.children.length) group.remove(); }

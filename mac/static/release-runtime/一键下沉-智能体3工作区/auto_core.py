@@ -10,6 +10,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -24,6 +25,7 @@ DATA_ROOT = HERE / "data" / "drama-c"
 CANVAS_BASE_URL = os.getenv("CANVAS_BASE_URL", "http://127.0.0.1:3000").rstrip("/")
 BASE_A_URL = os.getenv("DRAMA_BASE_A_URL", "http://127.0.0.1:3010").rstrip("/")
 BASE_B_URL = os.getenv("DRAMA_BASE_B_URL", "http://127.0.0.1:3011").rstrip("/")
+LOG = logging.getLogger(__name__)
 LOCK = threading.RLock()
 CANVAS_REQUEST = ContextVar("drama_canvas_request", default=None)
 
@@ -143,7 +145,16 @@ class Store:
         p, tmp = self.path(name), self.path(name + ".tmp")
         with LOCK:
             tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp, p)
+            # Windows 上短暂打开目标文件的读取者可能阻止原子替换。
+            # 只重试同一个完整临时文件，计划等待共 55 ms，禁止回退到原地覆盖。
+            for delay in (0.005, 0.01, 0.015, 0.025, None):
+                try:
+                    os.replace(tmp, p)
+                    return
+                except OSError as exc:
+                    if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                        raise
+                    time.sleep(delay)
 
 
 def redact(obj: Any) -> Any:
@@ -173,6 +184,8 @@ class GenerationEngine:
         self._mock_tasks: set = set()
         self._real_poll_tasks: Dict[str, asyncio.Task] = {}
         self._requests: Dict[str, int] = {}
+        # 仅表示内存比磁盘新，不能随 jobs.json 一起持久化。
+        self._unsaved_receipts = set()
 
     def job_in_flight(self, job_id: str) -> bool:
         poll = self._real_poll_tasks.get(job_id)
@@ -194,8 +207,40 @@ class GenerationEngine:
 
     # ---------- 持久化 ----------
     def save_jobs(self) -> None:
-        self.store.write("jobs", self.jobs)
-        self.store.write("job_index", self.index)
+        with LOCK:
+            self.store.write("jobs", self.jobs)
+            self.store.write("job_index", self.index)
+            # 两份都已保存。其他任务的完整写入也会带上此前待写的回执。
+            self._unsaved_receipts.clear()
+
+    def _persistence_notice(self, job_id: str) -> Dict[str, Any]:
+        if job_id in self._unsaved_receipts:
+            return {"persistencePending": True,
+                    "persistenceNote": "回执尚未完整保存。请检查磁盘并按原任务取回，请勿重新派单。"}
+        return {}
+
+    def _save_receipt(self, job_id: str) -> bool:
+        # 仅在持有 LOCK 且已有上游响应时使用。派单前的占位写入仍须成功。
+        try:
+            self.save_jobs()
+            return True
+        except OSError as exc:
+            self._unsaved_receipts.add(job_id)
+            LOG.warning("任务 %s 的回执尚未完整保存，保留原任务。%s", job_id, exc)
+            return False
+
+    async def _flush_receipt(self, job_id: str) -> None:
+        # 仅在写入失败后由原协程补写，锁外等待共 3.75 秒，无常驻任务或跨循环引用。
+        for delay in (0.25, 0.5, 1.0, 2.0):
+            await asyncio.sleep(delay)
+            with LOCK:
+                if job_id not in self._unsaved_receipts:
+                    return
+                if self._save_receipt(job_id):
+                    LOG.info("任务 %s 的回执已补写", job_id)
+                    return
+        # 已受理的订单不得降级到派发失败。后续保存或按原回执取回均能恢复。
+        LOG.error("任务 %s 的回执仍未完整保存。请检查磁盘并按原任务取回，禁止重新派单。", job_id)
 
     def save_routes(self) -> None:
         self.store.write("routes", self.routes)
@@ -375,7 +420,7 @@ class GenerationEngine:
             old_id = self.index.get(key)
             if old_id and old_id in self.jobs:
                 # 幂等命中：不推进状态、不派发上游，直接返回原任务回执。
-                return deep(self.jobs[old_id]), True
+                return self.get(old_id), True
             pre = self.preflight_items([payload], mock=bool(mock_status))
             if pre["blocked"]:
                 b = pre["blocked"][0]
@@ -477,9 +522,10 @@ class GenerationEngine:
     def get(self, job_id: str, mock_override: Optional[str] = None) -> Dict[str, Any]:
         with LOCK:
             job = self.jobs.get(job_id)
-        if not job:
-            raise ApiError("JOB_NOT_FOUND", "任务不存在或不属于当前账号", 404)
-        result = deep(job)
+            if not job:
+                raise ApiError("JOB_NOT_FOUND", "任务不存在或不属于当前账号", 404)
+            result = deep(job)
+            result.update(self._persistence_notice(job_id))
         if mock_override in STATUS_LABELS:
             result["status"] = mock_override
             result["statusLabel"] = STATUS_LABELS[mock_override]
@@ -497,10 +543,11 @@ class GenerationEngine:
 
     def list_jobs(self, filters: Dict[str, Any]) -> List[Dict[str, Any]]:
         out = []
-        for job in self.jobs.values():
-            if any(job.get(k) != v for k, v in filters.items() if v):
-                continue
-            out.append(deep(job))
+        with LOCK:
+            for job_id, job in self.jobs.items():
+                if any(job.get(k) != v for k, v in filters.items() if v):
+                    continue
+                out.append({**deep(job), **self._persistence_notice(job_id)})
         return sorted(out, key=lambda j: j.get("createdAt", 0), reverse=True)
 
     # ---------- 取回 / 核对 / 重试 ----------
@@ -577,9 +624,9 @@ class GenerationEngine:
                 raise ApiError("JOB_NOT_FOUND", "任务不存在", 404)
             state = live.get("dispatchState")
             if live.get("mock") and not force:
-                return deep(live)
+                return self.get(job_id)
             if state in ("dispatching", "dispatched") and not force:
-                return deep(live)
+                return self.get(job_id)
             if state == "dispatch-failed" and not force:
                 raise ApiError("UPSTREAM_ALREADY_CALLED",
                                "本次请求的上游已调用过且失败；未自动重复派发。确认需要重试请显式 force。", 409)
@@ -615,7 +662,7 @@ class GenerationEngine:
                 live["statusLabel"] = STATUS_LABELS["running"]
                 live["timeline"].append({"at": now_ms(), "status": "running", "note": "已提交原线路"})
                 live["updatedAt"] = now_ms()
-                self.save_jobs()
+                saved = self._save_receipt(job_id)
             if poll_url:
                 self._start_real_poll(job_id, poll_url)
             else:
@@ -632,7 +679,9 @@ class GenerationEngine:
                         live["recovery"] = {"canRetrieve": True, "originalRoute": deep(route),
                                             "message": "外部视频任务已受理，按原任务 ID 取回。"}
                     live["statusLabel"] = STATUS_LABELS[live["status"]]
-                    self.save_jobs()
+                    saved = self._save_receipt(job_id)
+            if not saved:
+                await self._flush_receipt(job_id)
             return self.get(job_id)
         except Exception as exc:
             with LOCK:
@@ -813,11 +862,13 @@ class GenerationEngine:
                         live["recoveryNote"] = "本地 ComfyUI 原任务已失效，已自动清理旧占位。"
                         live["updatedAt"] = now_ms()
                         live.setdefault("timeline", []).append({"at": now_ms(), "status": "failed", "note": "本地 ComfyUI 任务已失效，自动清理"})
-                        self.save_jobs()
+                        saved = self._save_receipt(job_id)
+                    if not saved:
+                        await self._flush_receipt(job_id)
                     return {"jobId": job_id, "status": "failed", "progress": deep(live.get("progress")),
                             "error": deep(live.get("error")), "resultMedia": [],
                             "originalRoute": deep(original_route), "externalJobId": ext, "queryResult": "expired",
-                            "mediaChecks": [], "message": live["error"]["message"]}
+                            "mediaChecks": [], "message": live["error"]["message"], **self._persistence_notice(job_id)}
                 body = self._json_or_empty(r)
                 state = str(body.get("status") or "")
                 result = body.get("result") or {}
@@ -880,7 +931,7 @@ class GenerationEngine:
         with LOCK:
             live = self.jobs[job_id]
             if (chenyu or tela or colab_tela) and state in ("queued", "running") and live["status"] in TERMINAL:
-                return deep(live)
+                return self.get(job_id)
             self._record_progress(live, body)
             if state in ("failed", "error", "cancelled"):
                 live["status"] = "failed"
@@ -916,7 +967,7 @@ class GenerationEngine:
             live["updatedAt"] = now_ms()
             live.setdefault("timeline", []).append({"at": now_ms(), "status": live["status"],
                                                     "note": "按原线路与回执查询真实状态"})
-            self.save_jobs()
+            saved = self._save_receipt(job_id)
             if chenyu and state in ("queued", "running"):
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/chenyu/{ext}")
             elif tela and state in ("queued", "running"):
@@ -925,12 +976,14 @@ class GenerationEngine:
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-video/colab-tela/{ext}")
             elif kind == "comfyui" and state in ("queued", "running"):
                 self._start_real_poll(job_id, f"{CANVAS_BASE_URL}/api/canvas-comfy-tasks/{ext}")
+        if not saved:
+            await self._flush_receipt(job_id)
         message = ("已按原线路取回，媒体可访问。" if live["status"] == "succeeded" else
                    live.get("recoveryNote") or "原任务尚未完成，未提交新任务。")
         return {"jobId": job_id, "status": live["status"], "progress": deep(live.get("progress")),
                 "error": deep(live.get("error")), "resultMedia": deep(live.get("resultMedia") or []),
                 "originalRoute": deep(original_route), "externalJobId": ext, "queryResult": state,
-                "mediaChecks": checks, "message": message}
+                "mediaChecks": checks, "message": message, **self._persistence_notice(job_id)}
 
     @staticmethod
     def _json_or_empty(response: Any) -> Dict[str, Any]:
@@ -1086,6 +1139,8 @@ class GenerationEngine:
         def clear(finished):
             if self._real_poll_tasks.get(job_id) is finished:
                 self._real_poll_tasks.pop(job_id, None)
+            if not finished.cancelled() and (error := finished.exception()) is not None:
+                LOG.error("任务 %s 的原线路轮询异常结束", job_id, exc_info=error)
 
         task.add_done_callback(clear)
 
@@ -1150,14 +1205,21 @@ class GenerationEngine:
                 if checks:
                     live.setdefault("mediaChecks", []).extend(checks)
                 live["updatedAt"] = now_ms()
-                self.save_jobs()
-            if state in ("succeeded", "failed", "error", "cancelled"):
+                saved = self._save_receipt(job_id)
+                done = live["status"] in TERMINAL or state == "succeeded"
+            # 进度写入失败不影响下一次原任务查询。完成、失败或待取回时仅做有界补写。
+            if done:
+                if not saved:
+                    await self._flush_receipt(job_id)
                 return
+        saved = True
         with LOCK:
             live = self.jobs.get(job_id)
             if live and live["status"] not in TERMINAL and (is_chenyu_video(live["purpose"], live["route"]) or is_any_tela_video(live["purpose"], live["route"])):
                 live.update(status="restorable", statusLabel=STATUS_LABELS["restorable"], updatedAt=now_ms())
-                self.save_jobs()
+                saved = self._save_receipt(job_id)
+        if not saved:
+            await self._flush_receipt(job_id)
 
     def _media_for_job(self, result: Any, job: Dict[str, Any]) -> List[Dict[str, Any]]:
         node = (job.get("params") or {}).get("outputNode")

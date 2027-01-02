@@ -64,7 +64,7 @@ function makeHarness(initial, apiHandler, storage = {}) {
         Option: function Option(text, value) { return { text, value }; },
         crypto: { randomUUID: () => 'v-' + Math.random().toString(16).slice(2, 10) },
         window: { DramaEngine: sandbox().engine, DramaB: { bridge: { exportForC: () => ({}) } } },
-        AbortSignal,
+        AbortSignal,AbortController,setTimeout,clearTimeout,
         localStorage: Object.assign(Object.create({
             getItem(key){ return this[key] ?? null; },
             setItem(key, value){ this[key] = value; storage[key] = value; },
@@ -72,7 +72,7 @@ function makeHarness(initial, apiHandler, storage = {}) {
         }), storage),
     };
     const apiObj = runInNewContext(studio.replace(entry, `
-        project = initial;
+        project = restoreSceneOrigins(initial);
         activeEpisode = initial.episodes?.[0]?.id || '';
         activeAsset = initial.assets?.[0]?.id || '';
         stage = 'assets';
@@ -80,10 +80,13 @@ function makeHarness(initial, apiHandler, storage = {}) {
         renderAssets = renderAssetImageStates = renderSegments = refreshActions = message = () => {};
         readSegmentDraft = seg => seg;
         uploadReference = async file => ({url:'/assets/uploads/'+file.name});
-        // Library adoption now reads the image against the current project's shots.
-        requestReferenceAppearance = async () => ({
-            description:'二十八岁东亚女性，黑色低马尾，穿深灰西装外套内搭米白针织衫。',edits:[]
-        });
+        // Inspect the target before returning this project's own read.
+        const verified=[];
+        const realRequest=requestReferenceAppearance;
+        requestReferenceAppearance = async (asset,version) => {
+            verified.push([asset.id,version.id,version.visualDescription]);
+            return {description:'人物留黑色低马尾，深灰西装。',edits:[]};
+        };
         publishProduction = async () => ({ projectId: project.id, revision: 1 });
         effectiveConfig = () => ({providerKind:'api',providerId:'local',modelId:'test'});
         assetPromptNeedsRewrite = () => false;
@@ -98,6 +101,23 @@ function makeHarness(initial, apiHandler, storage = {}) {
             return apiHandler(path, opts);
         };
         return {
+            verified, changeLibraryScope,
+            useVision(data,planner){
+                useStudioProviders(data);
+                agyTextReady=true;
+                $('planner').value=planner;
+                requestReferenceAppearance=realRequest;
+            },
+            verify:seg=>verifySegmentReferenceImages(seg,videoReferences(seg,false)),
+            cache:seg=>cacheScenePhotoLayouts(videoReferences(seg,false),cleanEngine().videoPrompt,''),
+            needs:needsAppearanceRead,layouts:refs=>cleanEngine().videoPrompt.collectScenePhotoLayouts(refs,project),
+            readSelectedAppearance,saveReferenceAppearance,visionPlannerCandidates,assetsToGenerate,
+            recordSegmentPick:()=>{
+                const results=[];
+                checkSegmentReferenceTarget = ()=>({asset:selectedAsset()});
+                saveSegmentReferenceImage = (...args)=>{ results.push(args); };
+                return results;
+            },
             generateAssetReference, retryCharacterArchives, addVersion,
             interruptPoll: () => { poll = async()=>{ throw new Error('模拟轮询中断'); }; },
             buildLibraryPayloadForAsset, findBestLibraryFolder, libraryImageFolders,
@@ -231,7 +251,7 @@ test('短剧工作台单张与批量存入素材库：自动路由到角色/场�
     assert.ok(batchItems.every(i => i.tags.includes('重点复用')));
 });
 
-test('可视化素材库挑图器：按类型/性别/收藏筛选，复用角色自动同步外观与空白资料并计数', async () => {
+test('可视化素材库挑图器：按类型/性别/收藏筛选，复用角色保留当前分镜外观核对、补空与计数', async () => {
     const initial = {
         id: 'p2', title: '新短剧项目', style: '真人写实', source: '女主出场。',
         assets: [{
@@ -260,14 +280,17 @@ test('可视化素材库挑图器：按类型/性别/收藏筛选，复用角色
     api.getPickerState().gender = '女';
     assert.deepEqual([...api.filteredLibraryPickerItems().map(i => i.id)], ['lib_char_1']);
 
-    // Adopt in 'fill' mode: immediately adopts image, copies visualDescription, fills blank englishName/voice/prompt/voiceAudio, keeps existing description!
+    // Recheck the new character image against this project instead of trusting another project's shot metadata.
     const picked = api.filteredLibraryPickerItems()[0];
     await api.adoptLibraryPickerItem(picked, 'fill');
 
     const updatedAsset = api.getProject().assets[0];
     const adoptedVer = updatedAsset.versions.find(v => v.id === updatedAsset.adopted);
     assert.equal(adoptedVer.url, '/assets/library/角色/linzhao.png');
-    assert.equal(adoptedVer.visualDescription, '二十八岁东亚女性，黑色低马尾，穿深灰西装外套内搭米白针织衫。');
+    assert.equal(api.verified[0][2],undefined,'跨项目图片不能直接当作已核对外观');
+    assert.equal(adoptedVer.visualDescription,'人物留黑色低马尾，深灰西装。');
+    assert.equal(api.verified[0][0],updatedAsset.id);
+    assert.equal(api.verified[0][1],adoptedVer.id);
     assert.equal(updatedAsset.englishName, 'Lin Zhao');
     assert.equal(updatedAsset.voice, '沉稳清冷年轻女声');
     assert.equal(updatedAsset.voiceAudio.url, '/assets/input/linzhao.wav');
@@ -311,9 +334,11 @@ test('段落上传和素材库换图只固定本段，跨集共用卡与全局�
 
     await api.pickImages(false,target);
     assert.equal(api.getPickerState().tab,'character');
+    await api.changeLibraryScope('library');
     const detail = api.el('libraryPickerDetail');
-    assert.equal(detail.children.at(-1).textContent,'仅本段使用这张图');
-    await detail.children.at(-1).listeners.click[0]();
+    const useImage=detail.children.at(-1).children.at(-1);
+    assert.equal(useImage.textContent,'仅本段使用这张图');
+    await useImage.listeners.click[0]();
     const local = actor().versions[2];
     assert.equal(local.sourceKind,'library');
     assert.equal(selected().versions.actor,local.id);
@@ -328,6 +353,7 @@ test('段落上传和素材库换图只固定本段，跨集共用卡与全局�
 
     api.showAsset('actor');
     await api.pickImages();
+    await api.changeLibraryScope('library');
     await api.adoptLibraryPickerItem(api.filteredLibraryPickerItems().find(i=>i.id==='lib_char_2'),'none');
     assert.equal(actor().adopted,actor().versions[3].id);
     assert.ok(others().every(seg=>api.refs(seg)[0].version===actor().adopted));
@@ -474,5 +500,233 @@ test('《此誓为证》两集人物造型逐一归档，续查原单保留提�
         assert.equal(ep.segments[0].source,parts[i]);
         assert.deepEqual([...ep.segments[0].assets],initial.episodes[i].segments[0].assets);
         assert.equal(archive.filter(row=>row.episode===ep.title).length,2);
+    }
+});
+
+test('项目内选图跨集列出人物、场景、物品，区分采用版本与固定版本，排除无效来源', async () => {
+    const initial = pickerProject();
+    const {api,calls} = makeHarness(initial,async()=>{throw new Error('不需要全库');});
+    await api.pickImages();
+    const st = api.getPickerState();
+    assert.equal(st.scope, 'project');
+    assert.equal(st.tab,'scene');
+    const list = ()=>Array.from(api.filteredLibraryPickerItems());
+    assert.deepEqual(list().map(i=>i.versionId),['latest','early','other']);
+    assert.equal(list()[0].where,'第 2 集');
+    assert.equal(list()[1].state,'候选');
+    st.episode='1';
+    assert.deepEqual(list().map(i=>i.versionId),['early']);
+    st.episode='';
+    st.query='第2集';
+    assert.deepEqual(list().map(i=>i.versionId),['latest']);
+    st.query='';
+    st.tab='character';
+    assert.deepEqual(list().map(i=>i.name),['小宁']);
+    st.tab='prop';
+    assert.deepEqual(list().map(i=>i.name),['杯子']);
+    st.tab='all';
+    assert.equal(list().length,5);
+    assert.equal(calls.length,0);
+    assert.equal(api.getProject().assets[0].versions.length,0);
+});
+function pickerProject(){
+    const make=(id,kind,name,ver)=>({id,kind,name,adopted:ver,versions:ver?[{id:ver,url:'/assets/output/'+ver+'.png'}]:[]});
+    const room=make('room','scene','旧家·卧室（白天）','latest');
+    room.versions.unshift({id:'early',url:'/assets/output/early.png'});
+    room.versions.push({id:'duplicate',url:'/assets/output/latest.png'});
+    const target={...make('target','scene','新家·卧室（夜）',''),description:'新设定',voice:'新声线',prompt:'原提示词'};
+    return {id:'current',title:'项目',style:'真人写实',assets:[
+        target,room,make('hall','scene','门厅','other'),make('actor','character','小宁','person'),
+        make('cup','prop','杯子','cupimage'),{...make('discarded','scene','不用','gone'),archived:true},
+        {...make('deleted','prop','已删','old'),deletedAt:1},
+        {...make('external','prop','不可用','x'),versions:[{id:'x',url:'https://example.invalid/image.png'}]},
+        {...make('failed','character','待核对','bad'),versions:[{id:'bad',url:'/assets/bad.png',sourceKind:'generated',identityIssue:'身份不符'}]},
+    ],episodes:[
+        {id:'e1',title:'一',segments:[{id:'s1',assets:['room','cup'],versions:{room:'early'}}]},
+        {id:'e2',title:'二',segments:[{id:'s2',assets:['room','actor']}]},
+    ]};
+}
+test('本项目只换图，不覆盖文字或声线，不发布素材或重复创建版本，项目变更后拒绝旧图',async()=>{
+    const initial=pickerProject();
+    const {api,calls}=makeHarness(initial,async()=>({}));
+    await api.pickImages();
+    const item=api.filteredLibraryPickerItems()[0];
+    await api.adoptLibraryPickerItem(item,'overwrite');
+    const a=api.getProject().assets[0];
+    assert.equal(a.versions.find(v=>v.id===a.adopted).url,'/assets/output/latest.png');
+    assert.deepEqual([a.description,a.voice,a.prompt],['新设定','新声线','原提示词']);
+    assert.deepEqual(JSON.parse(JSON.stringify(api.getProject().assets[1])),initial.assets[1]);
+    await api.adoptLibraryPickerItem(item);
+    assert.equal(api.getProject().assets[0].versions.length,1);
+    assert.equal(calls.length,0);
+    api.getProject().assets[1].archived=true;
+    await assert.rejects(api.adoptLibraryPickerItem(item),/已变化/);
+    api.getProject().id='next';
+    await assert.rejects(api.adoptLibraryPickerItem(item),/已变更/);
+});
+test('项目切到全库后沿用原分类，切回时清除全库条件，段落选图沿用段落级入口',async()=>{
+    const {api}=makeHarness(pickerProject(),async(path)=>path==='/api/asset-library'?mockLibraryResponse:{items:[]});
+    await api.pickImages();
+    await api.changeLibraryScope('library');
+    assert.equal(api.getPickerState().scope,'library');
+    assert.equal(api.getPickerState().tab,'scene');
+    assert.ok(api.filteredLibraryPickerItems().every(i=>i.source==='library'));
+    api.getPickerState().query='永远无结果';
+    await api.changeLibraryScope('project');
+    assert.equal(api.filteredLibraryPickerItems().length,3);
+    const target={projectId:'current',assetId:'target',episodeId:'e1',segmentId:'s1'};
+    const capture=api.recordSegmentPick();
+    await api.pickImages(false,target);
+    await api.adoptLibraryPickerItem(api.filteredLibraryPickerItems()[0]);
+    assert.equal(capture[0][0],target);
+    assert.equal(capture[0][1],'/assets/output/latest.png');
+    assert.equal(api.getProject().assets[0].versions.length,0);
+});
+
+const agyPlanner=JSON.stringify(['gemini-cli','gemini-4-neon-high']);
+const agyProvider={id:'gemini-cli',protocol:'gemini-cli',name:'Antigravity',chat_models:['gemini-4-neon-high','gemini-4-neon-low']};
+const agyConfig={providers:[agyProvider],drama_codex_available:false};
+const plain=x=>JSON.parse(JSON.stringify(x));
+function reuseProject(kind='scene',source={},line=''){
+    const target={id:'target',name:'夜间卧室',kind,versions:[],adopted:''};
+    const origin={id:'origin',name:'原图',kind,adopted:'first',versions:[
+        {id:'first',url:'/assets/output/reuse.png',...source}]};
+    return {id:'project',style:'3D 漫剧',assets:[target,origin],episodes:[
+        {id:'early',segments:[{id:'done',assets:['origin'],adopted:'prior',outputs:[{id:'prior'}]}]},
+        {id:'later',segments:[{id:'s',assets:['target'],sceneId:'target',versions:{},source:'△走进屋里。',seconds:7,
+            ...(line && {prompt:'人物站位：'+line,promptFormat:'high-drama-v1',storyboardData:{
+                sceneId:'target',characterIds:kind==='character'?['target']:[],blocking:line,shots:[{action:line}]}})}]},
+    ]};
+}
+async function useProjectImage(api,pin=false){
+    if(pin) api.showSegment('later','s');
+    await api.pickImages(false,pin ? api.segmentReferenceTarget('target') : null);
+    const item=api.filteredLibraryPickerItems().find(i=>i.assetId==='origin');
+    await api.adoptLibraryPickerItem(item);
+    return item;
+}
+test('1847 项目生成场景的资产选择及单段固定保留来源，不读照片、不注入布局',async()=>{
+    for(const pin of [false,true]) for(const origin of [{sourceKind:'generated'},{source:'generation'}]){
+        const initial=reuseProject('scene',{...origin,photoLayout:'错误布局',visualDescription:'不应继承。'});
+        const {api,calls}=makeHarness(initial,async()=>assert.fail('生成场景不能发请求'));
+        api.useVision(agyConfig,agyPlanner);
+        assert.equal((await useProjectImage(api,pin)).sourceKind,'generated');
+        const project=api.getProject(),card=project.assets[0],version=card.versions[0],seg=project.episodes[1].segments[0];
+        assert.equal(version.sourceKind,'generated');
+        assert.equal(pin?seg.versions.target:card.adopted,version.id);
+        if(pin) assert.equal(card.adopted,'');
+        assert.equal(version.photoLayout,undefined);
+        assert.equal(api.needs(card,version),false);
+        await api.verify(seg);
+        await api.cache(seg);
+        assert.equal(api.layouts([{id:card.id,name:card.name,kind:'scene',role:'scene',version:version.id}]),undefined);
+        assert.equal(calls.length,0);
+        assert.deepEqual(plain(project.episodes[0]),initial.episodes[0]);
+        assert.deepEqual(plain(project.assets[1]),initial.assets[1]);
+    }
+});
+
+test('1847 旧存档第15集 P04 同项目同址三张复用图恢复，保持采用、固定和前集订单',async()=>{
+    const initial=reuseProject(),seg=initial.episodes[1].segments[0];
+    seg.id='P04';
+    initial.episodes.splice(1,0,...Array.from({length:13},(_,i)=>({id:'ep'+(i+2),segments:[]})));
+    initial.assets=[];
+    seg.assets=[];
+    for(let i=1;i<=3;i++){
+        const url='/assets/output/room'+i+'.png', id='room'+i;
+        initial.assets.push({id,kind:'scene',name:'房间'+i,adopted:id,versions:[{id,url,sourceKind:'library',photoLayout:'旧错误布局'}]},
+            {id:'src'+i,kind:'scene',versions:[{id:'gen'+i,url,...(i===2?{source:'generation'}:{sourceKind:'generated'})}]});
+        seg.assets.push(id);
+        seg.versions[id]=id;
+    }
+    seg.sceneId='room1';
+    initial.assets.push({id:'upload',kind:'scene',versions:[{id:'u',url:initial.assets[0].versions[0].url,sourceKind:'upload'}]},
+        {id:'actor',kind:'character',versions:[{id:'a',url:initial.assets[0].versions[0].url,sourceKind:'library'}]},
+        {id:'else',kind:'scene',versions:[{id:'b',url:'/assets/other.png',sourceKind:'library'}]});
+    const {api,calls}=makeHarness(initial,async()=>assert.fail('旧存档恢复不可发请求'));
+    api.useVision(agyConfig,agyPlanner);
+    const saved=api.getProject(),p04=saved.episodes[14].segments[0];
+    assert.deepEqual(plain(saved.episodes),initial.episodes);
+    for(const id of p04.assets){
+        const card=saved.assets.find(a=>a.id===id);
+        assert.equal(card.adopted,id);
+        assert.equal(card.versions[0].sourceKind,'generated');
+        assert.equal(api.needs(card,card.versions[0]),false);
+    }
+    assert.equal(api.assetsToGenerate(saved.episodes[14]).length,0);
+    assert.deepEqual(plain(saved.assets.slice(-3)),initial.assets.slice(-3));
+    await api.verify(p04);
+    await api.cache(p04);
+    assert.equal(calls.length,0);
+    assert.equal(api.layouts(p04.assets.map(id=>({id,role:'scene',kind:'scene',name:id,version:id}))),undefined);
+});
+
+test('1847 同 URL 的已核对外观只供未编排目标复用，已编排的人物和上传实景重走 Ib',async()=>{
+    for(const kind of ['character','scene']) for(const staged of [true,false]){
+        const line='她穿红衫站在窗前。',url='/assets/output/reuse.png';
+        const initial=reuseProject(kind,{sourceKind:'upload',visualDescription:'蓝色衣衫，左侧有窗。',visualDescriptionUrl:url,
+            appearanceEdits:[{segmentId:'other',line,from:'红衫',to:'黑衫'}]},staged?line:'');
+        const {api,calls}=makeHarness(initial,async(path,opts)=>{
+            assert.equal(path,'/api/canvas-llm');
+            const body=JSON.parse(opts.body);
+            assert.deepEqual(body.images,[url]);
+            assert.equal(JSON.parse(body.message).lines[0].line,line);
+            return {text:JSON.stringify({description:'新图核对完成。',edits:[{index:0,from:'红衫',to:'蓝衫'}]})};
+        });
+        api.useVision(agyConfig,agyPlanner);
+        await useProjectImage(api);
+        const v=api.getProject().assets[0].versions[0];
+        assert.equal(calls.length,staged?1:0);
+        assert.equal(v.sourceKind,'upload');
+        assert.equal(v.visualDescription,staged?'新图核对完成。':'蓝色衣衫，左侧有窗。');
+        assert.deepEqual(plain(v.appearanceEdits),staged?[{segmentId:'s',line,from:'红衫',to:'蓝衫'}]:[]);
+        if(kind==='scene') assert.equal(v.photoLayoutUrl,url);
+    }
+});
+
+test('1847 agy 拒读或不支持时自动转已配置 GPT CLI 或 API，不重复试同一 CLI 的其他档位',async()=>{
+    for(const cli of [true,false]){
+        const {api,calls}=makeHarness(reuseProject('scene',{sourceKind:'upload'}),async(path,opts)=>{
+            const body=JSON.parse(opts.body);
+            if(body.provider==='gemini-cli'){
+                if(cli) throw Object.assign(new Error('Antigravity CLI 识图读取被拒（read_file 权限检查未通过）。'),{status:502});
+                return {text:'{"error":"permission check failed for read_file"}'};
+            }
+            assert.equal(body.provider,cli?'codex':'enabled');
+            if(cli) assert.equal(body.drama_codex,true);
+            return {text:'{"description":"门在左侧。","edits":[]}'};
+        });
+        api.useVision({providers:[agyProvider,{id:'disabled',enabled:false,chat_models:['gpt-4o']},
+            {id:'enabled',name:'可用',chat_models:['gemini-3']}],drama_codex_available:cli},agyPlanner);
+        await useProjectImage(api);
+        assert.equal(calls.length,2);
+        assert.equal(api.getProject().assets[0].versions[0].photoLayout,'门在左侧。');
+    }
+});
+
+test('1847 无后备、外观格式错误和 edits 越界分开报错，保留选图并可手填继续',async()=>{
+    for(const [result,pattern] of [
+        ['{"error":"user denied permission for read_file"}',/read_file/],
+        ['{"description":"无法读取图片","edits":[]}',/不支持识图/],
+        ['{"description":""}',/description/],
+        ['{"description":"蓝衣","edits":[{"index":8,"from":"旧","to":"新"}]}',/edits/],
+        ['{',/JSON/],
+    ]){
+        const initial=reuseProject('scene',{sourceKind:'upload'});
+        const {api}=makeHarness(initial,async()=>({text:result}));
+        api.useVision(agyConfig,agyPlanner);
+        await assert.rejects(useProjectImage(api),e=>{
+            assert.match(e.message,/夜间卧室/);
+            assert.match(e.message,pattern);
+            assert.match(e.message,/手动填写/);
+            assert.doesNotMatch(e.message,/重新上传/);
+            return true;
+        });
+        const saved=api.getProject(),card=saved.assets[0],v=card.versions[0];
+        assert.equal(card.adopted,v.id);
+        assert.deepEqual(plain(saved.episodes[0]),initial.episodes[0]);
+        api.saveReferenceAppearance(card,v,'左侧是窗。');
+        await api.verify(saved.episodes[1].segments[0]);
+        assert.equal(api.getProject().assets[0].versions[0].visualDescriptionManual,true);
     }
 });

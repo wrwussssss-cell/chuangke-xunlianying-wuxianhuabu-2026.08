@@ -8,6 +8,7 @@ Supports both:
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -20,6 +21,8 @@ import tempfile
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -39,12 +42,187 @@ DEFAULT_TELA_EXE = ""
 DEFAULT_MODELS_DIR = ""
 DEFAULT_FFMPEG_BIN = ""
 
-TELA_RELEASE_VERSION = "0.6.1"
-TELA_WINDOWS_RELEASE_ASSETS = {
-    "cu134": (485543112, "eaf963b01386ad2d49f3e07035a7bedd369d617e4195a7fb362415fee385b076"),
-    "cu128": (611104359, "03174e30bbf4fbf157ab88ae984ef118a860dedfffa8f027107a8287f8ef5776"),
-}
 _TELA_INSTALL_LOCK = threading.Lock()
+_TELA_LATEST = "https://api.github.com/repos/sfumato-ai/tela/releases/latest"
+_TELA_RELEASES = "https://github.com/sfumato-ai/tela/releases"
+_TELA_VERSION = r"(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})"
+_TELA_MAX_BYTES = 2 * 1024**3
+
+
+class TelaUpdateBusy(ValueError):
+    pass
+
+
+def _github_open(url: str, timeout: int):
+    request = urllib.request.Request(url, headers={"User-Agent": "Infinite-Canvas-Tela"})
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise ValueError("GitHub 拒绝请求或触发访问限制，请稍后重试。") from exc
+        raise ValueError(f"GitHub 返回 HTTP {exc.code}，请稍后重试。") from exc
+    final = urllib.parse.urlsplit(response.geturl())
+    if final.scheme != "https" or final.hostname not in {
+        "github.com", "api.github.com", "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com", "github-releases.githubusercontent.com",
+    }:
+        response.close()
+        raise ValueError("GitHub 下载地址异常，已取消。")
+    return response
+
+
+def _windows_variant() -> str:
+    if sys.platform != "win32":
+        raise ValueError("Tela 自动更新支持 Windows NVIDIA 电脑。")
+    gpu = subprocess.run(["nvidia-smi"], capture_output=True, text=True, errors="replace",
+                         timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    reported = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)", gpu.stdout)
+    if gpu.returncode or not reported or tuple(map(int, reported.groups())) < (12, 8):
+        raise ValueError("需要 NVIDIA GPU 以及支持 CUDA 12.8 或更高版本的驱动。")
+    return "cu134" if int(reported[1]) >= 13 else "cu128"
+
+
+def _latest_windows_release() -> Dict[str, Any]:
+    variant = _windows_variant()
+    with _github_open(_TELA_LATEST, 15) as response:
+        raw = response.read(2**20 + 1)
+    if len(raw) > 2**20:
+        raise ValueError("GitHub 版本信息过大。")
+    try:
+        release = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("无法解析 GitHub 版本信息。") from exc
+    if not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False:
+        raise ValueError("未找到 Tela 正式版。")
+    tag = str(release.get("tag_name", ""))
+    if not re.fullmatch("v" + _TELA_VERSION, tag) or release.get("html_url") != f"{_TELA_RELEASES}/tag/{tag}":
+        raise ValueError("Tela 正式版标签或来源无效。")
+    name = f"tela-windows-x86_64-{variant}.zip"
+    assets = release.get("assets")
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == name] if isinstance(assets, list) else []
+    if len(matches) != 1 or matches[0].get("state") != "uploaded" or (
+            matches[0].get("browser_download_url") != f"{_TELA_RELEASES}/download/{tag}/{name}"):
+        raise ValueError(f"正式版没有可验证的 Windows {variant} 安装包。")
+    size = matches[0].get("size")
+    digest = str(matches[0].get("digest") or "")
+    if type(size) is not int or not 0 < size <= _TELA_MAX_BYTES or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("GitHub 安装包大小或 SHA-256 信息无效，已取消。")
+    return {"version": tag[1:], "variant": variant, "size": size, "sha256": digest[7:]}
+
+
+def _installed_version(exe: Path) -> str:
+    if not exe.is_file():
+        return ""
+    if exe.name.lower() != "tela.exe":
+        raise ValueError("请先在路径设置中确认 Tela 可执行文件。")
+    check = subprocess.run([str(exe.resolve()), "--version"], capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=15, check=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    found = re.search(r"\btela\s+v?(" + _TELA_VERSION + r")(?=$|[\s(])", check.stdout + check.stderr, re.I)
+    if not found:
+        raise ValueError("无法识别 Tela 版本，已保留原路径。")
+    return found[1]
+
+
+@lru_cache(maxsize=8)
+def _supports_preview(exe: Path, modified: int) -> bool:
+    # Recheck only when this executable changes, never start a second CLI per batch clip.
+    version = _installed_version(exe)
+    return bool(version) and tuple(map(int, version.split("."))) >= (0, 6, 4)
+
+
+def _download_windows_release(release: Dict[str, Any], folder: Path, progress: Callable[[int], None]) -> Path:
+    name = f"tela-windows-x86_64-{release['variant']}.zip"
+    url = f"{_TELA_RELEASES}/download/v{release['version']}/{name}"
+    archive = folder / name
+    checksum = hashlib.sha256()
+    received = 0
+    with _github_open(url, 60) as response, archive.open("xb") as output:
+        while chunk := response.read(1024 * 1024):
+            received += len(chunk)
+            if received > release["size"]:
+                raise ValueError("Tela 安装包大小异常。")
+            output.write(chunk)
+            checksum.update(chunk)
+            progress(received)
+    if received != release["size"] or checksum.hexdigest() != release["sha256"]:
+        raise ValueError("Tela 安装包大小或 SHA-256 校验失败。")
+    extracted = folder / "release"
+    with zipfile.ZipFile(archive) as zipped:
+        total = sum(item.file_size for item in zipped.infolist())
+        if total > min(8 * 1024**3, shutil.disk_usage(folder).free):
+            raise ValueError("安装包解压大小异常或磁盘剩余空间不足。")
+        for item in zipped.infolist():
+            parts = item.filename.replace("\\", "/").rstrip("/").split("/")
+            if (any(p in ("", ".", "..") or ":" in p or p.endswith((" ", ".")) for p in parts)
+                    or item.filename.startswith(("/", "\\")) or item.external_attr >> 28 == 10):
+                raise ValueError("Tela 安装包目录异常。")
+        zipped.extractall(extracted)
+    if not (extracted / "bin" / "tela.dll").is_file() or _installed_version(extracted / "bin" / "tela.exe") != release["version"]:
+        raise ValueError("解压后的 Tela 程序与正式版不一致。")
+    return extracted
+
+
+_TELA_OWNED_DIR = re.compile(r"v" + _TELA_VERSION + r"-cu\d{3}(?:-[0-9a-f]{8})?")
+_TELA_MANIFEST = ".canvas-tela-files.json"
+
+
+def _package_files(folder: Path) -> Dict[str, str]:
+    """Only regular files under the actual directory, never junctions or symlinks."""
+    result = {}
+    def fail(exc):
+        raise exc
+
+    for parent, dirs, files in os.walk(folder, onerror=fail):
+        for name in dirs + files:
+            item = Path(parent, name)
+            if item.is_symlink() or getattr(item.lstat(), "st_file_attributes", 0) & 1024:
+                raise ValueError("Tela 安装目录有链接，已跳过清理。")
+        for name in files:
+            item = Path(parent, name)
+            key = item.relative_to(folder).as_posix()
+            if key != _TELA_MANIFEST:
+                digest = hashlib.sha256()
+                with item.open("rb") as fp:
+                    while buf := fp.read(1024 * 1024):
+                        digest.update(buf)
+                result[key] = digest.hexdigest()
+    return result
+
+
+def _mark_install(folder: Path) -> None:
+    with (folder / _TELA_MANIFEST).open("x", encoding="utf8") as fp:
+        json.dump(_package_files(folder), fp)
+
+
+def _clean_previous(root: Path, old_exe: str, new_folder: Path) -> str:
+    """Only the previous verified Canvas install. Failure cannot undo a working update."""
+    if not old_exe:
+        return ""
+    try:
+        old = Path(old_exe).absolute()
+        folder = old.parent.parent
+        if (not _TELA_OWNED_DIR.fullmatch(folder.name) or old != folder / "bin/tela.exe"
+                or folder.parent != root.absolute() or folder == new_folder.absolute()
+                or root.resolve() != root.absolute() or folder.resolve() != folder
+                or new_folder.resolve().parent != root.resolve() or new_folder.resolve() == folder):
+            return "旧路径不属于画布独立安装目录，未清理。"
+        marker = folder / _TELA_MANIFEST
+        if not marker.is_file() or marker.is_symlink():
+            return "旧版缺少安装清单，已保留。"
+        actual = _package_files(folder)
+        if ("bin/tela.exe" not in actual or "bin/tela.dll" not in actual
+                or actual != json.loads(marker.read_text("utf8"))):
+            return "旧目录包含额外或改动过的文件，已保留。"
+        # Unlink only the verified files. Never recursively remove an arbitrary directory.
+        for name in actual:
+            (folder / name).unlink()
+        marker.unlink()
+        for parent, _, _ in os.walk(folder, topdown=False):
+            Path(parent).rmdir()
+        return "旧版 " + folder.name + " 已清理。"
+    except (OSError, ValueError):
+        return "旧版清理未完成，请检查是否有文件被占用。"
 
 
 BASELINE_WEIGHTS: List[Tuple[str, str, str]] = [
@@ -106,6 +284,23 @@ def resolve_size(aspect_ratio: str = "9:16", size_tier: str = "standard", custom
     return tier.get(ratio, tier["9:16"])
 
 
+def _auto_text_quant(values: Any = None) -> List[str]:
+    """The selected encoder file controls the H3 text precision, including old saved presets."""
+    if not isinstance(values, (list, tuple)) or not values:
+        return ["dit=int8", "text=auto", "vae-video-dec=int8"]
+    result = []
+    for raw in values:
+        part = str(raw or "").strip()
+        if part.partition("=")[0].strip().lower() == "text":
+            if "text=auto" not in result:
+                result.append("text=auto")
+        elif part:
+            result.append(part)
+    if "text=auto" not in result:
+        result.append("text=auto")
+    return result
+
+
 def default_presets() -> Dict[str, Dict[str, Any]]:
     return {
         TELA_MODEL_FL2VA: {
@@ -114,13 +309,15 @@ def default_presets() -> Dict[str, Dict[str, Any]]:
             "mode": "fl2va",
             "checkpoint": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
             "text_encoder": "qwen3vl_32b_minimax_h3_int4.safetensors",
-            "quant": ["dit=int8", "text=w4a8", "vae-video-dec=int8"],
+            "quant": _auto_text_quant(),
             "lora": os.path.join("loras", "minimax_h3", "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"),
             "lora_weight": "1.0",
             "lora_mode": "fold",
+            "lora_stage": {"mode": "all"},
             "lora2": "",
             "lora2_weight": "0.4",
             "lora2_mode": "fold",
+            "lora2_stage": {"mode": "all"},
             "sampler": "euler",
             "cfg": 1.0,
             "shift": "6/3",
@@ -140,13 +337,15 @@ def default_presets() -> Dict[str, Dict[str, Any]]:
             "mode": "ref2va",
             "checkpoint": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
             "text_encoder": "qwen3vl_32b_minimax_h3_int4.safetensors",
-            "quant": ["dit=int8", "text=w4a8", "vae-video-dec=int8"],
+            "quant": _auto_text_quant(),
             "lora": "",
             "lora_weight": "1.0",
             "lora_mode": "fold",
+            "lora_stage": {"mode": "all"},
             "lora2": "",
             "lora2_weight": "0.4",
             "lora2_mode": "fold",
+            "lora2_stage": {"mode": "all"},
             "sampler": "euler",
             "cfg": 1.0,
             "shift": "6/3",
@@ -173,6 +372,12 @@ def _detect_first_existing(candidates: List[str], fallback: str) -> str:
 def default_config(runtime_dir: str) -> Dict[str, Any]:
     rt = os.path.abspath(runtime_dir)
     bundled_tela = os.path.join(rt, "tools", "tela", "bin", "tela.exe" if sys.platform.startswith("win") else "tela")
+    if sys.platform == "win32" and not os.path.isfile(bundled_tela):
+        root = Path(rt, "tools", "tela")
+        installs = [p for p in root.glob("v*-cu*") if _TELA_OWNED_DIR.fullmatch(p.name)
+                    and (p / _TELA_MANIFEST).is_file() and (p / "bin/tela.exe").is_file()]
+        if installs:
+            bundled_tela = str(max(installs, key=lambda p: (p / _TELA_MANIFEST).stat().st_mtime_ns) / "bin/tela.exe")
     bundled_ffmpeg_bin = os.path.join(rt, "tools", "ffmpeg", "bin")
     tela_from_path = shutil.which("tela") or shutil.which("tela.exe") or ""
     ffmpeg_from_path = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe") or ""
@@ -189,6 +394,7 @@ def default_config(runtime_dir: str) -> Dict[str, Any]:
         "audio": "generate",
         "vram_budget": "14500mb",
         "spark": "on",
+        "live_preview": True,
         "presets": default_presets(),
     }
 
@@ -199,6 +405,8 @@ def _merge_config(base: Dict[str, Any], saved: Dict[str, Any]) -> Dict[str, Any]
                 "default_model", "size_tier", "custom_size", "audio", "vram_budget", "spark"):
         if key in saved and saved[key] is not None:
             merged[key] = str(saved[key]).strip() if isinstance(saved[key], str) else saved[key]
+    if isinstance(saved.get("live_preview"), bool):
+        merged["live_preview"] = saved["live_preview"]
     if merged["default_model"] not in TELA_MODELS:
         merged["default_model"] = TELA_MODEL_FL2VA
     if merged["size_tier"] not in {"standard", "hd", "custom"}:
@@ -212,6 +420,8 @@ def _merge_config(base: Dict[str, Any], saved: Dict[str, Any]) -> Dict[str, Any]
                 for k, v in ov.items():
                     if k in pdefault and v is not None:
                         pdefault[k] = v
+    for preset in merged["presets"].values():
+        preset["quant"] = _auto_text_quant(preset.get("quant"))
     return merged
 
 
@@ -251,10 +461,10 @@ def scan_models(models_dir: str) -> Dict[str, Any]:
                 lower = fname.lower()
                 warning = ""
                 if subdir == "text_encoders":
-                    if "convrot" in lower:
-                        warning = "此文件为 ComfyUI convrot_w4a4 格式，RTX 4080 基线请用 qwen3vl_32b_minimax_h3_int4.safetensors"
+                    if "int4_convrot" in lower:
+                        warning = "ComfyUI 的 ConvRot W4A4 格式，建议选择 Tela INT4 或 INT8 编码器"
                     elif "nvfp4" in lower:
-                        warning = "此文件在 Tela 中需要 Blackwell 显卡，RTX 4080 请用 qwen3vl_32b_minimax_h3_int4.safetensors"
+                        warning = "无原生 FP4 支持时，Tela 会按 BF16 兼容计算"
                 found.append({
                     "name": fname,
                     "value": rel_from_root if keep_subdir_prefix else rel_from_sub,
@@ -323,6 +533,173 @@ def _resolve_lora_path(models_dir: str, lora_value: str) -> str:
     return cand
 
 
+def _lora_sigmas(preset: Dict[str, Any]) -> List[float]:
+    """Return the video sigma at each H3 denoising step, not the terminal zero."""
+    knots = str(preset.get("knots") or "").strip()
+    if knots:
+        try:
+            values = [float(v) for v in knots.split(",")]
+        except ValueError:
+            values = []
+        if (len(values) < 2 or values[-1] != 0 or values[0] > 1
+                or not all(a > b for a, b in zip(values, values[1:]))):
+            raise ValueError("分阶段 LoRA 需要从 1 以内严格递减到 0 的视频时间表。")
+        return values[:-1]
+
+    raw = str(preset.get("steps") or "")
+    if not re.fullmatch(r"[1-9][0-9]{0,3}", raw):
+        raise ValueError("分阶段 LoRA 需要明确的采样步数或时间表。")
+    count = int(raw)
+    parts = str(preset.get("shift") or "12/3").strip().split("/")
+    try:
+        video, audio = map(float, parts)
+        if not all(math.isfinite(x) and x > 0 for x in (video, audio)):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Shift 请填写正数形式的视频/音频偏移，例如 12/6。") from None
+
+    # Tela v0.6.4 H3 build_default_knots(). PIFlow halves its last raw interval.
+    scale = 0.5 if preset.get("sampler") == "piflow" else 1.0
+    total = count - 1 + scale
+    return [video * (total - i) / (video * (total - i) + i) for i in range(count)]
+
+
+def _lora_gate(preset: Dict[str, Any], key: str) -> str:
+    """Keep step selections in presets. Derive a fresh gate even for per-job overrides."""
+    stage = preset.get(key + "_stage", {"mode": "all"})
+    mode = stage.get("mode") if isinstance(stage, dict) else None
+    if mode == "all":
+        return ""
+    slot = "LoRA 1" if key == "lora" else "LoRA 2"
+    sigmas = _lora_sigmas(preset)
+    n = len(sigmas)
+    if mode == "first50":
+        start, end = 1, (n + 1) // 2
+    elif mode in ("last50", "last30"):
+        length = (n + 1) // 2 if mode == "last50" else (3 * n + 9) // 10
+        start, end = n - length + 1, n
+    elif mode == "custom":
+        start, end = stage.get("start"), stage.get("end")
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= n:
+            raise ValueError(f"{slot} 起止步数须在第 1～{n} 步内，且起步不晚于结束步。")
+    else:
+        raise ValueError(f"{slot} 生效阶段无效，请重新选择。")
+    if start == 1 and end == n:
+        return ""
+
+    # Both endpoints are inclusive. Split between adjacent evaluations so rounding
+    # cannot activate the wrong step. res_2s evaluates a geometric midpoint too.
+    def split(i: int) -> str:
+        previous, current = sigmas[i-1], sigmas[i]
+        if preset.get("sampler") == "res_2s":
+            previous = math.sqrt(previous * current)
+        if previous - current < 2e-6:
+            raise ValueError(f"{slot} 边界两侧的噪声值过于接近，请调整时间表。")
+        return format((previous + current) / 2, ".9f").rstrip("0")
+
+    lo = split(end) if end < n else "0"
+    hi = split(start - 1) if start > 1 else "1"
+    # H3 only. Token refiner and shadow-fold weights cannot be gated by sigma.
+    return f":sigma={lo}..{hi}:blocks=0..49"
+
+
+_PROFILE_FIELDS = (
+    "model", "megapixels", "audio", "live_preview", "checkpoint", "text_encoder",
+    "lora", "lora_weight", "lora_mode", "lora_stage",
+    "lora2", "lora2_weight", "lora2_mode", "lora2_stage",
+    "steps", "knots", "sampler", "cfg", "shift", "vram_budget", "spark", "ref_modifier",
+)
+
+
+def _profile_settings(raw: dict) -> dict:
+    """Only retain the visible generation controls. Never copy machine locations."""
+    if not isinstance(raw, dict) or any(k not in raw for k in _PROFILE_FIELDS):
+        raise ValueError("预设缺少参数，请重新打开生成线路。")
+    cfg = {k: raw[k] for k in _PROFILE_FIELDS}
+    if cfg["model"] not in TELA_MODELS or not cfg["checkpoint"]:
+        raise ValueError("请先选择 Tela 模式和主模型。")
+    if cfg["audio"] not in ("generate", "none") or not isinstance(cfg["live_preview"], bool):
+        raise ValueError("音频或采样预览设置无效。")
+    for k in ("cfg", "megapixels"):
+        if type(cfg[k]) not in (int, float) or not math.isfinite(cfg[k]):
+            raise ValueError("请检查画面像素数和 CFG。")
+    if not 0.5 <= cfg["megapixels"] <= 1.5:
+        raise ValueError("画面像素数应为 0.5～1.5 MP。")
+    steps = cfg["steps"]
+    if not ((steps is None and cfg["knots"]) or (type(steps) is int and 1 <= steps <= 50)):
+        raise ValueError("请选择 1～50 步或填写时间表。")
+    for k, v in cfg.items():
+        if k not in ("megapixels", "cfg", "steps", "live_preview", "lora_stage", "lora2_stage"):
+            if not isinstance(v, str) or len(v) > 4096:
+                raise ValueError("预设字段格式有误。")
+    _lora_sigmas(cfg)
+    for slot in ("lora", "lora2"):
+        if cfg[slot + "_mode"] not in ("fold", "branch", "ref"):
+            raise ValueError("请检查 LoRA 模式。")
+        stage = cfg[slot + "_stage"]
+        if not isinstance(stage, dict) or set(stage) - {"mode", "start", "end"}:
+            raise ValueError("请检查 LoRA 生效阶段。")
+        if _lora_gate(cfg, slot):
+            cfg[slot + "_mode"] = "branch"
+    return cfg
+
+
+class ProfileConflict(ValueError):
+    pass
+
+
+_PROFILE_LOCK = threading.Lock()
+
+
+def tela_profiles(runtime_dir: str, owner_key: str, change: Optional[dict] = None) -> dict:
+    """Per-account named settings stay separate from the active route and engine updates."""
+    if not re.fullmatch(r"[0-9a-f]{16}", owner_key):
+        raise ValueError("画布账号无效。")
+    path = Path(runtime_dir) / "data" / "tela-profiles" / f"{owner_key}.json"
+    with _PROFILE_LOCK:
+        library = {"revision": 0, "profiles": []}
+        if path.exists():
+            try:
+                library = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(library.get("profiles"), list) or type(library["revision"]) is not int:
+                    raise ValueError
+            except (ValueError, AttributeError, KeyError) as exc:
+                raise ValueError("预设文件无法读取，已保留原文件。") from exc
+        if change is None:
+            return library
+        if change.get("revision") != library["revision"]:
+            raise ProfileConflict("其他窗口已修改预设，请重新打开生成线路后再保存。")
+        action = change.get("action")
+        profiles = library["profiles"]
+        if action == "create":
+            item = {"id": uuid.uuid4().hex}
+            profiles.append(item)
+        else:
+            item = next((p for p in profiles if p["id"] == change.get("id")), None)
+            if not item or action not in ("rename", "replace", "delete"):
+                raise ValueError("请选择已保存的预设。")
+        if action in ("create", "rename"):
+            name = change.get("name")
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60 or not name.strip().isprintable():
+                raise ValueError("请输入 1～60 字的预设名称。")
+            if any(p is not item and p["name"].casefold() == name.strip().casefold() for p in profiles):
+                raise ValueError("已经有同名预设，请更换名称或使用覆盖保存。")
+            item["name"] = name.strip()
+        if action in ("create", "replace"):
+            item["settings"] = _profile_settings(change.get("settings"))
+        if action == "delete":
+            profiles.remove(item)
+        library["revision"] += 1
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(library, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {**library, "changed": item["id"]}
+
+
 def build_render_args(
     cfg: Dict[str, Any],
     preset: Dict[str, Any],
@@ -350,10 +727,8 @@ def build_render_args(
     ]
     if text_encoder:
         args.extend(["--text-encoder", text_encoder])
-    for q in preset.get("quant") or ["dit=int8", "text=w4a8", "vae-video-dec=int8"]:
-        q_str = str(q or "").strip()
-        if q_str:
-            args.extend(["--quant", q_str])
+    for component in _auto_text_quant(preset.get("quant")):
+        args.extend(["--quant", component])
     vram_budget = str(preset.get("vram_budget") or cfg.get("vram_budget") or "14500mb").strip()
     if vram_budget:
         args.extend(["--vram-budget", vram_budget])
@@ -368,7 +743,10 @@ def build_render_args(
             lora_path = _resolve_lora_path(models_dir, lora_raw)
             lora_weight = str(preset.get(w_key) or "1.0").strip()
             lora_mode = str(preset.get(m_key) or "fold").strip()
-            lora_specs.append(f"{lora_path}:{lora_weight}" + (f":{lora_mode}" if lora_mode else ""))
+            gate = _lora_gate(preset, l_key)
+            if gate:
+                lora_mode = "branch"
+            lora_specs.append(f"{lora_path}:{lora_weight}" + (f":{lora_mode}" if lora_mode else "") + gate)
     if lora_specs:
         for spec in lora_specs:
             args.extend(["--lora", spec])
@@ -730,9 +1108,9 @@ def _own_tela_process(proc: subprocess.Popen):
     return lambda: kernel.CloseHandle(handle)
 
 
-def _native_options(args: List[str]):
+def _native_options(args: List[str], preview: bool = False):
     """Send engine defaults once. Preserve the order of repeated --lora and --quant."""
-    options, refs, cfg = ["preload-codecs=on", "one-shot=off", "preview=off"], [], 1.0
+    options, refs, cfg = ["preload-codecs=on", "one-shot=off", "preview=on" if preview else "preview=off"], [], 1.0
     for k, v in zip(args[2::2], args[3::2]):
         if k == "--ref":
             refs.append(v)
@@ -841,6 +1219,7 @@ class TelaRunner:
         self._batch_lock = threading.RLock()
         self._batch: Optional[_NativeBatch] = None
         self._batch_idle_seconds = 90
+        self._update_progress = None
         self._cancelled: set[str] = set()
         self._load_jobs()
         self._worker = threading.Thread(target=self._worker_loop, name="tela-gpu-worker", daemon=True)
@@ -870,72 +1249,95 @@ class TelaRunner:
         return base
 
     def save_config(self, incoming: Dict[str, Any]) -> Dict[str, Any]:
-        current = self.load_config()
-        merged = _merge_config(current, incoming or {})
-        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-        tmp = f"{self.config_path}.{uuid.uuid4().hex[:6]}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(merged, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.config_path)
-        return merged
+        with self._lock:
+            current = self.load_config()
+            merged = _merge_config(current, incoming or {})
+            # An already open settings tab can still carry the deleted executable.
+            old = Path(merged.get("tela_exe") or "")
+            if (not old.exists() and _TELA_OWNED_DIR.fullmatch(old.parent.parent.name)
+                    and old.parent.parent.parent == Path(self.runtime_dir, "tools", "tela")
+                    and Path(current["tela_exe"]).is_file()):
+                merged["tela_exe"] = current["tela_exe"]
+            for preset in merged["presets"].values():
+                for slot in ("lora", "lora2"):
+                    if str(preset.get(slot) or "").strip().lower() in ("", "none"):
+                        preset[slot + "_stage"] = {"mode": "all"}
+                    elif _lora_gate(preset, slot):
+                        preset[slot + "_mode"] = "branch"
+            self._write_config(merged)
+            return merged
 
-    def install_windows_release(self) -> str:
-        """Install the pinned Sfumato release side by side and select it after validation."""
-        if sys.platform != "win32":
-            raise ValueError("Tela 自动安装支持 Windows NVIDIA 电脑。")
-        if not _TELA_INSTALL_LOCK.acquire(blocking=False):
-            raise ValueError("Tela 安装正在进行，请等待完成。")
+    def _write_config(self, config: Dict[str, Any]) -> None:
+        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+        tmp = Path(f"{self.config_path}.{uuid.uuid4().hex}.tmp")
         try:
-            gpu = subprocess.run(["nvidia-smi"], capture_output=True, text=True, errors="replace", timeout=8)
-            reported = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)", gpu.stdout)
-            if gpu.returncode or not reported or tuple(map(int, reported.groups())) < (12, 8):
-                raise ValueError("安装 Tela 需要 NVIDIA GPU 和支持 CUDA 12.8 或更高版本的驱动。")
-            variant = "cu134" if int(reported[1]) >= 13 else "cu128"
-            size, digest = TELA_WINDOWS_RELEASE_ASSETS[variant]
+            tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.config_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def update_progress(self) -> Dict[str, int]:
+        return dict(self._update_progress or {})
+
+    def _update_busy(self) -> bool:
+        # No waiting on _batch_lock here: it can be held for the entire render.
+        with self._lock:
+            return bool(self._batch or self._active_procs or
+                        any(job.get("status") in ("queued", "running") for job in self._jobs.values()))
+
+    def check_windows_release(self) -> Dict[str, Any]:
+        release = _latest_windows_release()
+        path = self.load_config().get("tela_exe", "")
+        current = _installed_version(Path(path))
+        newer = not current or tuple(map(int, release["version"].split("."))) > tuple(map(int, current.split(".")))
+        return {**release, "current": current, "tela_exe": path, "available": newer, "busy": self._update_busy()}
+
+    def install_windows_release(self, expected: Dict[str, Any]) -> Dict[str, Any]:
+        """Recheck the advertised release. No client URL, filename or checksum is trusted."""
+        if not _TELA_INSTALL_LOCK.acquire(blocking=False):
+            raise TelaUpdateBusy("另一个 Tela 更新正在进行。")
+        try:
+            if self._update_busy():
+                raise TelaUpdateBusy("Tela 有待处理任务或分集批次，请等本批结束后再更新。")
+            release = self.check_windows_release()
+            if any(expected.get(k) != release[k] for k in ("version", "variant", "sha256", "current", "tela_exe")):
+                raise ValueError("GitHub 版本或当前 Tela 设置已变化，请重新检查更新。")
+            if not release["available"]:
+                raise ValueError("当前 Tela 已是最新版本或版本更高，无需更新。")
             root = Path(self.runtime_dir, "tools", "tela")
             root.mkdir(parents=True, exist_ok=True)
-            target = root / f"v{TELA_RELEASE_VERSION}-{variant}"
-            exe = target / "bin" / "tela.exe"
+            if shutil.disk_usage(root).free < 3 * 1024**3:
+                raise ValueError("请为 Tela 下载和解压预留至少 3 GB 磁盘空间。")
+            target = root / f"v{release['version']}-{release['variant']}"
+            if target.exists():
+                # Never run a pre-existing binary merely because its folder has the right name.
+                target = target.with_name(target.name + "-" + uuid.uuid4().hex[:8])
+            with tempfile.TemporaryDirectory(prefix="install-", dir=root) as temporary:
+                def progress(received: int):
+                    self._update_progress = {"received": received, "total": release["size"]}
 
-            def check(executable: Path) -> None:
-                version = subprocess.run([str(executable), "--version"], capture_output=True,
-                                         encoding="utf-8", errors="replace", timeout=20, check=True)
-                if not re.search(rf"\b{re.escape(TELA_RELEASE_VERSION)}\b", version.stdout + version.stderr):
-                    raise ValueError("Tela 版本验证失败，原有路径已保留。")
-
-            if not target.exists():
-                if shutil.disk_usage(root).free < 3 * 1024**3:
-                    raise ValueError("请为 Tela 下载和解压预留至少 3 GB 磁盘空间。")
-                name = f"tela-windows-x86_64-{variant}.zip"
-                url = f"https://github.com/sfumato-ai/tela/releases/download/v{TELA_RELEASE_VERSION}/{name}"
-                with tempfile.TemporaryDirectory(prefix="install-", dir=root) as temporary:
-                    folder = Path(temporary)
-                    archive = folder / name
-                    request = urllib.request.Request(url, headers={"User-Agent": "Infinite-Canvas-Tela"})
-                    received = 0
-                    checksum = hashlib.sha256()
-                    with urllib.request.urlopen(request, timeout=45) as response, archive.open("wb") as output:
-                        while chunk := response.read(1024 * 1024):
-                            received += len(chunk)
-                            if received > size:
-                                raise ValueError("Tela 安装包大小异常。")
-                            output.write(chunk)
-                            checksum.update(chunk)
-                    if received != size or checksum.hexdigest() != digest:
-                        raise ValueError("Tela 安装包 SHA-256 校验失败。")
-                    extracted = folder / "release"
-                    with zipfile.ZipFile(archive) as zipped:
-                        if any(not (extracted / name).resolve().is_relative_to(extracted.resolve())
-                               for name in zipped.namelist()):
-                            raise ValueError("Tela 安装包目录异常。")
-                        zipped.extractall(extracted)
-                    check(extracted / "bin" / "tela.exe")
+                progress(0)
+                extracted = _download_windows_release(release, Path(temporary), progress)
+                _mark_install(extracted)
+                with self._lock:
+                    if self._update_busy():
+                        raise TelaUpdateBusy("下载期间有新的 Tela 任务，已保留原版本，请稍后再试。")
+                    if self.load_config().get("tela_exe", "") != release["tela_exe"]:
+                        raise ValueError("下载期间已更换 Tela 路径，请重新检查更新。")
+                    # Preserve presets and device-specific settings verbatim, even unknown keys.
+                    config = Path(self.config_path)
+                    saved = json.loads(config.read_text("utf-8-sig")) if config.is_file() else {}
+                    if not isinstance(saved, dict):
+                        raise ValueError("Tela 配置无法读取，未切换版本。")
                     extracted.rename(target)
-            else:
-                check(exe)
-            self.save_config({"tela_exe": str(exe)})
-            return str(exe)
+                    exe = str(target / "bin" / "tela.exe")
+                    if _installed_version(Path(exe)) != release["version"]:
+                        raise ValueError("安装后版本校验失败，未切换旧版本。")
+                    self._write_config({**saved, "tela_exe": exe})
+                    cleanup = _clean_previous(root, release["tela_exe"], target)
+            return {"version": release["version"], "tela_exe": exe, "previous_exe": release["tela_exe"], "cleanup": cleanup}
         finally:
+            self._update_progress = None
             _TELA_INSTALL_LOCK.release()
 
     def reset_config_to_baseline(self) -> Dict[str, Any]:
@@ -1085,7 +1487,7 @@ class TelaRunner:
         preset = json.loads(json.dumps((cfg.get("presets") or default_presets()).get(model_id) or default_presets()[TELA_MODEL_FL2VA]))
         if isinstance(options, dict):
             for k in ("checkpoint", "text_encoder", "lora", "lora_weight", "lora_mode",
-                      "lora2", "lora2_weight", "lora2_mode", "sampler",
+                      "lora_stage", "lora2", "lora2_weight", "lora2_mode", "lora2_stage", "sampler",
                       "cfg", "shift", "knots", "steps", "vram_budget", "spark", "size_tier", "custom_size", "ref_modifier"):
                 if options.get(k) not in (None, ""):
                     preset[k] = options[k]
@@ -1184,6 +1586,7 @@ class TelaRunner:
             "final_output": final_output,
             "log_file": os.path.join(job_dir, "render.log"),
             "render_args": render_args,
+            "preview": cfg.get("live_preview", True),
             "batch_id": batch_id,
             "idempotency_key": idem,
             "created_at": now_ms(),
@@ -1233,6 +1636,42 @@ class TelaRunner:
         self._save_jobs()
         return self.get_job(job_id)
 
+    def _preview_path(self, job_id: str) -> Path:
+        if not re.fullmatch(r"tela_[0-9a-f]{16}", job_id):
+            raise ValueError("无效的 Tela 任务号")
+        return Path(self.runtime_dir, "data", "tela-previews", job_id + ".mp4")
+
+    def preview_bytes(self, job_id: str) -> Optional[bytes]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job["status"] != "running" or not job.get("preview"):
+                return None
+        try:
+            path = self._preview_path(job_id)
+            if path.is_symlink() or path.resolve() != path:
+                return None
+            # Close promptly. Windows must allow the next step to replace this file.
+            with path.open("rb") as stream:
+                data = stream.read(16 * 1024**2 + 1)
+            if 12 <= len(data) <= 16 * 1024**2 and data[4:8] == b"ftyp":
+                return data
+        except (ValueError, OSError):
+            pass
+        return None
+
+    def _enable_preview(self, job: Dict[str, Any]) -> bool:
+        if not job.get("preview"):
+            return False
+        try:
+            exe = Path(job["render_args"][0])
+            info = exe.stat()
+            if not info.st_size or not _supports_preview(exe, info.st_mtime_ns):
+                return False
+            self._preview_path(job["task_id"]).parent.mkdir(parents=True, exist_ok=True)
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+
     def _public_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         started = job.get("started_at") or job.get("created_at") or now_ms()
         ended = job.get("finished_at") or now_ms()
@@ -1272,6 +1711,13 @@ class TelaRunner:
                 "elapsedSec": elapsed_sec,
             },
         }
+        if job["status"] == "running" and job.get("preview"):
+            try:
+                info = self._preview_path(job["task_id"]).stat()
+                if 12 <= info.st_size <= 16 * 1024**2:
+                    payload["progress"]["telaPreview"] = str(info.st_mtime_ns)
+            except (OSError, ValueError):
+                pass
         if job["status"] == "succeeded" and job.get("video_url"):
             payload["result"] = {"videos": [job["video_url"]]}
         return payload
@@ -1327,7 +1773,7 @@ class TelaRunner:
                    and tokenizer.is_dir() and Path(__file__).with_name("tela_native_worker.py").is_file())
         # Compare requested settings, not current free VRAM. A running engine
         # already owns its allocation. Subtracting that twice forces a reload.
-        key = (job.get("batch_id"), args[0], tuple(_native_options(args)[0])) if enabled else None
+        key = (job.get("batch_id"), args[0], tuple(_native_options(args, job.get("preview", False))[0])) if enabled else None
         batch = self._batch
         if batch and (batch.key != key or batch.proc.poll() is not None):
             self.release_batch()
@@ -1344,7 +1790,7 @@ class TelaRunner:
     def _render_native(self, key, job, env, ffmpeg, logf):
         job_id = job["task_id"]
         args = job["render_args"]
-        options, refs, cfg = _native_options(args)
+        options, refs, cfg = _native_options(args, job.get("preview", False))
         dll = Path(args[0]).with_name("tela.dll")
         options.append("tokenizer=" + str(dll.parents[1] / "assets" / "qwen2-tokenizer"))
 
@@ -1388,6 +1834,8 @@ class TelaRunner:
                                     "frames", "audio", "seed")}
         # No automatic resubmission after this point. The worker might already
         # have rendered the segment even if the return pipe was interrupted.
+        if job.get("preview"):
+            clip["preview_path"] = str(self._preview_path(job_id))
         batch.send(dict(clip, refs=refs, cfg=cfg, ffmpeg=ffmpeg))
         receipt = batch.wait("complete", emit, 7200)
         if receipt.get("task_id") != job_id or not os.path.isfile(job["raw_output"]):
@@ -1407,6 +1855,12 @@ class TelaRunner:
             finally:
                 with self._lock:
                     status = self._jobs.get(job_id, {}).get("status")
+                try:
+                    path = self._preview_path(job_id)
+                    for temp in (path, path.with_suffix(".part.mp4")):
+                        temp.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
                 if status == "succeeded":
                     self._arm_batch_timeout()
                 else:
@@ -1422,6 +1876,7 @@ class TelaRunner:
             job["started_at"] = now_ms()
         self._save_jobs()
 
+        job["preview"] = self._enable_preview(job)
         batch_key, effective_args, budget_note = self._prepare_batch(job)
         with self._lock:
             job = self._jobs.get(job_id)
@@ -1451,8 +1906,11 @@ class TelaRunner:
                 for attempt in range(0 if native_done else 2):
                     if job_id in self._cancelled:
                         return self._mark_cancelled(job_id)
+                    cmd = list(job["render_args"])
+                    if job.get("preview"):
+                        cmd[2:2] = ["--preview", "off", "--preview-out", str(self._preview_path(job_id))]
                     proc = subprocess.Popen(
-                        job["render_args"], cwd=job["job_dir"], env=env,
+                        cmd, cwd=job["job_dir"], env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, encoding="utf-8", errors="replace",
                     )
