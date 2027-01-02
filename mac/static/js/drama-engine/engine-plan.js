@@ -1466,7 +1466,7 @@
         });
 
         if (isCancelled?.()) throw new Error('已停止拆解。');
-        message?.('正在按 AIFISHER iht 行号分段骨架划分「' + (episode?.title || '本集') + '」段落并绑定资产…');
+        message?.('正在划分「' + (episode?.title || '本集') + '」段落并绑定资产…');
 
         const ihtContract = engine.skills?.RUNTIME_RULES?.SEGMENTS_CONTRACT || '';
         const jsonContract = isFightMode

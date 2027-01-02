@@ -389,7 +389,7 @@
      */
     async function analyzeScenePhotoLayout({ asset, imageUrl, llm, message, planner }) {
         if (!asset || !imageUrl || typeof llm !== 'function') return '';
-        message?.('正在识别场景图「' + asset.name + '」空间布局方位（scenePhotoLayouts）…');
+        message?.('正在识别场景图「' + asset.name + '」空间布局…');
         const sys = '你是影视美术场记。只客观描述这张场景参考图里的物理空间方位：门/出入口在画面哪侧、窗户/主光源在哪侧、主要桌椅/家具/标志物从左到右如何排布、纵深走向。禁止编造图中没有的物体或人物。只返回合法 JSON：`{"layout":"100-220字纯客观空间方位描述"}`。';
         try {
             const raw = await llm(sys, JSON.stringify({ sceneName: asset.name }), '', true, [imageUrl], planner, '识别场景方位 · ' + asset.name);
@@ -1179,7 +1179,7 @@
             `- 当前路线为【${modeName}】，总时长严格等于 ${payload.seconds} 秒，所有节拍时间连续且总和等于 ${payload.seconds} 秒。\n` +
             '- 只输出合法 JSON：`{"prompt":"完整视频提示词正文（按 Skill 模板结构书写，不重复写顶部的 <Subject> 映射与末尾【禁止项】）","endState":"末帧人物位置、视线、动作/道具状态与空间锚点"}`。';
 
-        message?.('正在按 3.0.9 ' + modeName + ' Skill 编排第 ' + (segIndex + 1) + ' 段分镜…');
+        message?.('正在编排第 ' + (segIndex + 1) + ' 段分镜与视频提示词…');
         const plannerOverride = llmOptions?.planner;
         const raw = await llm(system, JSON.stringify(payload), '', true, [], plannerOverride, '编写分镜提示词 · ' + segment.title, llmOptions || {});
         const body = stripFixedTail(cleanText(raw?.prompt, 12000));

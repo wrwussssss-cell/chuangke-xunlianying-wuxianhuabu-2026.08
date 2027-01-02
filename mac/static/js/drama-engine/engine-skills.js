@@ -20,7 +20,7 @@
             text = String(await engine.skillLoader(cleanRel) || '');
         } else {
             const resp = await fetch(SKILL_DIR + cleanRel.split('/').map(encodeURIComponent).join('/') + '?t=' + Date.now(), { cache: 'no-store' });
-            if (!resp.ok) throw new Error('无法读取 3.0.9 Skill 文件：' + cleanRel + '（HTTP ' + resp.status + '）');
+            if (!resp.ok) throw new Error('无法读取内置编排规则文件：请检查画布文件是否完整（HTTP ' + resp.status + '）。');
             text = String(await resp.text() || '');
         }
         skillCache.set(cleanRel, text);
@@ -45,10 +45,10 @@
     async function loadOfficialSkillWithManifest(skillName, manifestRefs) {
         const rootText = await readSkillSource(skillName + '/SKILL.md');
         const refs = manifestRefs ?? JSON.parse(await readSkillSource(skillName + '/agent-skill.json')).instructionReferences;
-        if (!Array.isArray(refs) || new Set(refs).size !== refs.length) throw new Error('Skill 参考文件清单无效');
+        if (!Array.isArray(refs) || new Set(refs).size !== refs.length) throw new Error('内置编排规则文件清单有误，请检查安装是否完整。');
         const parts = [rootText];
         for (const ref of refs) {
-            if (!/^references\/(?:[\w-]+\/)*[\w-]+\.(?:md|txt)$/u.test(ref)) throw new Error('Skill 参考文件路径无效');
+            if (!/^references\/(?:[\w-]+\/)*[\w-]+\.(?:md|txt)$/u.test(ref)) throw new Error('内置编排规则文件位置有误，请检查安装是否完整。');
             parts.push('### 参考文件：' + ref + '\n' + await readSkillSource(skillName + '/' + ref));
         }
         return parts.join('\n\n');
@@ -260,7 +260,7 @@ ${gptRule ? `${gptRule}\n${gpt3dOutput([kind])}` : portrait ? portraitLead : rul
     async function readNovelSections(operation) {
         const full = await loadOfficialSkillWithManifest('novel-to-script');
         const index = full.indexOf('\n\n### 参考文件：references/hooks.md\n');
-        if (index < 0) throw new Error('小说转剧本 Skill 缺少钩子库');
+        if (index < 0) throw new Error('缺少小说改编所需的剧情悬念参考资料。');
         return selectNovelSections(full.slice(0, index), novelSections[operation], operation !== 'plan-episodes') +
             (operation === 'tighten' ? '' : full.slice(index));
     }

@@ -2,6 +2,7 @@
 from pathlib import Path
 import copy
 import json
+import math
 import os
 import re
 import sys
@@ -111,6 +112,137 @@ def put_production(project_id: str, request: Request, body: dict = Body(...)):
 @router.put("/studio-projects/{client_id}")
 def sync_studio(client_id: str, request: Request, body: dict = Body(...)):
     return save_studio(client_id, account(request), body)
+
+
+# Only mirror the selection and routing options, never provider or tunnel configuration.
+_ROUTE_KINDS = ("image", "video", "storyboard")
+_ROUTE_FIELDS = "providerKind providerId modelId name mode outputNode resolution quality"
+_ROUTE_BIND = "prompt negative seconds frames fps ratio width height seed ref0 ref1 ref2 ref3 ref4 ref5 ref6 ref7"
+_ROUTE_COMFY = "megapixels steps unet lora1 lora1Strength lora2 lora2Strength"
+_ROUTE_TELA = ("megapixels audio vram_budget spark checkpoint text_encoder lora lora_weight lora_mode "
+               "lora2 lora2_weight lora2_mode sampler cfg shift steps knots ref_modifier")
+
+
+def _route_fields(source, fields):
+    if not isinstance(source, dict):
+        return {}
+    selected = {}
+    for key in fields.split():
+        value = source.get(key)
+        if isinstance(value, str):
+            # Reject credential-like values, including signed URLs hidden in a known field.
+            if (len(value) > 512 or re.search(
+                r"(?i)://|[?&=\x00-\x1f]|bearer\s+|(?:api[_ -]?key|password|secret|auth[_ -]?token)"
+                r"|(?:^|[^\w])(?:sk-|gh[pousr]_|github_pat_|AIza)[\w.-]{8,}", value
+            )):
+                continue
+            selected[key] = value
+        elif type(value) is int or (isinstance(value, float) and math.isfinite(value)):
+            selected[key] = value
+    return selected
+
+
+def _studio_route(source, kind):
+    route = _route_fields(source, _ROUTE_FIELDS)
+    provider = route.get("providerKind")
+    valid = ("comfyui", "api", "tela", "colab-tela") if kind == "video" else ("comfyui", "api", "gpt-image")
+    if provider not in valid:
+        raise ValueError
+    for key in ("codexOnly", "turnaroundSingleStage"):
+        if isinstance(source.get(key), bool):
+            route[key] = source[key]
+    if provider == "comfyui":
+        if not isinstance(route.get("name"), str) or not route["name"].strip():
+            raise ValueError
+        if kind == "image" and route.get("mode") == "drama-auto-3way":
+            subs = source.get("routes")
+            if not isinstance(subs, dict):
+                raise ValueError
+            route["routes"] = {key: _studio_route(subs.get(key), "sub")
+                               for key in ("sceneProp", "character3d", "characterLive")}
+        else:
+            route["bind"] = _route_fields(source.get("bind"), _ROUTE_BIND)
+            if not route["bind"].get("prompt"):
+                raise ValueError
+        ov = source.get("comfyOverrides")
+        if isinstance(ov, dict):
+            route["comfyOverrides"] = {**_route_fields(ov, _ROUTE_COMFY),
+                                       "nodes": _route_fields(ov.get("nodes"), "resolution steps unet lora1 lora2")}
+    elif kind == "sub" or not all(isinstance(route.get(k), str) and route[k].strip()
+                                 for k in ("providerId", "modelId")):
+        raise ValueError
+    elif route.get("providerId") in ("tela", "colab-tela"):
+        route["telaOptions"] = _route_fields(source.get("telaOptions"), _ROUTE_TELA)
+    return route
+
+
+def _studio_routes(source):
+    if not isinstance(source, dict):
+        raise ValueError
+    routes = {kind: _studio_route(source[kind], kind) for kind in _ROUTE_KINDS if kind in source}
+    if not routes:
+        raise ValueError
+    for kind, route in list(routes.items()):
+        provider = route.get("providerId")
+        key = "videoLimits" if kind == "video" else "imageLimits"
+        limits = source.get(key)
+        if isinstance(provider, str) and isinstance(limits, dict) and type(limits.get(provider)) is int:
+            routes.setdefault(key, {})[provider] = limits[provider]
+    if type(source.get("gptCliConcurrency")) is int and 1 <= source["gptCliConcurrency"] <= 5:
+        routes["gptCliConcurrency"] = source["gptCliConcurrency"]
+    return routes
+
+
+def _read_studio_routes(path):
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        return _studio_routes(stored["routes"]) if stored["routes"] != {} else {}
+    except FileNotFoundError:
+        return {}
+    except (KeyError, TypeError, ValueError, OSError):
+        raise projects.DramaError(500, "STUDIO_CONFIG_CORRUPTED", "无法读取生成线路，已保留原配置。")
+
+
+@router.get("/studio-config")
+def studio_config(request: Request):
+    path = Path(projects.owner_dir(account(request))) / "studio_config.json"
+    with projects.LOCK:
+        return projects.ok({"routes": _read_studio_routes(path)})
+
+
+@router.put("/studio-config")
+def save_studio_config(request: Request, body: dict = Body(...)):
+    owner = account(request)
+    if "expectedOwner" in body and body["expectedOwner"] != owner:
+        raise projects.DramaError(409, "STUDIO_OWNER_CHANGED", "画布登录状态已变更，请刷新页面。")
+    path = Path(projects.owner_dir(owner)) / "studio_config.json"
+    with projects.LOCK:
+        current = _read_studio_routes(path)
+        if current and body.get("ifEmpty") is True:
+            return projects.ok({"routes": current, "saved": False})
+        try:
+            incoming = body.get("routes")
+            if "changedKind" in body:
+                kind = body["changedKind"]
+                if kind not in _ROUTE_KINDS or not isinstance(incoming, dict) or kind not in incoming:
+                    raise ValueError
+                incoming = {k: v for k, v in incoming.items() if k not in _ROUTE_KINDS or k == kind or k not in current}
+            changed = _studio_routes(incoming)
+            for key in ("imageLimits", "videoLimits"):
+                if key in changed:
+                    changed[key] = {**current.get(key, {}), **changed[key]}
+            routes = _studio_routes({**current, **changed})
+        except ValueError:
+            raise projects.DramaError(422, "INVALID_STUDIO_CONFIG", "请检查生成线路的用途、平台或工作流。")
+        try:
+            projects.atomic_write(str(path), {"routes": routes})
+        except OSError:
+            try:
+                path.with_suffix(".json.tmp").unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise projects.DramaError(500, "STUDIO_CONFIG_WRITE_FAILED", "生成线路同步失败，已保留原配置。")
+        return projects.ok({"routes": routes, "saved": True})
 
 
 @router.get("/studio-projects")

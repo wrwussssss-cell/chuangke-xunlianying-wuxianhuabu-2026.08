@@ -110,8 +110,28 @@ function button(text, action, selected = false){
     item.addEventListener('click', action);
     return item;
 }
+// Only the displayed copy changes. The model can receive the original
+// validation reason in a correction request; never edit that saved reason.
+function studioNoticeText(text){
+    if(typeof text!=='string') return text;
+    return text.replace(/正在按 AIFISHER iht 行号分段骨架划分/g,'正在划分')
+        .replace(/正在按 3\.0\.9 [^…\n]*? Skill 编排第 (\d+) 段分镜…/g,'正在编排第 $1 段分镜与视频提示词…')
+        .replaceAll('空间布局方位（scenePhotoLayouts）','空间布局')
+        .replace(/无法读取 3\.0\.9 Skill 文件：[^\n]*/g,'无法读取内置编排规则文件，请检查画布文件是否完整。')
+        .replaceAll('Skill 参考文件清单无效','内置编排规则文件清单有误')
+        .replaceAll('Skill 参考文件路径无效','内置编排规则文件位置有误')
+        .replaceAll('小说转剧本 Skill 缺少钩子库','缺少小说改编所需的剧情悬念参考资料')
+        .replaceAll('未返回有效 segments 数组','没有收到有效的段落列表')
+        .replaceAll('段的 startLine 或 endLine 缺失或不是整数','段的起止行号缺失或不是整数')
+        .replaceAll('段 startLine 应为','段的起始行号应为').replaceAll('最后一段 endLine 为','最后一段的结束行号为')
+        .replaceAll('最终资产绑定须包含 bindings 数组，每段一项。','缺少完整的资产绑定列表，请为每段提供一项。')
+        .replaceAll('每段绑定须写 segmentId 和 primarySceneId（没有主场景时写 null）。','请为每段标明段落编号和主场景，没有主场景时请注明。')
+        .replaceAll('skippable 必须为布尔值。','请明确标注这部分内容是否可以跳过。')
+        .replaceAll('提资结果须包含 assets 数组','没有收到有效的资产列表')
+        .replaceAll('模型结果缺少 prompt；','没有收到生图提示词。');
+}
 function message(text, error = false){
-    set('status', text);
+    set('status', studioNoticeText(text));
     $('status').classList.toggle('error', error);
 }
 function post(body){ return {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}; }
@@ -3450,7 +3470,7 @@ function renderAssets(){
     $('useTextRef').setAttribute('aria-pressed',String(textOnly));
     set('useTextRef',textOnly ? '恢复图片参考' : '不用图（用文字描述）');
     $('textRefNote').hidden = !textOnly;
-    if(textOnly) set('textRefNote','跟随这项资产的段落直接在 Shot 中描述，不生图、不占图号。已固定图片的段落仍用原图。');
+    if(textOnly) set('textRefNote','引用这项资产的段落会直接用文字描述，不生图、不占图号。已固定图片的段落仍用原图。');
     $('foldAmbientProp').hidden = asset.kind !== 'prop' || !use.inEpisode;
     $('libraryLabel').hidden = true;
     renderImageService();
@@ -5282,7 +5302,7 @@ function renderSegmentGate(episode,segment){
     const title = '第 '+(project.episodes.indexOf(episode)+1)+' 集';
     gate.textContent = title+(failure ? '拆段中断。' : '待完成拆段。')+progress+
         '已保存 '+episode.segments.length+' 段剧本。完成拆段后可继续编排提示词和生成视频。';
-    if(failure) gate.append(node('div',failure));
+    if(failure) gate.append(node('div',studioNoticeText(failure)));
     if(autoScopeIsSelectable()){
         const resume = node('button','继续制作本集');
         resume.type = 'button';
@@ -6060,7 +6080,7 @@ async function checkGptCliStatus(preferred = effectiveConfig(value('workflowKind
         const status = await api('/api/codex/status',options);
         if(!active()) return;
         if(status.installed !== true) set('gptCliStatus','未找到可用的 Codex CLI，请安装后重新检测。');
-        else if(status.image2_helper_installed !== true) set('gptCliStatus','未找到 GPT Image 2 生图工具，请安装 gpt-image-2-skill 后重新检测。');
+        else if(status.image2_helper_installed !== true) set('gptCliStatus','未找到 GPT Image 2 生图工具，请安装后重新检测。');
         else if(typeof status.image_login_available !== 'boolean') set('gptCliStatus',gptCliRestartHint);
         else if(!status.image_login_available) set('gptCliStatus','未检测到登录凭据，请在 GPT CLI 中使用 ChatGPT 登录后重新检测。');
         else {
@@ -7229,6 +7249,38 @@ async function loadWorkflowFields(){
         if(preset) set('configStatus','已自动匹配「'+preset.label+'」的默认输入字段与输出节点，可直接保存。');
     } catch(error){ if(request === configRequest) set('configStatus',error.message); }
 }
+// A snapshot for local agents only. The browser's selection remains authoritative.
+let routeMirror = Promise.resolve(), routeOwner = '';
+function mirrorGenerationConfig(settings, changedKind){
+    if(!routeOwner) return;
+    const owner = routeOwner;
+    const kinds = changedKind ? [changedKind] : ['image','video','storyboard'];
+    // Include effective defaults on the first save. The server keeps existing unrelated
+    // selections if this tab is older than the tab that saved them.
+    const routes = Object.fromEntries(['image','video','storyboard'].filter(k=>settings[k]).map(k=>[k,settings[k]]));
+    if(!Object.keys(routes).length) return;
+    for(const kind of kinds){
+        const provider = settings[kind]?.providerId;
+        const limits = kind === 'video' ? 'videoLimits' : 'imageLimits';
+        if(provider && settings[limits]?.[provider]){
+            routes[limits] = {...routes[limits],[provider]:settings[limits][provider]};
+        }
+    }
+    if(kinds.some(kind=>isGptCliRoute(settings[kind])) && settings.gptCliConcurrency){
+        routes.gptCliConcurrency = settings.gptCliConcurrency;
+    }
+    routeMirror = routeMirror.then(async()=>{
+        const path = '/api/drama/studio-config';
+        if(!changedKind){
+            const saved = (await api(path,{cache:'no-store',signal:AbortSignal.timeout(5000)})).data?.routes;
+            if(!saved || Object.keys(saved).length) return;
+        }
+        // Provider credentials, service URLs and raw workflow data never belong to this endpoint.
+        const body = JSON.stringify({routes,changedKind,expectedOwner:owner,ifEmpty:!changedKind}, (key,val)=>
+            /key|password|secret|token|auth|credential|url|headers|workflow_json/i.test(key) ? undefined : val);
+        await api(path,{method:'PUT',headers:{'Content-Type':'application/json'},body,signal:AbortSignal.timeout(5000)});
+    }).catch(()=>{}); // MIRROR failures must not disable the editor or reset local configuration.
+}
 function finishGenerationConfig(kind,mapping){
     let settings = config;
     if(kind === 'video' && mapping.providerKind === 'api'){
@@ -7241,6 +7293,7 @@ function finishGenerationConfig(kind,mapping){
     const updated = {...settings,[kind]:mapping};
     store(prefix+'workflows',updated);
     config = updated;
+    mirrorGenerationConfig(updated,kind);
     $('workflows').close();
     if(stage === 'assets') renderImageService();
     const segment = stage === 'segments' && selectedSegment();
@@ -8337,7 +8390,7 @@ function prepareSegmentVideo(segment,allowDraftSave = false,episode = null,{dire
     const editorPrompt = formatVideoPrompt(seg.prompt,seg);
     if(!editorPrompt) throw new Error('请先填写本段视频提示词。');
     const conflict = inlineSubjectConflict(seg,editorPrompt);
-    if(conflict) throw new Error('「'+conflict.name+'」已选不用图，旧提示词仍声明为 Subject。请重新编排本段，或将描述写进 Shot 后再生成。');
+    if(conflict) throw new Error('「'+conflict.name+'」已选不用图，旧提示词仍在引用图片。请重新编排本段，或把描述写进镜头后再生成。');
     checkCharacterLooks(visualAssetIds(seg),project.assets,seg);
     checkVideoPictureCapacity(refs,mapping);
     if(!direct){
@@ -9170,7 +9223,7 @@ function renderFullAutoStatus(){
     const notice = state === 'running' ? attempt && '接口暂时不可用，正在自动重试（'+attempt+'/2）' : (record?.error || record?.failures?.[0]?.error || '');
     for(const [id,copy] of [['autoProductionDetail',!outdated && record?.detail && scope+record.detail],['autoProductionError',!outdated && notice]]){
         $(id).hidden = !copy;
-        set(id,copy || '');
+        set(id,studioNoticeText(copy || ''));
     }
     $('openFullAuto').disabled = busy && !autoWorking;
     $('viewFullAutoProgress').disabled = busy && !autoWorking;
@@ -10248,8 +10301,8 @@ function renderAutoNow(record = project.autoProduction){
     for(const [kind,id,phase] of [['writing','autoNowWriting','prompt'],['image','autoNowImage','image'],['video','autoNowVideo','video']]){
         const tasks = [...new Set(active?.[kind].values())];
         const writing = kind === 'writing' && ['script','split','assets'].includes(record?.phase);
-        set(id,tasks.length ? tasks.join('；') : waiting && (writing || record.phase === phase && phase === 'prompt') ?
-            record.detail : '—');
+        set(id,tasks.length ? tasks.map(studioNoticeText).join('；') : waiting && (writing || record.phase === phase && phase === 'prompt') ?
+            studioNoticeText(record.detail) : '—');
     }
 }
 function renderAutoLog(record){
@@ -10270,15 +10323,15 @@ function renderAutoLog(record){
         const copy = node('div');
         if(entry.error){
             row.dataset.problem = String(unresolved.has(issueKey(entry)));
-            copy.append(node('strong',entry.detail),node('p',(row.dataset.problem === 'false' ? '历史问题 · ' : '')+entry.error));
-        } else copy.append(node('p',entry.text));
+            copy.append(node('strong',studioNoticeText(entry.detail)),node('p',(row.dataset.problem === 'false' ? '历史问题 · ' : '')+studioNoticeText(entry.error)));
+        } else copy.append(node('p',studioNoticeText(entry.text)));
         row.append(time,copy);
         if(row.dataset.problem === 'true' && !autoWorking && ['paused','failed'].includes(record.status)){
             const locate = button('定位',()=>{
                 $('fullAutoDialog').close();
                 inspectFullAuto(entry);
             });
-            locate.setAttribute('aria-label','定位 '+entry.detail);
+            locate.setAttribute('aria-label','定位 '+studioNoticeText(entry.detail));
             row.append(locate);
         }
         return row;
@@ -10588,7 +10641,7 @@ function openProductionTasks(){
         item.open = ['running','paused','failed'].includes(entry.status);
         item.append(node('summary',status+' · '+finished+'/'+entry.items.length+' 段 · '+new Date(entry.updated).toLocaleString()));
         for(const task of entry.items){
-            item.append(node('p',task.episodeTitle+' · '+task.label+' · '+labels[task.status]+(task.error ? ' · '+task.error : ''),'muted'));
+            item.append(node('p',task.episodeTitle+' · '+task.label+' · '+labels[task.status]+(task.error ? ' · '+studioNoticeText(task.error) : ''),'muted'));
         }
         if(item.open && !busy){
             item.append(dialogAction(entry.status === 'failed' ? '从未完成段重试' : '继续制作',async()=>{
@@ -10615,7 +10668,7 @@ function openProductionTasks(){
         const row = node('div',null,'actions');
         row.append(node('span',episode.title+' · '+segment.title+' · '+state+
             (segment.task?.id || output?.jobId ? ' · '+(segment.task?.id || output.jobId) : '')));
-        if(segment.lastError) row.append(node('small',segment.lastError));
+        if(segment.lastError) row.append(node('small',studioNoticeText(segment.lastError)));
         if(!busy || autoWorking) row.append(dialogAction('打开段落',()=>{
             if(!browseEpisode(episode.id)) return;
             activeSegment=segment.id; segmentFilter='all'; segmentView='strip'; promptEditing='';
@@ -12049,12 +12102,15 @@ async function init(){
     try {
         const auth = await api('/api/auth/status');
         if(!auth.authenticated || !auth.username) throw new Error('请先登录画布。');
+        routeOwner = auth.username;
         prefix = 'studio.drama.' + encodeURIComponent(auth.username) + '.';
         config = decode(prefix+'workflows',{});
+        const hasSelection = config.image || config.video || config.storyboard;
         if(!config.video){
             config = {...config,video:defaultDramaVideoConfig()};
             store(prefix+'workflows',config);
         }
+        if(hasSelection) mirrorGenerationConfig(config);
         projectView = decode(prefix+'projectView','cards');
         await refreshStudioLibrary();
         const selected = readProject(decode(prefix + 'current',null));

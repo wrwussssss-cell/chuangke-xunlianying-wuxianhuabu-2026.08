@@ -186,7 +186,7 @@ test('缺工具、缺凭据或旧服务时不能保存，可重新检测，切�
     assert.equal(h.field('gptCliRetry').disabled,false);
     for(const [status,expected] of [
         [{...loggedIn,installed:false},/Codex CLI/],
-        [{...loggedIn,image2_helper_installed:false},/gpt-image-2-skill/],
+        [{...loggedIn,image2_helper_installed:false},/^未找到 GPT Image 2 生图工具，请安装后重新检测。$/],
         [{...loggedIn,image_login_available:false},/登录凭据/],
         [{...loggedIn,image_login_available:undefined},/重启/],
     ]){

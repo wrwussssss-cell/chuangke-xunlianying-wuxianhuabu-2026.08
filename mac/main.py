@@ -2422,6 +2422,14 @@ UPDATE_DRAMA_RUNTIME_FILES = {
     "一键下沉-智能体3工作区/drama_auto_router.py",
 }
 UPDATE_WORKFLOW_RUNTIME_FILES = {
+    "mcp_drama_server.py",
+    "drama_mcp_jobs.py",
+    "drama_mcp_bridge.mjs",
+    "drama_mcp_registry.mjs",
+    "drama_mcp_jobs.mjs",
+    "mcp/README.md",
+    "mcp/mcp-config.example.json",
+    "mcp/drama-canvas-mcp/SKILL.md",
     "tools/colab-tela/colab_tela_worker.py",
     "tools/colab-tela/Colab_Pro_Tela_Ref2VA.ipynb",
     "workflows/LTXDirectorv2-API.json",
@@ -3486,6 +3494,7 @@ class AIReference(BaseModel):
 
 class OnlineImageRequest(BaseModel):
     codex_only: bool = False
+    idempotency_key: str = Field(default="", max_length=128)
     prompt: str = Field(min_length=1, max_length=ONLINE_IMAGE_PROMPT_MAX_LENGTH)
     provider_id: str = "comfly"
     model: str = ""
@@ -17251,6 +17260,68 @@ async def _run_drama_cli_task(task_id, payload):
         await run_canvas_image_task(task_id, payload)
 
 
+def _keyed_image_id(key):
+    owner = AUTH_USER_CONTEXT.get()
+    if not owner:
+        raise HTTPException(401, "请先登录画布。")
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
+        raise HTTPException(422, "图片请求编号无效。")
+    return "canvas_img_k" + hashlib.sha256((owner + "\0" + key).encode()).hexdigest()
+
+
+def _image_receipt_path(task_id):
+    owner = AUTH_USER_CONTEXT.get()
+    if not owner or not re.fullmatch(r"canvas_img_k[0-9a-f]{64}", task_id):
+        raise HTTPException(404, "未找到本账号的图片回执。")
+    return Path(DATA_DIR) / "canvas-image-receipts" / hashlib.sha256(owner.encode()).hexdigest() / (task_id + ".json")
+
+
+def _image_receipt(task):
+    # Persist only the small, local result. Provider errors, references, prompts and tokens
+    # can contain private data, so they must never be echoed or written to the receipt.
+    data = {k: task[k] for k in ("id", "type", "created_at", "updated_at", "status")}
+    data.update(result=None, error="")
+    if task["status"] == "succeeded":
+        urls = (task.get("result") or {}).get("images") or []
+        data["result"] = {"images": [url for url in urls if isinstance(url, str)
+                                     and url.startswith(("/assets/", "/api/storage-files/", "/output/"))
+                                     and not re.search(r"[?#\\\r\n]", url)]}
+    elif task["status"] == "failed":
+        data["error"] = "图片任务失败，请在画布核对原任务，勿重复提交。"
+    return data
+
+
+def _stored_image_task(task_id):
+    path = _image_receipt_path(task_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("id") != task_id:
+            raise ValueError
+        task = _image_receipt(data)
+    except FileNotFoundError:
+        raise HTTPException(404, "未找到本账号的图片回执。")
+    except (KeyError, TypeError, ValueError, AttributeError, OSError):
+        raise HTTPException(409, "原图片回执暂不可读，请核对原任务，勿重复提交。")
+    if task["status"] not in ("succeeded", "failed"):
+        task.update(status="unknown", needs_recovery=True, error="原请求已登记，尚无最终回执，禁止自动重投。")
+    return task
+
+
+def _save_image_receipt(task):
+    try:
+        write_library_json(_image_receipt_path(task["id"]), _image_receipt(task))
+        task.pop("_receipt_pending", None)
+    except OSError:
+        # Keep the reservation and retry the local write on the next status check.
+        task["_receipt_pending"] = True
+
+
+async def _run_keyed_image_task(runner, task_id, payload):
+    await runner(task_id, payload)
+    with CANVAS_TASK_LOCK:
+        _save_image_receipt(CANVAS_TASKS[task_id])
+
+
 @app.post("/api/canvas-image-tasks")
 async def create_canvas_image_task(payload: OnlineImageRequest, request: Request):
     if payload.codex_only:
@@ -17258,9 +17329,12 @@ async def create_canvas_image_task(payload: OnlineImageRequest, request: Request
         _drama_cli_provider(payload)
     else:
         normalize_training_camp_canvas_references(payload, request)
-    task_id = f"canvas_img_{uuid.uuid4().hex}"
+    key = payload.idempotency_key
+    task_id = _keyed_image_id(key) if key else f"canvas_img_{uuid.uuid4().hex}"
     with CANVAS_TASK_LOCK:
-        CANVAS_TASKS[task_id] = {
+        if key and task_id in CANVAS_TASKS:
+            return {"task_id": task_id, "status": CANVAS_TASKS[task_id]["status"], "replayed": True}
+        task = {
             "id": task_id,
             "type": "online-image",
             "status": "queued",
@@ -17271,10 +17345,25 @@ async def create_canvas_image_task(payload: OnlineImageRequest, request: Request
             "provider_id": payload.provider_id,
             "model": payload.model,
         }
-        if payload.codex_only:
-            CANVAS_TASKS[task_id]["_owner"] = AUTH_USER_CONTEXT.get()
+        if payload.codex_only or key:
+            task["_owner"] = AUTH_USER_CONTEXT.get()
+        if key:
+            # Reserve before dispatch. Exclusive creation also protects against concurrent
+            # processes. A partial reservation is intentionally never interpreted as absent.
+            path = _image_receipt_path(task_id)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("x", encoding="utf-8") as stream:
+                    json.dump(_image_receipt(task), stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except FileExistsError:
+                return {"task_id": task_id, "status": _stored_image_task(task_id)["status"], "replayed": True}
+            except OSError:
+                raise HTTPException(503, "无法保留图片任务编号，已停止派发。")
+        CANVAS_TASKS[task_id] = task
     runner = _run_drama_cli_task if payload.codex_only else run_canvas_image_task
-    asyncio.create_task(runner(task_id, payload))
+    asyncio.create_task(_run_keyed_image_task(runner, task_id, payload) if key else runner(task_id, payload))
     return {"task_id": task_id, "status": "queued"}
 
 
@@ -17287,12 +17376,27 @@ def _check_drama_cli_origin(request):
         raise HTTPException(403, "GPT CLI 仅允许从这台电脑的 localhost 画布调用。")
 
 
+@app.get("/api/canvas-image-tasks/by-key/{idempotency_key}")
+async def find_canvas_image_task(idempotency_key: str):
+    return await get_canvas_image_task(_keyed_image_id(idempotency_key))
+
+
 @app.get("/api/canvas-image-tasks/{task_id}")
 async def get_canvas_image_task(task_id: str):
     with CANVAS_TASK_LOCK:
-        task = dict(CANVAS_TASKS.get(task_id) or {})
+        current = CANVAS_TASKS.get(task_id)
+        if not current and task_id.startswith("canvas_img_k"):
+            return _stored_image_task(task_id)
+        if current and current.get("_receipt_pending") and current.get("_owner") == AUTH_USER_CONTEXT.get():
+            _save_image_receipt(current)
+        task = dict(current or {})
     if not task or ("_owner" in task and task.pop("_owner") != AUTH_USER_CONTEXT.get()):
         raise HTTPException(status_code=404, detail="画布任务不存在，可能服务已重启或任务已过期")
+    if task_id.startswith("canvas_img_k"):
+        result = _image_receipt(task)
+        if task.get("_receipt_pending"):
+            result["receiptPending"] = True
+        return result
     return task
 
 def _run_canvas_comfy_generation(task_id: str, payload: GenerateRequest):
@@ -17350,7 +17454,7 @@ async def create_canvas_comfy_task(payload: GenerateRequest):
 async def get_canvas_comfy_task(task_id: str):
     with CANVAS_TASK_LOCK:
         task = dict(CANVAS_TASKS.get(task_id) or {})
-    if not task:
+    if not task or task.get("type") != "comfy":
         raise HTTPException(status_code=404, detail="ComfyUI 任务不存在，可能服务已重启或任务已过期")
     return task
 

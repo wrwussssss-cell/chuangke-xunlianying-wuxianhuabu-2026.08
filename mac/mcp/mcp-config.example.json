@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "drama-canvas": {
+      "command": "D:/Canvas/python/python.exe",
+      "args": ["-B", "-X", "utf8", "D:/Canvas/mcp_drama_server.py"],
+      "env": {
+        "CANVAS_BASE_URL": "http://127.0.0.1:43000"
+      }
+    }
+  }
+}
